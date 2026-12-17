@@ -1450,13 +1450,13 @@ function collectActiveDbBlockersForVolume(
           ? database
               .prepare(
                 `SELECT COUNT(*) AS cnt FROM local_ingest_jobs
-                 WHERE status IN ('queued', 'running', 'awaiting_review', 'reconciling')
+                 WHERE status IN ('running', 'reconciling')
                    AND COALESCE(target_volume_id, ?) = ?`
               )
               .get(PRIMARY_VOLUME_ID, volumeId)
           : volumeId === PRIMARY_VOLUME_ID
             ? database
-                .prepare("SELECT COUNT(*) AS cnt FROM local_ingest_jobs WHERE status IN ('queued', 'running', 'awaiting_review', 'reconciling')")
+                .prepare("SELECT COUNT(*) AS cnt FROM local_ingest_jobs WHERE status IN ('running', 'reconciling')")
                 .get()
             : { cnt: 0 }) as { cnt: number } | undefined
       )?.cnt ?? 0
@@ -1488,45 +1488,11 @@ function collectActiveDbBlockersForVolume(
             : { cnt: 0 }) as { cnt: number } | undefined
       )?.cnt ?? 0
     );
-    let inFlightAdmissionPlans = 0;
-    if (
-      tableExists(database, 'archive_local_admission_plans') &&
-      tableExists(database, 'archive_local_admission_items')
-    ) {
-      const hasPlanVolCol = tableHasColumn(database, 'archive_local_admission_plans', 'target_volume_id');
-      inFlightAdmissionPlans = Number(
-        (
-          (hasPlanVolCol
-            ? database
-                .prepare(
-                  `SELECT COUNT(*) AS cnt FROM archive_local_admission_plans p
-                   WHERE COALESCE(p.target_volume_id, ?) = ?
-                     AND EXISTS (
-                       SELECT 1 FROM archive_local_admission_items a
-                       WHERE a.plan_id = p.plan_id AND a.state IN ('move_intent', 'files_verified', 'indexed')
-                     )`
-                )
-                .get(PRIMARY_VOLUME_ID, volumeId)
-            : volumeId === PRIMARY_VOLUME_ID
-              ? database
-                  .prepare(
-                    `SELECT COUNT(*) AS cnt FROM archive_local_admission_plans p
-                     WHERE EXISTS (
-                       SELECT 1 FROM archive_local_admission_items a
-                       WHERE a.plan_id = p.plan_id AND a.state IN ('move_intent', 'files_verified', 'indexed')
-                     )`
-                  )
-                  .get()
-              : { cnt: 0 }) as { cnt: number } | undefined
-        )?.cnt ?? 0
-      );
-    }
-    const activeAdmissionTotal = runningBatches + inFlightAdmissionPlans;
-    if (activeAdmissionTotal > 0) {
+    if (runningBatches > 0) {
       blockers.push({
         code: 'ACTIVE_ADMISSION_RUNNING',
-        message: `该存储卷有 ${activeAdmissionTotal} 个执行中的本地入库批次或未收尾计划，请等待执行完成后再重绑。`,
-        count: activeAdmissionTotal
+        message: `该存储卷有 ${runningBatches} 个执行中的本地入库批次，请等待执行完成后再重绑。`,
+        count: runningBatches
       });
     }
   }
@@ -1535,7 +1501,7 @@ function collectActiveDbBlockersForVolume(
     const activeReviews = Number(
       (
         database
-          .prepare("SELECT COUNT(*) AS cnt FROM local_review_web_sessions WHERE status NOT IN ('completed', 'failed')")
+          .prepare("SELECT COUNT(*) AS cnt FROM local_review_web_sessions WHERE status IN ('preparing', 'submitted', 'running')")
           .get() as { cnt: number } | undefined
       )?.cnt ?? 0
     );

@@ -171,4 +171,121 @@ describe('protected initial hydration versus business invalidation', () => {
     await flushPromises();
     expect(clearStoryboardSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('Post-PR71 P1-2 & P3-2: auth reset (stats -> null) while storage is unavailable does NOT trigger false online remount or duplicate saved-items init, and /work-tags is preserved on real recovery', async () => {
+    const app = useAppStore();
+    const auth = useAuthStore();
+    const likes = useLikesStore();
+    const collections = useCollectionsStore();
+    // Start in anonymous public guest mode so unlocking admin triggers a real identityChanged -> resetProtectedState()
+    auth.$patch({
+      enabled: true,
+      accessMode: 'public',
+      authenticated: false,
+      role: 'anonymous',
+      likesMode: 'local',
+      capabilities: {
+        canManageLibrary: false,
+        canDeleteMedia: false,
+        canAccessSettings: false,
+        canUseSharedLikes: false,
+        canUseLocalFavorites: true,
+        canUseSharedCollections: false,
+        canUseLocalCollections: true
+      }
+    });
+    let resolveNextStats!: () => void;
+    let statsCallCount = 0;
+    vi.spyOn(app, 'fetchStats').mockImplementation(async () => {
+      statsCallCount += 1;
+      if (statsCallCount === 1) {
+        app.stats = { folders: 0, indexedPosts: 0, storage: { available: false }, scan: { lastCompletedScan: null } } as AppStatus;
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        resolveNextStats = resolve;
+      });
+      app.stats = { folders: 0, indexedPosts: 0, storage: { available: false }, scan: { lastCompletedScan: null } } as AppStatus;
+    });
+    vi.mocked(fetchFolders).mockResolvedValue([]);
+    const likesInitSpy = vi.spyOn(likes, 'initialize').mockResolvedValue(undefined);
+    const collectionsInitSpy = vi.spyOn(collections, 'initialize').mockResolvedValue(undefined);
+
+    let galleryMounts = 0;
+    let workTagsMounts = 0;
+    const GalleryStub = defineComponent({
+      setup() {
+        onMounted(() => { galleryMounts += 1; });
+        return {};
+      },
+      template: '<div data-test="gallery-stub" />'
+    });
+    const WorkTagsStub = defineComponent({
+      setup() {
+        onMounted(() => { workTagsMounts += 1; });
+        return {};
+      },
+      template: '<div data-test="work-tags-stub" />'
+    });
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/reels', name: 'reels', component: GalleryStub },
+        { path: '/work-tags', name: 'work-tags', component: WorkTagsStub }
+      ]
+    });
+    await router.push('/reels');
+
+    mount(App, {
+      global: {
+        plugins: [router],
+        stubs: { AppShell: { template: '<main><slot /></main>' }, AdminUnlockDialog: true }
+      }
+    });
+    await flushPromises();
+    expect(galleryMounts).toBe(1);
+    expect(app.isLibraryUnavailable).toBe(true);
+
+    // Clear initial boot calls, then simulate unlocking admin while storage is offline:
+    // resetProtectedState() flips app.stats = null (isLibraryUnavailable: true -> false with stats === null)
+    likesInitSpy.mockClear();
+    collectionsInitSpy.mockClear();
+    auth.$patch({
+      enabled: true,
+      accessMode: 'public',
+      authenticated: true,
+      role: 'admin',
+      likesMode: 'shared',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+    await flushPromises();
+
+    // Must NOT spuriously remount /reels or fire duplicate likes/collections initialize(true) while stats === null!
+    expect(galleryMounts).toBe(1);
+    expect(likesInitSpy).toHaveBeenCalledTimes(1);
+    expect(collectionsInitSpy).toHaveBeenCalledTimes(1);
+
+    // Resolve stats back to offline -> still no remount
+    resolveNextStats();
+    await flushPromises();
+    expect(galleryMounts).toBe(1);
+    expect(app.isLibraryUnavailable).toBe(true);
+
+    // P3-2: /work-tags admin workspace MUST be preserved across genuine offline -> online recovery
+    await router.push('/work-tags');
+    await flushPromises();
+    expect(workTagsMounts).toBe(1);
+    app.stats = stats(1, 2);
+    await flushPromises();
+    expect(workTagsMounts).toBe(1);
+  });
 });

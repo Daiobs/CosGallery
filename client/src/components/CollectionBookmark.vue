@@ -149,6 +149,7 @@ const suppressNextClick = ref(false);
 let openTimer: ReturnType<typeof setTimeout> | null = null;
 let closeTimer: ReturnType<typeof setTimeout> | null = null;
 let resolveGeneration = 0;
+let createGeneration = 0;
 let isUnmounted = false;
 const popoverViewportMargin = 12;
 const popoverGap = 10;
@@ -185,7 +186,9 @@ watch(
   () => collectionsStore.mode,
   () => {
     resolveGeneration += 1;
+    createGeneration += 1;
     resolvingItem.value = false;
+    creatingCollection.value = false;
     quickError.value = null;
     localError.value = null;
     if (popoverOpen.value) {
@@ -196,7 +199,9 @@ watch(
 
 watch(targetItemId, () => {
   resolveGeneration += 1;
+  createGeneration += 1;
   resolvingItem.value = false;
+  creatingCollection.value = false;
   quickError.value = null;
   if (popoverOpen.value) {
     closePopover();
@@ -247,14 +252,14 @@ async function openPopover() {
   popoverOpen.value = true;
   localError.value = null;
   await nextTick();
-  if (isUnmounted || !popoverOpen.value || targetItemId.value !== id) return;
+  if (isUnmounted || !popoverOpen.value || targetItemId.value !== id || collectionsStore.mode !== expectedMode) return;
   updatePopoverPosition();
   await collectionsStore.fetchMembership(id).catch((error) => {
     if (!isUnmounted && popoverOpen.value && targetItemId.value === id && collectionsStore.mode === expectedMode) {
       localError.value = error instanceof Error ? error.message : t('collections.bookmark.errors.loadCollections');
     }
   });
-  if (isUnmounted || !popoverOpen.value || targetItemId.value !== id) return;
+  if (isUnmounted || !popoverOpen.value || targetItemId.value !== id || collectionsStore.mode !== expectedMode) return;
   await nextTick();
   updatePopoverPosition();
 }
@@ -421,6 +426,7 @@ async function handleBookmarkClick() {
   }
 
   const expectedId = targetItemId.value;
+  const expectedMode = collectionsStore.mode;
   if (!expectedId || resolvingItem.value || collectionsStore.isPending(expectedId)) {
     return;
   }
@@ -428,11 +434,13 @@ async function handleBookmarkClick() {
   quickError.value = null;
   try {
     const item = await resolveActionItem();
-    if (!item || targetItemId.value !== expectedId) return;
+    if (!item || isUnmounted || targetItemId.value !== expectedId || collectionsStore.mode !== expectedMode) return;
     const error = await collectionsStore.toggleDefaultSave(item);
-    if (targetItemId.value === expectedId) quickError.value = error ?? null;
+    if (!isUnmounted && targetItemId.value === expectedId && collectionsStore.mode === expectedMode) {
+      quickError.value = error ?? null;
+    }
   } catch (error) {
-    if (targetItemId.value === expectedId) {
+    if (!isUnmounted && targetItemId.value === expectedId && collectionsStore.mode === expectedMode) {
       quickError.value = error instanceof Error ? error.message : t('collections.detail.edit.updateError');
     }
   }
@@ -484,6 +492,7 @@ function cancelCreating() {
 
 async function submitCreate() {
   const expectedId = targetItemId.value;
+  const expectedMode = collectionsStore.mode;
   if (creatingCollection.value || resolvingItem.value || !expectedId) return;
   if (collectionsStore.isPending(expectedId)) {
     localError.value = t('collections.bookmark.errors.busy');
@@ -495,41 +504,46 @@ async function submitCreate() {
     return;
   }
 
+  const turn = ++createGeneration;
   creatingCollection.value = true;
   localError.value = null;
 
   try {
     const item = await resolveActionItem();
-    if (!item || targetItemId.value !== expectedId) return;
+    if (!item || isUnmounted || targetItemId.value !== expectedId || collectionsStore.mode !== expectedMode) return;
     await collectionsStore.createAndAdd(name, item);
-    if (isUnmounted || targetItemId.value !== expectedId) return;
+    if (isUnmounted || targetItemId.value !== expectedId || collectionsStore.mode !== expectedMode) return;
     collectionName.value = '';
     closePopover();
   } catch (error) {
-    if (!isUnmounted && targetItemId.value === expectedId) {
+    if (!isUnmounted && targetItemId.value === expectedId && collectionsStore.mode === expectedMode) {
       localError.value = error instanceof Error ? error.message : t('collections.detail.edit.createError');
       await nextTick();
       updatePopoverPosition();
     }
   } finally {
-    creatingCollection.value = false;
+    if (turn === createGeneration) {
+      creatingCollection.value = false;
+    }
   }
 }
 
 async function toggleCollection(slug: string) {
   const expectedId = targetItemId.value;
+  const expectedMode = collectionsStore.mode;
   if (resolvingItem.value || !expectedId) return;
   localError.value = null;
 
   try {
     const item = await resolveActionItem();
-    if (!item || targetItemId.value !== expectedId) return;
+    if (!item || isUnmounted || targetItemId.value !== expectedId || collectionsStore.mode !== expectedMode) return;
     await collectionsStore.toggleCollectionMembership(slug, item);
+    if (isUnmounted || targetItemId.value !== expectedId || collectionsStore.mode !== expectedMode) return;
     if (!creating.value) {
       closePopover();
     }
   } catch (error) {
-    if (targetItemId.value === expectedId) {
+    if (!isUnmounted && targetItemId.value === expectedId && collectionsStore.mode === expectedMode) {
       localError.value = error instanceof Error ? error.message : t('collections.detail.edit.updateError');
     }
   }
@@ -551,6 +565,8 @@ watch(popoverOpen, (isOpen) => {
 onBeforeUnmount(() => {
   isUnmounted = true;
   resolveGeneration += 1;
+  createGeneration += 1;
+  creatingCollection.value = false;
   clearOpenTimer();
   clearCloseTimer();
   clearLongPressTimer();

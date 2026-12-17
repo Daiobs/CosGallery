@@ -599,7 +599,13 @@ watch(
 watch(
   () => appStore.isLibraryUnavailable,
   (unavailable, wasUnavailable) => {
-    if (disposed || wasUnavailable !== true || unavailable !== false || !authStore.accessGranted) {
+    if (
+      disposed ||
+      wasUnavailable !== true ||
+      unavailable !== false ||
+      appStore.stats?.storage.available !== true ||
+      !authStore.accessGranted
+    ) {
       return;
     }
     latestRouteRequest += 1;

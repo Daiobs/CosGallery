@@ -838,7 +838,7 @@ function preflightInternal(
   if (activeOpsCount > 0) {
     blockers.push({
       code: 'CREATOR_HAS_ACTIVE_OPERATIONS',
-      message: `该博主存在 ${activeOpsCount} 项进行中的删除、入库或审核任务，请先收敛后再执行跨盘安全重绑。`,
+      message: `该博主存在 ${activeOpsCount} 项进行中的删除、入库、审核、解包、转存或下载任务，请先收敛后再执行跨盘安全重绑。`,
       count: activeOpsCount
     });
   }

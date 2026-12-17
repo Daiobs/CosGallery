@@ -833,16 +833,15 @@ export class LocalFolderAdmissionService {
       });
       await unpacker.recycleCompletedJobSource(origin.unpackJobId);
     } catch (error) {
-      if (error instanceof ServiceShuttingDownError || error instanceof ProcessAbortedError) {
-        // Graceful shutdown or cancellation aborted background cleanup; preserve cleanup_status
-        // (and any durable Target 1 checkpoint) rather than writing a permanent failure.
-        return;
-      }
-      // Independent post-completion cleanup must NEVER revert or fail a completed admission.
-      try {
-        recordUpstreamCleanupFallbackFailure(this.db, origin.unpackJobId, error, [liveGalleryRoot]);
-      } catch {
-        // Ignore secondary failure while recording cleanup error.
+      if (!(error instanceof ServiceShuttingDownError || error instanceof ProcessAbortedError)) {
+        // Independent post-completion cleanup must NEVER revert or fail a completed admission.
+        // Graceful shutdown or cancellation preserves cleanup_status (and any durable Target 1 checkpoint)
+        // rather than writing a permanent failure, while still invalidating read caches below.
+        try {
+          recordUpstreamCleanupFallbackFailure(this.db, origin.unpackJobId, error, [liveGalleryRoot]);
+        } catch {
+          // Ignore secondary failure while recording cleanup error.
+        }
       }
     }
     invalidateUpstreamRadarCache();

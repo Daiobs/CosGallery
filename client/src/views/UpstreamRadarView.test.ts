@@ -3571,7 +3571,7 @@ describe('UpstreamRadarView', () => {
           lastSyncStatus: 'partial',
           lastSyncError: '上游增量变更超过单次安全页数上限（500 篇），本次仅完成部分同步；游标未前推，请执行全量同步以防漏检。',
           subscriptionCount: 1,
-          activeEntryCount: 5
+          circuitOpenCount: 0
         }
       ]
     });
@@ -3619,7 +3619,7 @@ describe('UpstreamRadarView', () => {
           lastSyncStatus: 'ok',
           lastSyncError: null,
           subscriptionCount: 1,
-          activeEntryCount: 5
+          circuitOpenCount: 0
         }
       ]
     });

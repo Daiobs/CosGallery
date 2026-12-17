@@ -1953,8 +1953,11 @@ export class SafeArchiveUnpacker {
     const creatorLookup = this.buildCreatorLookup();
 
     // Index existing unpack jobs by canonical path so already unpacked/ingested files are clearly marked,
-    // and track unresolved UNPACK_PUBLISH_NEEDS_REVIEW jobs so scanInbox never demotes them into manualItems.
+    // and track unresolved UNPACK_PUBLISH_NEEDS_REVIEW jobs (latest job per path/task, or any row still
+    // carrying unconverged runtime_proof.publishIntent) so scanInbox never demotes them into manualItems
+    // while superseded historical rows without publishIntent never permanently poison newer runs.
     const existingJobsByPath = new Map<string, { id: number; status: UpstreamUnpackJobStatus; errorCode: string | null }>();
+    const seenLatestByStagingTaskId = new Set<number>();
     const needsReviewPaths = new Set<string>();
     const needsReviewStagingTaskIds = new Set<number>();
     if (tableExists(this.db, 'upstream_unpack_jobs')) {
@@ -1969,13 +1972,25 @@ export class SafeArchiveUnpacker {
       }>;
       for (const job of jobs) {
         const key = this.foldPath(job.source_archive_path);
-        if (!existingJobsByPath.has(key)) {
+        const isLatestForPath = !existingJobsByPath.has(key);
+        if (isLatestForPath) {
           existingJobsByPath.set(key, { id: Number(job.id), status: job.status, errorCode: job.error_code ?? null });
         }
+        const taskId = job.staging_task_id === null ? null : Number(job.staging_task_id);
+        const isLatestForTask = taskId !== null && !seenLatestByStagingTaskId.has(taskId);
+        if (isLatestForTask) {
+          seenLatestByStagingTaskId.add(taskId);
+        }
         if (job.status === 'failed' && job.error_code === 'UNPACK_PUBLISH_NEEDS_REVIEW') {
-          needsReviewPaths.add(key);
-          if (job.staging_task_id !== null) {
-            needsReviewStagingTaskIds.add(Number(job.staging_task_id));
+          const hasUnconvergedIntent =
+            (!isLatestForPath || (taskId !== null && !isLatestForTask))
+              ? Boolean(readUpstreamUnpackRuntimeProof(this.db, Number(job.id))?.publishIntent)
+              : false;
+          if (isLatestForPath || hasUnconvergedIntent) {
+            needsReviewPaths.add(key);
+          }
+          if (taskId !== null && (isLatestForTask || hasUnconvergedIntent)) {
+            needsReviewStagingTaskIds.add(taskId);
           }
         }
       }
@@ -2743,11 +2758,10 @@ export class SafeArchiveUnpacker {
         throw new SafeArchiveUnpackError('该压缩包正在解包中，请勿重复提交。', 'UNPACK_ALREADY_RUNNING', 409);
       }
 
-      const unresolvedReviewRows = this.db
+      const recentJobsForReviewGuard = this.db
         .prepare(
-          `SELECT id, source_archive_path, staging_task_id, entry_id
+          `SELECT id, source_archive_path, staging_task_id, entry_id, status, error_code
            FROM upstream_unpack_jobs
-           WHERE status = 'failed' AND error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW'
            ORDER BY id DESC`
         )
         .all() as Array<{
@@ -2755,14 +2769,46 @@ export class SafeArchiveUnpacker {
         source_archive_path: string;
         staging_task_id: number | null;
         entry_id: number | null;
+        status: UpstreamUnpackJobStatus;
+        error_code: string | null;
       }>;
       const foldedResolvedArchive = this.foldPath(resolvedArchive);
-      const blockedReviewJob = unresolvedReviewRows.find(
-        (r) =>
-          this.foldPath(r.source_archive_path) === foldedResolvedArchive ||
-          (stagingTaskId !== null && r.staging_task_id !== null && Number(r.staging_task_id) === stagingTaskId) ||
-          (entryId !== null && r.entry_id !== null && Number(r.entry_id) === entryId)
-      );
+      const seenPaths = new Set<string>();
+      const seenTaskIds = new Set<number>();
+      const seenEntryIds = new Set<number>();
+      let blockedReviewJob: { id: number } | undefined;
+      for (const r of recentJobsForReviewGuard) {
+        const foldedRowPath = this.foldPath(r.source_archive_path);
+        const isLatestPath = !seenPaths.has(foldedRowPath);
+        if (isLatestPath) seenPaths.add(foldedRowPath);
+        const rowTaskId = r.staging_task_id === null ? null : Number(r.staging_task_id);
+        const isLatestTask = rowTaskId !== null && !seenTaskIds.has(rowTaskId);
+        if (isLatestTask) seenTaskIds.add(rowTaskId);
+        const rowEntryId = r.entry_id === null ? null : Number(r.entry_id);
+        const isLatestEntry = rowEntryId !== null && !seenEntryIds.has(rowEntryId);
+        if (isLatestEntry) seenEntryIds.add(rowEntryId);
+
+        if (r.status !== 'failed' || r.error_code !== 'UNPACK_PUBLISH_NEEDS_REVIEW') {
+          continue;
+        }
+        const matchesPath = foldedRowPath === foldedResolvedArchive;
+        const matchesTask = stagingTaskId !== null && rowTaskId !== null && rowTaskId === stagingTaskId;
+        const matchesEntry = entryId !== null && rowEntryId !== null && rowEntryId === entryId;
+        if (!matchesPath && !matchesTask && !matchesEntry) {
+          continue;
+        }
+        const isLatestForMatchedDimension =
+          (matchesPath && isLatestPath) ||
+          (matchesTask && isLatestTask) ||
+          (matchesEntry && isLatestEntry);
+        if (
+          isLatestForMatchedDimension ||
+          Boolean(readUpstreamUnpackRuntimeProof(this.db, Number(r.id))?.publishIntent)
+        ) {
+          blockedReviewJob = { id: Number(r.id) };
+          break;
+        }
+      }
       if (blockedReviewJob) {
         throw new SafeArchiveUnpackError(
           `解包记录 #${blockedReviewJob.id} 存在尚未复核收敛的等待区发布异常（UNPACK_PUBLISH_NEEDS_REVIEW），禁止直接重新解包或手工绕过；请先确认等待区卷在线并执行中断恢复复验。`,
@@ -4392,6 +4438,22 @@ export class SafeArchiveUnpacker {
       const hasNewerJobForTaskStmt = this.db.prepare(
         'SELECT 1 FROM upstream_unpack_jobs WHERE staging_task_id = ? AND id > ? LIMIT 1'
       );
+      const selectStagingTaskWithBatchStmt = hasStagingTables
+        ? this.db.prepare(
+            `SELECT t.id, t.batch_id, t.entry_id, t.status AS task_status, b.status AS batch_status
+             FROM upstream_staging_tasks t
+             JOIN upstream_staging_batches b ON b.id = t.batch_id
+             WHERE t.id = ?`
+          )
+        : null;
+      const hasConflictingActiveEntryTaskStmt = hasStagingTables
+        ? this.db.prepare(
+            `SELECT id FROM upstream_staging_tasks
+             WHERE entry_id = ? AND id <> ?
+               AND status IN ('pending', 'claimed', 'staged', 'downloaded', 'unpacking', 'unpacked')
+             LIMIT 1`
+          )
+        : null;
 
       for (const plan of plannedRecoveries) {
         if (plan.originStatus === 'needs_review') {
@@ -4417,10 +4479,21 @@ export class SafeArchiveUnpacker {
                 hasStagingTables &&
                 !hasNewerJobForTaskStmt.get(plan.stagingTaskId, plan.jobId)
               ) {
-                const taskRow = this.db
-                  .prepare('SELECT id, batch_id FROM upstream_staging_tasks WHERE id = ?')
-                  .get(plan.stagingTaskId) as { id: number; batch_id: string } | undefined;
-                if (taskRow) {
+                const taskRow = selectStagingTaskWithBatchStmt?.get(plan.stagingTaskId) as
+                  | {
+                      id: number;
+                      batch_id: string;
+                      entry_id: number;
+                      task_status: string;
+                      batch_status: string;
+                    }
+                  | undefined;
+                if (
+                  taskRow &&
+                  taskRow.batch_status !== 'cancelled' &&
+                  taskRow.task_status === 'failed' &&
+                  !hasConflictingActiveEntryTaskStmt?.get(Number(taskRow.entry_id), Number(taskRow.id))
+                ) {
                   this.db
                     .prepare(
                       "UPDATE upstream_staging_tasks SET status = 'unpacked', last_error = NULL, updated_at = ? WHERE id = ? AND status = 'failed'"
@@ -4450,10 +4523,21 @@ export class SafeArchiveUnpacker {
                 hasStagingTables &&
                 !hasNewerJobForTaskStmt.get(plan.stagingTaskId, plan.jobId)
               ) {
-                const taskRow = this.db
-                  .prepare('SELECT id, batch_id FROM upstream_staging_tasks WHERE id = ?')
-                  .get(plan.stagingTaskId) as { id: number; batch_id: string } | undefined;
-                if (taskRow) {
+                const taskRow = selectStagingTaskWithBatchStmt?.get(plan.stagingTaskId) as
+                  | {
+                      id: number;
+                      batch_id: string;
+                      entry_id: number;
+                      task_status: string;
+                      batch_status: string;
+                    }
+                  | undefined;
+                if (
+                  taskRow &&
+                  taskRow.batch_status !== 'cancelled' &&
+                  taskRow.task_status === 'failed' &&
+                  !hasConflictingActiveEntryTaskStmt?.get(Number(taskRow.entry_id), Number(taskRow.id))
+                ) {
                   const taskRes = this.db
                     .prepare(
                       "UPDATE upstream_staging_tasks SET status = 'downloaded', last_error = '等待区卷恢复在线后复核确认目标目录未移入等待区，可重新扫描并解包', updated_at = ? WHERE id = ? AND status = 'failed'"

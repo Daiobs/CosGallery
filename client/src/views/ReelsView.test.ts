@@ -1117,4 +1117,41 @@ describe('ReelsView', () => {
     expect(openReelSpy).toHaveBeenCalledWith(502);
     wrapper2.unmount();
   });
+
+  it('Post-PR71 P1-2: ignores stats -> null transition (auth reset) while storage is unavailable instead of triggering a false online reload', async () => {
+    const appStore = useAppStore();
+    const reelsStore = useReelsStore();
+    appStore.stats = {
+      storage: { available: false },
+      scan: { lastCompletedScan: null }
+    } as never;
+    routeMocks.route.params = {};
+    const loadInitialSpy = vi.spyOn(reelsStore, 'loadInitial').mockResolvedValue(undefined);
+
+    const wrapper = mount(ReelsView);
+    await flushPromises();
+    expect(loadInitialSpy).toHaveBeenCalledTimes(0);
+
+    // Simulate resetProtectedState() setting stats = null while storage is still offline
+    appStore.stats = null;
+    await flushPromises();
+    expect(loadInitialSpy).toHaveBeenCalledTimes(0);
+
+    // Returning to offline stats still does not reload
+    appStore.stats = {
+      storage: { available: false },
+      scan: { lastCompletedScan: null }
+    } as never;
+    await flushPromises();
+    expect(loadInitialSpy).toHaveBeenCalledTimes(0);
+
+    // Genuine recovery to available: true triggers exactly one reload
+    appStore.stats = {
+      storage: { available: true },
+      scan: { lastCompletedScan: null }
+    } as never;
+    await flushPromises();
+    expect(loadInitialSpy).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
+  });
 });

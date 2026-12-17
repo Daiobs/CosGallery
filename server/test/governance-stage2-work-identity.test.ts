@@ -1458,14 +1458,24 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
       seedLocalWork(db, 11, 200, 1, 'DriftedSet', 'CrossVolCreator-V2/DriftedSet', { postId: 201 });
       db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = 11 WHERE id = 1').run();
 
-      // Work 2: valid explicit primary copy (post 101) -> indexed and counted by ALL 3 readers!
+      // Work 2: valid explicit primary copy (post 101, 1 photo) -> indexed and counted by ALL 3 readers!
       seedWork(db, 2, 1, 'Valid Explicit Primary Work', null);
       seedLocalWork(db, 21, 100, 2, 'ValidSet', 'CrossVolCreator/ValidSet', { postId: 101 });
       db.prepare('UPDATE archive_catalog_works SET primary_local_work_id = 21 WHERE id = 2').run();
 
-      // Work 3: primary_local_work_id IS NULL, 1 valid copy (post 102) + 1 cross-volume drifted copy (post 202) ->
+      // P2-1 non-vacuous checkpoint BEFORE Work 3 exists: Work 1 (cross-volume drifted explicit primary)
+      // MUST be excluded (reverting gallery-statistics-repository.ts would leak Work 1 as {works: 2, photos: 2}).
+      expect(getGalleryStatistics(db)).toEqual({ creators: 1, works: 1, photos: 1 });
+
+      // Work 3: primary_local_work_id IS NULL, 1 valid copy (post 102 with 2 photos) + 1 cross-volume drifted copy (post 202 with 1 photo) ->
       // cross-volume copy must NOT inflate viable_copy_count to 2 and shadow the sole valid copy!
+      // Distinct photo counts (Work 1 = 1 photo, Work 2 = 1 photo, Work 3 = 2 photos) prevent any +1/-1 self-cancellation.
       seedPostWithImage(db, 102, 10, 'CrossVolCreator/ValidSoleSet', 1002);
+      db.prepare(
+        `INSERT INTO images (id, folder_id, filename, extension, relative_path, absolute_path, file_size, width, height, media_type, mime_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp, thumbnail_path, preview_path, is_deleted, is_trashed, created_at, updated_at)
+         VALUES (1003, 10, '002.jpg', '.jpg', 'CrossVolCreator/ValidSoleSet/002.jpg', '/lib/CrossVolCreator/ValidSoleSet/002.jpg', 2048, 800, 1200, 'image', 'image/jpeg', 'fp-1003', 1700000001003, ?, 1700000102, 't/1003.webp', 'p/1003.webp', 0, 0, ?, ?)`
+      ).run(NOW, NOW, NOW);
+      db.prepare('INSERT INTO post_items (post_id, image_id, position) VALUES (102, 1003, 2)').run();
       seedWork(db, 3, 1, 'Valid Sole Plus Drift Work', null);
       seedLocalWork(db, 31, 100, 3, 'ValidSoleSet', 'CrossVolCreator/ValidSoleSet', { postId: 102 });
       seedLocalWork(db, 32, 200, 3, 'DriftedSet2', 'CrossVolCreator-V2/DriftedSet2', { postId: 202 });
@@ -1486,7 +1496,7 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
       expect(projection.postToWork.get(202)).toBeUndefined();
       expect(projection.postToWork.get(101)?.workId).toBe(2);
       expect(projection.postToWork.get(102)?.workId).toBe(3);
-      expect(stats).toEqual({ creators: 1, works: 2, photos: 2 });
+      expect(stats).toEqual({ creators: 1, works: 2, photos: 3 });
     } finally {
       db.close();
     }

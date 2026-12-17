@@ -1962,7 +1962,7 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
                 lastSyncStatus: 'ok',
                 lastSyncError: null,
                 subscriptionCount: 2,
-                activeEntryCount: 4
+                circuitOpenCount: 0
               }
             ],
             syncSource: async () => ({

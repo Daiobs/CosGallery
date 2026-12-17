@@ -1686,5 +1686,228 @@ describe('Governance Stage 1 Track 1: G01/G03/G04/G05, Manual Retry-Cleanup Gate
         status: 'downloaded'
       });
     });
+
+    it('P2-2: recoverInterruptedJobs skips staging task write-back when batch is cancelled or entry_id is already active in a newer batch (no SQLITE_CONSTRAINT_UNIQUE rollback or resurrection)', async () => {
+      const now = new Date().toISOString();
+      const unpacker = createUnpacker();
+
+      // Case A: Cancelled batch with UNPACK_PUBLISH_NEEDS_REVIEW job whose target is not_moved ->
+      // converges unpack job to UNPACK_INTERRUPTED + clears publishIntent, but NEVER resurrects task inside cancelled batch!
+      const entryCancelled = insertEntry('E02CancelledBatch');
+      const cancelledBatchId = 'batch-e02-cancelled';
+      db.prepare(
+        `INSERT INTO upstream_staging_batches (id, cloud_root_path, topology_mode, local_unpack_inbox_root, max_creators, status, created_at, updated_at)
+         VALUES (?, '/cos', 'batch_flat_source', ?, 50, 'cancelled', ?, ?)`
+      ).run(cancelledBatchId, unpackInboxRoot, now, now);
+      const cancelledTaskId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_staging_tasks (
+               batch_id, subscription_id, entry_id, creator_id, source, source_collection_id, source_order,
+               expected_remote_filename, cloud_target_relative_dir, status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', 'post:9201', 1, '001.7z', 'ecytt__Stage1Creator', 'failed', ?, ?)`
+          )
+          .run(cancelledBatchId, subscriptionId, entryCancelled, creatorId, now, now).lastInsertRowid
+      );
+      const cancelledJobId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_unpack_jobs (
+               staging_task_id, subscription_id, entry_id, creator_id, source,
+               source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+               status, cleanup_status, error_code, error_detail, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', ?, '001.7z', 64, 1700000000000, 'sha-e02-cancel', 'failed', 'not_ready', 'UNPACK_PUBLISH_NEEDS_REVIEW', 'offline', ?, ?)`
+          )
+          .run(cancelledTaskId, subscriptionId, entryCancelled, creatorId, path.join(unpackInboxRoot, 'cancel-001.7z'), now, now)
+          .lastInsertRowid
+      );
+      const canonicalWait = await fs.realpath(waitingRoot);
+      const waitParent = path.join(waitingRoot, 'Stage1Creator');
+      await fs.mkdir(waitParent, { recursive: true });
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: cancelledJobId,
+        workdirProof: null,
+        publishIntent: {
+          version: 1,
+          unpackJobId: cancelledJobId,
+          creatorId,
+          targetVolumeId: 1,
+          waitingRoot: canonicalWait,
+          waitingRootKey: computeWaitingRootKey(canonicalWait),
+          waitingParentName: 'Stage1Creator',
+          waitingWorkDirName: 'NO.9201 Absent',
+          sourceDirDev: '1',
+          sourceDirIno: '2',
+          sourceDirMtimeNs: '3',
+          fileCount: 1,
+          totalBytes: 64,
+          manifestDigest: 'c'.repeat(64),
+          preparedAt: now
+        }
+      });
+
+      // Case B: Active entry_id conflict with idx_upstream_staging_active_entry ->
+      // entryRequeued has old failed task in batch-old AND a new active 'pending' task in batch-new.
+      const entryRequeued = insertEntry('E02RequeuedEntry');
+      const oldBatchId = 'batch-e02-old';
+      const newBatchId = 'batch-e02-new';
+      db.prepare(
+        `INSERT INTO upstream_staging_batches (id, cloud_root_path, topology_mode, local_unpack_inbox_root, max_creators, status, created_at, updated_at)
+         VALUES (?, '/cos', 'batch_flat_source', ?, 50, 'downloaded', ?, ?),
+                (?, '/cos', 'batch_flat_source', ?, 50, 'open', ?, ?)`
+      ).run(oldBatchId, unpackInboxRoot, now, now, newBatchId, unpackInboxRoot, now, now);
+      const oldTaskId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_staging_tasks (
+               batch_id, subscription_id, entry_id, creator_id, source, source_collection_id, source_order,
+               expected_remote_filename, cloud_target_relative_dir, status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', 'post:9202', 2, '002.7z', 'ecytt__Stage1Creator', 'failed', ?, ?)`
+          )
+          .run(oldBatchId, subscriptionId, entryRequeued, creatorId, now, now).lastInsertRowid
+      );
+      const newTaskId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_staging_tasks (
+               batch_id, subscription_id, entry_id, creator_id, source, source_collection_id, source_order,
+               expected_remote_filename, cloud_target_relative_dir, status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', 'post:9202', 2, '002.7z', 'ecytt__Stage1Creator', 'pending', ?, ?)`
+          )
+          .run(newBatchId, subscriptionId, entryRequeued, creatorId, now, now).lastInsertRowid
+      );
+      const conflictJobId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_unpack_jobs (
+               staging_task_id, subscription_id, entry_id, creator_id, source,
+               source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+               status, cleanup_status, error_code, error_detail, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', ?, '002.7z', 64, 1700000000000, 'sha-e02-conflict', 'failed', 'not_ready', 'UNPACK_PUBLISH_NEEDS_REVIEW', 'offline', ?, ?)`
+          )
+          .run(oldTaskId, subscriptionId, entryRequeued, creatorId, path.join(unpackInboxRoot, 'conflict-002.7z'), now, now)
+          .lastInsertRowid
+      );
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: conflictJobId,
+        workdirProof: null,
+        publishIntent: {
+          version: 1,
+          unpackJobId: conflictJobId,
+          creatorId,
+          targetVolumeId: 1,
+          waitingRoot: canonicalWait,
+          waitingRootKey: computeWaitingRootKey(canonicalWait),
+          waitingParentName: 'Stage1Creator',
+          waitingWorkDirName: 'NO.9202 Absent',
+          sourceDirDev: '1',
+          sourceDirIno: '2',
+          sourceDirMtimeNs: '3',
+          fileCount: 1,
+          totalBytes: 64,
+          manifestDigest: 'd'.repeat(64),
+          preparedAt: now
+        }
+      });
+
+      // Recovery MUST commit cleanly with ZERO SQLITE_CONSTRAINT_UNIQUE errors!
+      const summary = await unpacker.recoverInterruptedJobs();
+      expect(summary.recoveredJobIds).toEqual(expect.arrayContaining([cancelledJobId, conflictJobId]));
+      expect(summary.revertedTaskCount).toBe(0);
+
+      // Both unpack jobs converged and cleared publishIntent
+      expect(db.prepare('SELECT status, error_code FROM upstream_unpack_jobs WHERE id = ?').get(cancelledJobId)).toEqual({
+        status: 'failed',
+        error_code: 'UNPACK_INTERRUPTED'
+      });
+      expect(db.prepare('SELECT status, error_code FROM upstream_unpack_jobs WHERE id = ?').get(conflictJobId)).toEqual({
+        status: 'failed',
+        error_code: 'UNPACK_INTERRUPTED'
+      });
+      expect(readUpstreamUnpackRuntimeProof(db, cancelledJobId)?.publishIntent ?? null).toBeNull();
+      expect(readUpstreamUnpackRuntimeProof(db, conflictJobId)?.publishIntent ?? null).toBeNull();
+
+      // Cancelled batch task stayed 'failed' (NOT resurrected to 'downloaded') and new active task stayed 'pending'
+      expect(db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(cancelledTaskId)).toEqual({ status: 'failed' });
+      expect(db.prepare('SELECT status FROM upstream_staging_batches WHERE id = ?').get(cancelledBatchId)).toEqual({ status: 'cancelled' });
+      expect(db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(oldTaskId)).toEqual({ status: 'failed' });
+      expect(db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(newTaskId)).toEqual({ status: 'pending' });
+    });
+
+    it('P2-3: scanInbox and unpackItem only isolate/block when the latest unpack job is UNPACK_PUBLISH_NEEDS_REVIEW (or an older row still holds unconverged publishIntent)', async () => {
+      const now = new Date().toISOString();
+      const unpacker = createUnpacker();
+      const entryId = insertEntry('E02Superseded');
+      const archivePath = await writeArchive('p23-superseded.7z');
+
+      // Seed a superseded historical UNPACK_PUBLISH_NEEDS_REVIEW row (NO publishIntent) followed by a newer 'unpacked' row
+      const historicalJobId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_unpack_jobs (
+               staging_task_id, subscription_id, entry_id, creator_id, source,
+               source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+               status, cleanup_status, error_code, error_detail, created_at, updated_at
+             ) VALUES (NULL, ?, ?, ?, 'ecytt', ?, 'p23-superseded.7z', 64, 1700000000000, 'sha-hist-1', 'failed', 'not_ready', 'UNPACK_PUBLISH_NEEDS_REVIEW', 'old-history', ?, ?)`
+          )
+          .run(subscriptionId, entryId, creatorId, archivePath, now, now).lastInsertRowid
+      );
+      db.prepare(
+        `INSERT INTO upstream_unpack_jobs (
+           staging_task_id, subscription_id, entry_id, creator_id, source,
+           source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+           waiting_parent_name, waiting_work_dir_name, status, cleanup_status, created_at, updated_at
+         ) VALUES (NULL, ?, ?, ?, 'ecytt', ?, 'p23-superseded.7z', 64, 1700000000000, 'sha-hist-2', 'Stage1Creator', 'SupersededWork', 'ingested', 'recycled', ?, ?)`
+      ).run(subscriptionId, entryId, creatorId, archivePath, now, now);
+
+      // 1. Historical row without publishIntent MUST NOT poison scanInbox as publish_needs_review
+      const scannedSuperseded = await unpacker.scanInbox();
+      expect(
+        scannedSuperseded.ignoredItems.some(
+          (item) => item.relativePath.endsWith('p23-superseded.7z') && item.reason === 'publish_needs_review'
+        )
+      ).toBe(false);
+      expect(scannedSuperseded.manualItems.some((item) => item.archiveName === 'p23-superseded.7z')).toBe(true);
+
+      // 2. And unpacking a fresh archive targeting the same entry_id MUST NOT be 409-blocked by the superseded historical row!
+      const freshArchive = await writeArchive('p23-fresh-retry.7z');
+      const retryJob = await unpacker.unpackItem({ mode: 'manual', archivePath: freshArchive, source: 'ecytt', creatorId, entryId });
+      expect(retryJob.status).toBe('unpacked');
+
+      // 3. Conversely, if an older UNPACK_PUBLISH_NEEDS_REVIEW row STILL carries an unconverged publishIntent,
+      // BOTH scanInbox and unpackItem MUST still guard it!
+      const canonicalWait = await fs.realpath(waitingRoot);
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: historicalJobId,
+        workdirProof: null,
+        publishIntent: {
+          version: 1,
+          unpackJobId: historicalJobId,
+          creatorId,
+          targetVolumeId: 1,
+          waitingRoot: canonicalWait,
+          waitingRootKey: computeWaitingRootKey(canonicalWait),
+          waitingParentName: 'Stage1Creator',
+          waitingWorkDirName: 'StillUnconverged',
+          sourceDirDev: '1',
+          sourceDirIno: '2',
+          sourceDirMtimeNs: '3',
+          fileCount: 1,
+          totalBytes: 64,
+          manifestDigest: 'e'.repeat(64),
+          preparedAt: now
+        }
+      });
+      const scannedWithLiveIntent = await unpacker.scanInbox();
+      expect(scannedWithLiveIntent.ignoredItems).toContainEqual(
+        expect.objectContaining({ relativePath: 'manual/p23-superseded.7z', reason: 'publish_needs_review' })
+      );
+      await expect(
+        unpacker.unpackItem({ mode: 'manual', archivePath, source: 'ecytt', creatorId, entryId })
+      ).rejects.toMatchObject({ status: 409, code: 'UNPACK_PUBLISH_NEEDS_REVIEW' });
+    });
   });
 });

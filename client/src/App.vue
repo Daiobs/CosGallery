@@ -393,16 +393,22 @@ const libraryRecoveryVersion = ref(0);
 const preserveRouteOnLibraryRecovery = computed(() =>
   displayRoute.value?.name === 'settings' ||
   displayRoute.value?.name === 'archive-catalog' ||
+  displayRoute.value?.name === 'work-tags' ||
   Boolean(displayRoute.value?.matched.some((record) => record.name === 'creator-admission'))
 );
 
 // P2-06 + M-06: Single-point automatic recovery when library storage returns online
-// (isLibraryUnavailable: true -> false). Pre-flush ensures stuck views unmount before
-// their post-watchers run (preventing double fetches) while preserving stateful admin workspaces.
+// (isLibraryUnavailable: true -> false AND stats.storage.available === true, ignoring
+// resetProtectedState() stats=null transitions during auth switches). Pre-flush ensures
+// stuck views unmount before their post-watchers run while preserving stateful admin workspaces.
 watch(
   () => appStore.isLibraryUnavailable,
   (unavailable, wasUnavailable) => {
-    if (wasUnavailable !== true || unavailable !== false) {
+    if (
+      wasUnavailable !== true ||
+      unavailable !== false ||
+      appStore.stats?.storage.available !== true
+    ) {
       return;
     }
     clearVideoStoryboardCache();

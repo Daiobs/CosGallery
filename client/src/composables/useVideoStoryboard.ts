@@ -221,6 +221,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
 
   let controller: AbortController | null = null;
   let inFlightKey: string | null = null;
+  let inFlightEpoch: number | null = null;
   let currentLoadedKey: string | null = null;
   let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
   let scheduledKey: string | null = null;
@@ -240,6 +241,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
       controller = null;
     }
     inFlightKey = null;
+    inFlightEpoch = null;
   }
 
   function cancelPending(): void {
@@ -253,13 +255,14 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
 
   async function fetchStoryboard(mediaId: number, key: string, fromWarmHint: boolean): Promise<void> {
     if (disposed) return;
-    if (inFlightKey === key && controller) return;
+    if (inFlightKey === key && inFlightEpoch === cacheEpoch && controller) return;
 
     cancelPending();
     const requestEpoch = cacheEpoch;
     const activeController = new AbortController();
     controller = activeController;
     inFlightKey = key;
+    inFlightEpoch = requestEpoch;
 
     const endpoint =
       options.scope === 'reels'
@@ -325,6 +328,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
       if (controller === activeController) {
         controller = null;
         inFlightKey = null;
+        inFlightEpoch = null;
       }
     }
   }
@@ -344,7 +348,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
     }
     const isWarmReady = Boolean(options.storyboardReady?.());
     if (isBlockedByUnavailableCache(key, isWarmReady) || isInTransientCooldown(key)) return;
-    if (inFlightKey === key && controller) return;
+    if (inFlightKey === key && inFlightEpoch === cacheEpoch && controller) return;
 
     clearPrewarmTimer();
     void fetchStoryboard(mediaId, key, isWarmReady);

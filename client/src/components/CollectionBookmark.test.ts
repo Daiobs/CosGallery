@@ -591,4 +591,102 @@ describe('CollectionBookmark', () => {
       wrapper.unmount();
     }
   });
+
+  it('Post-PR71 P2-6: guards handleBookmarkClick, submitCreate, and toggleCollection against cross-mode (shared -> local) late responses', async () => {
+    const item = createFeedItem(501);
+    const collectionsStore = useCollectionsStore();
+    const savedCollection = createCollection('saved', 'Saved', true);
+    const travelCollection = createCollection('travel', 'Travel');
+    const membershipPayload = {
+      imageId: item.id,
+      isSaved: false,
+      items: [createMembership(savedCollection, false), createMembership(travelCollection, false)]
+    };
+
+    collectionsStore.$patch({
+      mode: 'shared',
+      items: [savedCollection, travelCollection],
+      membershipByImageId: { [item.id]: membershipPayload }
+    });
+    vi.spyOn(collectionsStore, 'fetchMembership').mockResolvedValue(membershipPayload);
+
+    let finishQuickSave!: (err?: string) => void;
+    vi.spyOn(collectionsStore, 'toggleDefaultSave').mockImplementationOnce(
+      () => new Promise((resolve) => { finishQuickSave = resolve; })
+    );
+
+    const wrapper = mount(CollectionBookmark, {
+      attachTo: document.body,
+      props: { item, placement: 'feed' },
+      global: { stubs: { ResilientImage: { template: '<img data-test="cover" />' } } }
+    });
+
+    try {
+      // 1. handleBookmarkClick: switch mode shared -> local before toggleDefaultSave settles -> no stale quickError in local mode
+      await wrapper.get('.collection-bookmark__button').trigger('click');
+      await flushPromises();
+      collectionsStore.$patch({ mode: 'local' });
+      await flushPromises();
+      finishQuickSave('Stale shared quick-save error');
+      await flushPromises();
+      expect(wrapper.find('[data-test=bookmark-action-error]').exists()).toBe(false);
+
+      // 2. submitCreate: switch mode local -> shared while createAndAdd is in flight ->
+      //    creatingCollection resets, new popover opened in shared mode stays open, stale local rejection/resolution does NOT leak!
+      let rejectStaleCreate!: (error: Error) => void;
+      vi.spyOn(collectionsStore, 'createAndAdd').mockImplementationOnce(
+        () => new Promise((_resolve, reject) => { rejectStaleCreate = reject; })
+      );
+      await wrapper.get('.collection-bookmark').trigger('focusin');
+      vi.advanceTimersByTime(1_000);
+      await flushPromises();
+      document.body.querySelector<HTMLButtonElement>('.collection-bookmark__create-button')!.click();
+      await flushPromises();
+      const input = document.body.querySelector<HTMLInputElement>('.collection-bookmark__input')!;
+      input.value = 'OldLocal';
+      input.dispatchEvent(new Event('input'));
+      await flushPromises();
+      document.body.querySelector<HTMLFormElement>('.collection-bookmark__create')!.dispatchEvent(
+        new Event('submit', { bubbles: true, cancelable: true })
+      );
+      await flushPromises();
+
+      // Switch to shared mode and open a fresh popover in shared mode
+      collectionsStore.$patch({ mode: 'shared' });
+      await flushPromises();
+      expect(document.querySelector('.collection-bookmark__popover')).toBeNull();
+      await wrapper.get('.collection-bookmark').trigger('focusin');
+      vi.advanceTimersByTime(1_000);
+      await flushPromises();
+      expect(document.querySelector('.collection-bookmark__popover')).not.toBeNull();
+
+      // Stale local createAndAdd rejects now -> MUST NOT leak error into shared popover!
+      rejectStaleCreate(new Error('Stale local create error'));
+      await flushPromises();
+      expect(document.querySelector('.collection-bookmark__error')).toBeNull();
+      expect(document.querySelector('.collection-bookmark__popover')).not.toBeNull();
+
+      // 3. toggleCollection: switch mode shared -> local while toggleCollectionMembership is in flight ->
+      //    late shared completion MUST NOT close a newly opened local popover!
+      let resolveStaleToggle!: () => void;
+      vi.spyOn(collectionsStore, 'toggleCollectionMembership').mockImplementationOnce(
+        () => new Promise<void>((resolve) => { resolveStaleToggle = resolve; })
+      );
+      document.body.querySelector<HTMLButtonElement>('.collection-bookmark__row')!.click();
+      await flushPromises();
+
+      collectionsStore.$patch({ mode: 'local' });
+      await flushPromises();
+      await wrapper.get('.collection-bookmark').trigger('focusin');
+      vi.advanceTimersByTime(1_000);
+      await flushPromises();
+      expect(document.querySelector('.collection-bookmark__popover')).not.toBeNull();
+
+      resolveStaleToggle();
+      await flushPromises();
+      expect(document.querySelector('.collection-bookmark__popover')).not.toBeNull();
+    } finally {
+      wrapper.unmount();
+    }
+  });
 });

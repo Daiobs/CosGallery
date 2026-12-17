@@ -26,8 +26,9 @@ interface LikesRuntimeState {
     promise: Promise<void>;
   } | null;
   pendingOwners: Map<number, symbol>;
-  removedItemEpochs: Map<number, number>;
-  removedFolderEpochs: Map<string, number>;
+  removedItemVersions: Map<number, number>;
+  removedFolderVersions: Map<string, number>;
+  itemMutationVersions: Map<number, { version: number; liked: boolean; item: FeedItem | null }>;
   mutationVersion: number;
 }
 
@@ -39,8 +40,9 @@ function getLikesRuntime(state: LikesState): LikesRuntimeState {
     runtime = {
       inFlightInit: null,
       pendingOwners: new Map(),
-      removedItemEpochs: new Map(),
-      removedFolderEpochs: new Map(),
+      removedItemVersions: new Map(),
+      removedFolderVersions: new Map(),
+      itemMutationVersions: new Map(),
       mutationVersion: 0
     };
     runtimeStateByStore.set(state, runtime);
@@ -209,8 +211,9 @@ export const useLikesStore = defineStore('likes', {
 
       runtime.inFlightInit = null;
       runtime.pendingOwners.clear();
-      runtime.removedItemEpochs.clear();
-      runtime.removedFolderEpochs.clear();
+      runtime.removedItemVersions.clear();
+      runtime.removedFolderVersions.clear();
+      runtime.itemMutationVersions.clear();
       runtime.mutationVersion += 1;
       this.stateGeneration += 1;
       this.initializeRequestToken += 1;
@@ -255,8 +258,9 @@ export const useLikesStore = defineStore('likes', {
         // so late shared responses/rollbacks can never pollute guest local favorites (or vice versa).
         runtime.inFlightInit = null;
         runtime.pendingOwners.clear();
-        runtime.removedItemEpochs.clear();
-        runtime.removedFolderEpochs.clear();
+        runtime.removedItemVersions.clear();
+        runtime.removedFolderVersions.clear();
+        runtime.itemMutationVersions.clear();
         runtime.mutationVersion += 1;
         this.stateGeneration += 1;
         this.initialized = false;
@@ -284,25 +288,45 @@ export const useLikesStore = defineStore('likes', {
               return;
             }
             if (runtime.mutationVersion !== startMutationVersion) {
-              // Preserve local deletions and currently pending optimistic toggles that occurred
-              // while fetchLikes() was in flight so stale snapshots cannot resurrect or wipe them.
-              const pendingSet = new Set(this.pendingIds);
+              // Merge ONLY mutations stamped strictly after startMutationVersion so:
+              // 1) previously deleted items restored from trash are NOT permanently filtered out,
+              // 2) both pending and fast-completed toggleLike mutations since fetchLikes() started
+              //    win over the older server snapshot,
+              // 3) concurrent removeImage/removeFolderItems since fetchLikes() started stay excluded.
               const currentItemById = new Map(this.items.map((entry) => [entry.id, entry]));
-              const currentLikedSet = new Set(this.likedIds);
               const mergedItems: FeedItem[] = [];
               const seen = new Set<number>();
 
               for (const entry of this.items) {
-                if (pendingSet.has(entry.id) && currentLikedSet.has(entry.id) && !seen.has(entry.id)) {
+                const mut = runtime.itemMutationVersions.get(entry.id);
+                if (!mut || mut.version <= startMutationVersion || !mut.liked) continue;
+                const folderRemovedVer = runtime.removedFolderVersions.get(entry.folderSlug) ?? 0;
+                if (folderRemovedVer > mut.version) continue;
+                if (!seen.has(entry.id)) {
                   mergedItems.push(entry);
                   seen.add(entry.id);
                 }
               }
+              for (const [itemId, mut] of runtime.itemMutationVersions.entries()) {
+                if (seen.has(itemId) || mut.version <= startMutationVersion || !mut.liked || !mut.item) continue;
+                const folderRemovedVer = runtime.removedFolderVersions.get(mut.item.folderSlug) ?? 0;
+                if (folderRemovedVer > mut.version) continue;
+                mergedItems.push(currentItemById.get(itemId) ?? mut.item);
+                seen.add(itemId);
+              }
               for (const entry of payload.items) {
                 if (seen.has(entry.id)) continue;
-                if (pendingSet.has(entry.id) && !currentLikedSet.has(entry.id)) continue;
-                if ((runtime.removedItemEpochs.get(entry.id) ?? 0) > 0) continue;
-                if ((runtime.removedFolderEpochs.get(entry.folderSlug) ?? 0) > 0) continue;
+                const mut = runtime.itemMutationVersions.get(entry.id);
+                const folderRemovedVer = runtime.removedFolderVersions.get(entry.folderSlug) ?? 0;
+                if (mut && mut.version > startMutationVersion) {
+                  if (!mut.liked || folderRemovedVer > mut.version) continue;
+                  mergedItems.push(currentItemById.get(entry.id) ?? mut.item ?? entry);
+                  seen.add(entry.id);
+                  continue;
+                }
+                const itemRemovedVer = runtime.removedItemVersions.get(entry.id) ?? 0;
+                if (itemRemovedVer > startMutationVersion) continue;
+                if (folderRemovedVer > startMutationVersion) continue;
                 mergedItems.push(currentItemById.get(entry.id) ?? entry);
                 seen.add(entry.id);
               }
@@ -360,7 +384,7 @@ export const useLikesStore = defineStore('likes', {
 
     async toggleLike(item: FeedItem) {
       const authStore = useAuthStore();
-      if (!authStore.canUseSavedItems || this.pendingIds.includes(item.id)) {
+      if (!authStore.canUseSavedItems) {
         return;
       }
 
@@ -369,16 +393,23 @@ export const useLikesStore = defineStore('likes', {
       if (this.mode !== mode) {
         runtime.inFlightInit = null;
         runtime.pendingOwners.clear();
-        runtime.removedItemEpochs.clear();
-        runtime.removedFolderEpochs.clear();
+        runtime.removedItemVersions.clear();
+        runtime.removedFolderVersions.clear();
+        runtime.itemMutationVersions.clear();
+        runtime.mutationVersion += 1;
         this.stateGeneration += 1;
         this.initializeRequestToken += 1;
         this.items = [];
         this.likedIds = [];
         this.pendingIds = [];
+        this.loading = false;
+        this.error = null;
         this.actionErrors = {};
         this.initialized = false;
         this.mode = mode;
+      }
+      if (this.pendingIds.includes(item.id)) {
+        return;
       }
       if (mode === 'local' && !this.initialized) {
         // Hydrate existing local favorites before mutating so an early toggle never wipes localStorage.
@@ -387,11 +418,16 @@ export const useLikesStore = defineStore('likes', {
       }
 
       const generation = this.stateGeneration;
-      const itemRemovedEpoch = runtime.removedItemEpochs.get(item.id) ?? 0;
-      const folderRemovedEpoch = runtime.removedFolderEpochs.get(item.folderSlug) ?? 0;
+      const itemRemovedVersion = runtime.removedItemVersions.get(item.id) ?? 0;
+      const folderRemovedVersion = runtime.removedFolderVersions.get(item.folderSlug) ?? 0;
       const lockOwner = Symbol('toggleLike');
       const wasLiked = this.likedIds.includes(item.id);
-      runtime.mutationVersion += 1;
+      const nextMutationVersion = ++runtime.mutationVersion;
+      runtime.itemMutationVersions.set(item.id, {
+        version: nextMutationVersion,
+        liked: !wasLiked,
+        item: wasLiked ? null : item
+      });
       runtime.pendingOwners.set(item.id, lockOwner);
       this.pendingIds.push(item.id);
       delete this.actionErrors[item.id];
@@ -414,19 +450,24 @@ export const useLikesStore = defineStore('likes', {
           await likeImage(item.id);
         }
       } catch (error) {
-        const currentItemRemovedEpoch = runtime.removedItemEpochs.get(item.id) ?? 0;
-        const currentFolderRemovedEpoch = runtime.removedFolderEpochs.get(item.folderSlug) ?? 0;
+        const currentItemRemovedVersion = runtime.removedItemVersions.get(item.id) ?? 0;
+        const currentFolderRemovedVersion = runtime.removedFolderVersions.get(item.folderSlug) ?? 0;
         if (
           generation !== this.stateGeneration ||
           this.mode !== mode ||
-          currentItemRemovedEpoch !== itemRemovedEpoch ||
-          currentFolderRemovedEpoch !== folderRemovedEpoch
+          currentItemRemovedVersion !== itemRemovedVersion ||
+          currentFolderRemovedVersion !== folderRemovedVersion
         ) {
           // Session/mode changed or this item was deleted while request was in flight:
           // do NOT resurrect deleted items or pollute a different session/mode.
           return;
         }
-        runtime.mutationVersion += 1;
+        const rollbackMutationVersion = ++runtime.mutationVersion;
+        runtime.itemMutationVersions.set(item.id, {
+          version: rollbackMutationVersion,
+          liked: wasLiked,
+          item: wasLiked ? item : null
+        });
         if (wasLiked) {
           this.likedIds = [item.id, ...this.likedIds.filter((id) => id !== item.id)];
           this.items = [item, ...this.items.filter((entry) => entry.id !== item.id)];
@@ -452,8 +493,9 @@ export const useLikesStore = defineStore('likes', {
 
     removeImage(id: number) {
       const runtime = getLikesRuntime(this.$state);
-      runtime.mutationVersion += 1;
-      runtime.removedItemEpochs.set(id, (runtime.removedItemEpochs.get(id) ?? 0) + 1);
+      const nextVersion = ++runtime.mutationVersion;
+      runtime.removedItemVersions.set(id, nextVersion);
+      runtime.itemMutationVersions.set(id, { version: nextVersion, liked: false, item: null });
       runtime.pendingOwners.delete(id);
       this.likedIds = this.likedIds.filter((entry) => entry !== id);
       this.items = this.items.filter((entry) => entry.id !== id);
@@ -468,10 +510,11 @@ export const useLikesStore = defineStore('likes', {
     removeFolderItems(folderSlug: string) {
       const runtime = getLikesRuntime(this.$state);
       const removedIds = new Set(this.items.filter((item) => item.folderSlug === folderSlug).map((item) => item.id));
-      runtime.mutationVersion += 1;
-      runtime.removedFolderEpochs.set(folderSlug, (runtime.removedFolderEpochs.get(folderSlug) ?? 0) + 1);
+      const nextVersion = ++runtime.mutationVersion;
+      runtime.removedFolderVersions.set(folderSlug, nextVersion);
       for (const id of removedIds) {
-        runtime.removedItemEpochs.set(id, (runtime.removedItemEpochs.get(id) ?? 0) + 1);
+        runtime.removedItemVersions.set(id, nextVersion);
+        runtime.itemMutationVersions.set(id, { version: nextVersion, liked: false, item: null });
         runtime.pendingOwners.delete(id);
         delete this.actionErrors[id];
       }

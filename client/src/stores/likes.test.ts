@@ -178,4 +178,83 @@ describe('like action recovery', () => {
     expect(store.likedIds).toEqual([100, 99]);
     expect(JSON.parse(window.localStorage.getItem('foldergram-local-favorites')!).map((i: FeedItem) => i.id)).toEqual([100, 99]);
   });
+
+  it('Post-PR71 P2-4 & P2-5: preserves restored trash items & fast-completed toggles across slow fetchLikes merge, and clears loading/old pendingIds on toggleLike mode switch', async () => {
+    const authStore = useAuthStore();
+    authStore.$patch({ likesMode: 'shared', capabilities: { canUseSharedLikes: true, canUseLocalFavorites: false } });
+    const store = useLikesStore();
+    const item10 = createFeedItem(10);
+    const item20 = createFeedItem(20);
+    const item30 = createFeedItem(30);
+    const item40 = createFeedItem(40);
+    store.syncFromItems([item10, item20, item30], 'shared');
+    store.initialized = true;
+
+    // P2-4: Delete item 10 earlier in the session, then restore it from trash.
+    // During a later slow fetchLikes(), fast-completed toggles on item 40 (like) and item 30 (unlike) finish BEFORE fetchLikes() resolves.
+    store.removeImage(10);
+    expect(store.isLiked(10)).toBe(false);
+
+    let resolveSlowFetch!: (payload: { items: FeedItem[] }) => void;
+    vi.spyOn(galleryApi, 'fetchLikes').mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSlowFetch = resolve as never; })
+    );
+    vi.spyOn(galleryApi, 'likeImage').mockResolvedValueOnce({ imageId: 40, liked: true });
+    vi.spyOn(galleryApi, 'unlikeImage').mockResolvedValueOnce({ imageId: 30, liked: false });
+
+    const slowInit = store.initialize(true);
+    await vi.waitFor(() => expect(resolveSlowFetch).toBeTypeOf('function'));
+
+    // Both toggles complete fast and leave pendingIds before fetchLikes resolves
+    await store.toggleLike(item40);
+    await store.toggleLike(item30);
+    expect(store.pendingIds).toEqual([]);
+    expect(store.isLiked(40)).toBe(true);
+    expect(store.isLiked(30)).toBe(false);
+
+    // Server snapshot contains restored item10, item20, and stale item30 (without new item40)
+    resolveSlowFetch({ items: [item10, item20, item30] });
+    await slowInit;
+
+    // Restored item10 is NOT swallowed, fast-completed like item40 is preserved, fast-completed unlike item30 is NOT resurrected!
+    expect(store.isLiked(10)).toBe(true);
+    expect(store.isLiked(20)).toBe(true);
+    expect(store.isLiked(40)).toBe(true);
+    expect(store.isLiked(30)).toBe(false);
+
+    // P2-5: In-flight shared initialize() + pending shared toggleLike(10), then auth switches to local and user clicks toggleLike(10) immediately
+    let resolveStaleInit!: (payload: { items: FeedItem[] }) => void;
+    vi.spyOn(galleryApi, 'fetchLikes').mockImplementationOnce(
+      () => new Promise((resolve) => { resolveStaleInit = resolve as never; })
+    );
+    let rejectStaleUnlike!: (error: Error) => void;
+    vi.spyOn(galleryApi, 'unlikeImage').mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectStaleUnlike = reject; })
+    );
+
+    const staleInit = store.initialize(true);
+    const staleToggle = store.toggleLike(item10);
+    await vi.waitFor(() => expect(resolveStaleInit).toBeTypeOf('function'));
+    await vi.waitFor(() => expect(rejectStaleUnlike).toBeTypeOf('function'));
+    expect(store.loading).toBe(true);
+    expect(store.isPending(10)).toBe(true);
+
+    // Switch to guest local mode and click item10 directly via toggleLike()
+    window.localStorage.clear();
+    authStore.$patch({ likesMode: 'local', capabilities: { canUseSharedLikes: false, canUseLocalFavorites: true } });
+    await store.toggleLike(item10);
+
+    // Old shared pendingIds must NOT block local toggle, and loading must be cleared (NOT permanently stuck true)!
+    expect(store.mode).toBe('local');
+    expect(store.loading).toBe(false);
+    expect(store.isLiked(10)).toBe(true);
+
+    // Stale shared promises settle afterward without touching local state or loading
+    resolveStaleInit({ items: [item20] });
+    rejectStaleUnlike(new Error('401'));
+    await Promise.all([staleInit, staleToggle]);
+    expect(store.mode).toBe('local');
+    expect(store.loading).toBe(false);
+    expect(store.likedIds).toEqual([10]);
+  });
 });

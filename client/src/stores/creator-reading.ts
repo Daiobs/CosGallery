@@ -20,7 +20,7 @@ export const useCreatorReadingStore = defineStore('creator-reading', {
     libraryPages: {} as Record<string, { items: CosGalleryCreator[]; total: number; scrollY: number }>
   }),
   actions: {
-    invalidate() { this.pages = {}; this.libraryPages = {}; this.generation += 1; },
+    invalidate() { this.pages = {}; this.libraryPages = {}; this.lastCaptionUpdate = null; this.generation += 1; },
     updateImageCaption(id: number, caption: string | null) {
       for (const state of Object.values(this.pages)) {
         if (state.items.some((item) => item.id === id)) {

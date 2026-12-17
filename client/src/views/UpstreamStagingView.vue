@@ -657,6 +657,7 @@ function formatCancelBatchNotice(batchId: string, res: CancelUpstreamStagingBatc
   const cancelledCount = res.cancelledTaskCount ?? res.cancelledCount ?? 0;
   const skippedClaimed = res.skippedClaimedCount ?? 0;
   const skippedIntent = res.skippedUnresolvedIntentCount ?? 0;
+  const skippedNeedsReview = res.skippedNeedsReviewCount ?? 0;
   const skippedUnpacked = res.skippedUnpackedCount ?? 0;
   const skippedIngested = res.skippedIngestedCount ?? 0;
 
@@ -666,6 +667,9 @@ function formatCancelBatchNotice(batchId: string, res: CancelUpstreamStagingBatc
   }
   if (skippedIntent > 0) {
     preservedParts.push(`保留 ${skippedIntent} 条含未决云端转存意图任务（未清除租约与证据，未撤回外部云端操作）`);
+  }
+  if (skippedNeedsReview > 0) {
+    preservedParts.push(`保留 ${skippedNeedsReview} 条等待区发布待复核任务（需恢复复验后再处理）`);
   }
   if (skippedUnpacked > 0) {
     preservedParts.push(`保留 ${skippedUnpacked} 条已解包任务`);
@@ -678,7 +682,7 @@ function formatCancelBatchNotice(batchId: string, res: CancelUpstreamStagingBatc
     return `已取消批次 ${batchId}（共取消 ${cancelledCount} 条未完成任务）。`;
   }
 
-  if (skippedClaimed > 0 || skippedIntent > 0) {
+  if (skippedClaimed > 0 || skippedIntent > 0 || skippedNeedsReview > 0) {
     if (cancelledCount > 0) {
       return `已取消批次 ${batchId} 中的 ${cancelledCount} 条可取消任务；批次未整体标记为已取消，已${preservedParts.join('，')}。`;
     }
