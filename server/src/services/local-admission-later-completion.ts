@@ -95,6 +95,38 @@ export function laterAdmissionCompletions(db:DatabaseSync,batchIds:string[]):Map
   return result;
 }
 
+export const CONFIRMED_PLAN_REF_JSON = '{"planRef":true}';
+
+export function isConfirmedPlanRef(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  if (raw === CONFIRMED_PLAN_REF_JSON) return true;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return (
+      Boolean(parsed) &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      (parsed as { planRef?: unknown }).planRef === true &&
+      !Array.isArray((parsed as { items?: unknown }).items)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function resolveBatchConfirmedPlanJson(
+  db: DatabaseSync,
+  batchId: string,
+  confirmedJson: string | null | undefined
+): string | null {
+  if (!confirmedJson) return null;
+  if (!isConfirmedPlanRef(confirmedJson)) return confirmedJson;
+  const planRow = db
+    .prepare('SELECT payload_json FROM archive_local_admission_plans WHERE plan_id = ?')
+    .get(batchId) as { payload_json?: string | null } | undefined;
+  return typeof planRow?.payload_json === 'string' && planRow.payload_json ? planRow.payload_json : null;
+}
+
 export function assertNoLaterAdmissionCompletion(db:DatabaseSync,batchId:string,itemKeys?:string[]) {
   const covered=laterAdmissionCompletions(db,[batchId]);
   if([...covered].some(([key,value])=>value.status==='completed_later'&&(!itemKeys||itemKeys.some(itemKey=>key===admissionItemIdentity(batchId,itemKey)))))

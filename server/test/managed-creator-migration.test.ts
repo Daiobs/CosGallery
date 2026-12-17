@@ -21,6 +21,7 @@ describe('000016 reversible managed-creator migration',()=>{
       // references 000022 state, whose triggers reference 000016 fields.
       db.exec(schemaSql.replace(workRemovalSchemaSql,''));
       db.exec('DROP INDEX IF EXISTS idx_archive_local_creator_active_rel_ci;');
+      db.exec('DROP TRIGGER IF EXISTS rc_dirty_archive_catalog_local_works_retained_update;');
       db.exec(evidenceDown);db.exec(sortDown);db.exec(catalogDown);db.exec(down);
       db.exec(`INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id,created_at,updated_at)
         VALUES(42,'Historical','historical','liked','R18','hentaiclub','old-name','old-created','old-updated');

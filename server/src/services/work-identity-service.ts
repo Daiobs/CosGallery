@@ -2,8 +2,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { assertPathNotRemoved, assertWorkNotRemoved } from './work-removal-guards.js';
-import { assertCreatorVolumeInvariants, resolveVolumeIdByRootPath } from '../db/storage-volume-bootstrap.js';
-import { tableHasColumn } from '../db/schema-compat.js';
+import { assertCreatorVolumeInvariants, PRIMARY_VOLUME_ID, resolveVolumeIdByRootPath } from '../db/storage-volume-bootstrap.js';
+import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import { canonicalizeLocalIngestPathSync } from '../utils/local-ingest-paths.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 
@@ -288,16 +288,200 @@ export class WorkIdentityService {
       ) {
         throw new Error('Post already belongs to another local copy');
       }
-      this.database.prepare('UPDATE archive_catalog_local_works SET post_id = ? WHERE id = ?').run(postId, localWorkId);
-      const count = this.database
-        .prepare('SELECT COUNT(*) n FROM archive_catalog_local_works WHERE work_id = ?')
+      this.database
+        .prepare(
+          `UPDATE archive_catalog_local_works
+           SET post_id = ?,
+               identity_policy = CASE WHEN identity_policy = 'auto' THEN 'manual' ELSE identity_policy END
+           WHERE id = ?`
+        )
+        .run(postId, localWorkId);
+      const activeCount = this.database
+        .prepare('SELECT COUNT(*) n FROM archive_catalog_local_works WHERE work_id = ? AND is_active = 1')
         .get(local.work_id) as { n: number };
-      if (count.n === 1) {
+      if (activeCount.n === 1) {
         this.database
-          .prepare('UPDATE archive_catalog_works SET primary_local_work_id = ? WHERE id = ? AND primary_local_work_id IS NULL')
+          .prepare(
+            `UPDATE archive_catalog_works
+             SET primary_local_work_id = COALESCE(primary_local_work_id, ?),
+                 title_policy = 'manual'
+             WHERE id = ?`
+          )
           .run(localWorkId, local.work_id);
+      } else {
+        this.database
+          .prepare("UPDATE archive_catalog_works SET title_policy = 'manual' WHERE id = ? AND title_policy = 'auto'")
+          .run(local.work_id);
       }
     });
+  }
+
+  /**
+   * Fail-closed attempt to bind an active matched `post_id IS NULL` local copy to its unique
+   * same-volume, same-folder visible Post backed by usable indexed media. Never writes
+   * `archive_catalog_work_decisions` (preserving legacy coverage semantics) and returns `false`
+   * on any missing index, ambiguity, occupancy conflict, or removed Work.
+   */
+  tryAttachUniqueUsablePost(localWorkId: number): boolean {
+    const hasVolumeId =
+      tableHasColumn(this.database, 'folders', 'volume_id') &&
+      tableHasColumn(this.database, 'archive_catalog_local_creator_folders', 'volume_id');
+    const row = this.database
+      .prepare(
+        `SELECT lw.id AS local_work_id,
+                lw.work_id,
+                lw.post_id,
+                lw.is_active AS local_active,
+                lw.match_status AS local_match_status,
+                lw.relative_path AS work_rel,
+                lf.gallery_folder_id,
+                lf.is_active AS folder_active,
+                lf.match_status AS folder_match_status,
+                lf.root_path AS folder_root_path,
+                lf.relative_path AS folder_rel
+                ${hasVolumeId ? ', lf.volume_id AS local_volume_id' : ''}
+         FROM archive_catalog_local_works lw
+         JOIN archive_catalog_local_creator_folders lf ON lf.id = lw.local_creator_folder_id
+         WHERE lw.id = ?`
+      )
+      .get(localWorkId) as
+      | {
+          local_work_id: number;
+          work_id: number | null;
+          post_id: number | null;
+          local_active: number;
+          local_match_status: string;
+          work_rel: string;
+          gallery_folder_id: number | null;
+          folder_active: number;
+          folder_match_status: string;
+          folder_root_path: string;
+          folder_rel: string;
+          local_volume_id?: number;
+        }
+      | undefined;
+    if (
+      !row ||
+      row.post_id !== null ||
+      row.work_id === null ||
+      row.local_active !== 1 ||
+      row.local_match_status !== 'matched' ||
+      row.folder_active !== 1 ||
+      row.folder_match_status !== 'matched' ||
+      row.gallery_folder_id === null
+    ) {
+      return false;
+    }
+
+    let canonicalFolderRel = row.folder_rel;
+    try {
+      const nextRoot = canonicalizeLocalIngestPathSync(row.folder_root_path);
+      const nextFolder = canonicalizeLocalIngestPathSync(path.resolve(row.folder_root_path, row.folder_rel));
+      canonicalFolderRel = path.relative(nextRoot, nextFolder);
+    } catch {
+      // Fall back to stored folder_rel for virtual/unmounted paths.
+    }
+    const folderNorm = normalizeRelativeSlashPath(canonicalFolderRel);
+    const workNorm = normalizeRelativeSlashPath(row.work_rel);
+    if (!folderNorm || !workNorm) return false;
+    const canonicalSourcePath = workNorm.startsWith(`${folderNorm}/`) ? workNorm : `${folderNorm}/${workNorm}`;
+    const slashVariants = [
+      canonicalSourcePath,
+      `${canonicalSourcePath}/`,
+      canonicalSourcePath.replaceAll('/', '\\'),
+      `${canonicalSourcePath.replaceAll('/', '\\')}\\`
+    ];
+    const volumeId = row.local_volume_id ?? PRIMARY_VOLUME_ID;
+    const posts = this.database
+      .prepare(
+        `SELECT p.id
+         FROM posts p
+         JOIN folders pf ON pf.id = p.folder_id
+         WHERE p.folder_id = ?
+           AND pf.role = 'normal'
+           ${hasVolumeId ? 'AND pf.volume_id = ?' : ''}
+           AND p.is_deleted = 0
+           AND p.deleted_at IS NULL
+           AND p.is_trashed = 0
+           AND p.source_path IN (?, ?, ?, ?)`
+      )
+      .all(...(hasVolumeId ? [row.gallery_folder_id, volumeId, ...slashVariants] : [row.gallery_folder_id, ...slashVariants])) as Array<{ id: number }>;
+    if (posts.length !== 1) return false;
+
+    const postId = Number(posts[0]!.id);
+    const foldVariants = [
+      ...new Set([
+        ...slashVariants,
+        canonicalSourcePath.toLowerCase(),
+        `${canonicalSourcePath.toLowerCase()}/`,
+        canonicalSourcePath.toLowerCase().replaceAll('/', '\\'),
+        canonicalSourcePath.toUpperCase(),
+        canonicalSourcePath.toUpperCase().replaceAll('/', '\\')
+      ])
+    ];
+    const foldPlaceholders = foldVariants.map(() => '?').join(', ');
+    const competingPost = this.database
+      .prepare(
+        `SELECT p.id
+         FROM posts p
+         JOIN folders pf ON pf.id = p.folder_id
+         WHERE p.id <> ?
+           ${hasVolumeId ? 'AND pf.volume_id = ?' : ''}
+           AND p.is_deleted = 0
+           AND p.deleted_at IS NULL
+           AND p.is_trashed = 0
+           AND p.source_path IN (${foldPlaceholders})
+         LIMIT 1`
+      )
+      .get(...(hasVolumeId ? [postId, volumeId, ...foldVariants] : [postId, ...foldVariants]));
+    if (competingPost) return false;
+
+    const occupied = this.database
+      .prepare('SELECT id FROM archive_catalog_local_works WHERE post_id = ? AND id <> ? LIMIT 1')
+      .get(postId, localWorkId);
+    if (occupied) return false;
+
+    const hasMediaTrash = tableExists(this.database, 'media_trash_entries');
+    const usableMedia = this.database
+      .prepare(
+        `SELECT 1
+         FROM post_items pi
+         CROSS JOIN images img ON img.id = pi.image_id
+         JOIN folders mf ON mf.id = img.folder_id
+         WHERE pi.post_id = ?
+           ${hasVolumeId ? 'AND mf.volume_id = ?' : ''}
+           AND img.is_deleted = 0
+           AND img.deleted_at IS NULL
+           AND img.is_trashed = 0
+           AND img.media_type IN ('image', 'video')
+           AND instr('/' || replace(img.relative_path, char(92), '/'), '/_未支持格式原件/') = 0
+           AND instr('/' || replace(img.relative_path, char(92), '/'), '/.local-admission-attachments/') = 0
+           ${hasMediaTrash ? 'AND NOT EXISTS (SELECT 1 FROM media_trash_entries mte WHERE mte.image_id = img.id AND mte.active = 1)' : ''}
+         LIMIT 1`
+      )
+      .get(...(hasVolumeId ? [postId, volumeId] : [postId]));
+    if (!usableMedia) return false;
+
+    const explicitCover = this.database
+      .prepare(
+        `SELECT 1
+         FROM post_items pi
+         JOIN images img ON img.id = pi.image_id
+         WHERE pi.post_id = ?
+           AND pi.position = 1
+           AND img.folder_id = ?
+           AND lower(img.filename) IN ('cover.jpg', 'cover.jpeg', 'cover.png', 'cover.webp', 'cover.avif', 'cover.gif')
+         LIMIT 1`
+      )
+      .get(postId, row.gallery_folder_id);
+    if (explicitCover) return false;
+
+    try {
+      this.attachPost(localWorkId, postId);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   choosePrimary(localWorkId: number, reason: string): void {

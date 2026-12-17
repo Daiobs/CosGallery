@@ -153,10 +153,23 @@ describe('Wave 1B PR-3: Smart Collections (migration 000042, CRUD, evaluation, P
       db.close();
     }
 
-    const down = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
-      encoding: 'utf8'
-    });
-    expect(down.status, down.stderr).toBe(0);
+    let newerCount = 0;
+    const versionCheckDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const applied = versionCheckDb
+        .prepare('SELECT version FROM schema_migrations ORDER BY version')
+        .all() as Array<{ version: string }>;
+      newerCount = applied.filter((row) => row.version > '000042').length;
+    } finally {
+      versionCheckDb.close();
+    }
+
+    for (let step = 0; step <= newerCount; step += 1) {
+      const down = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
+        encoding: 'utf8'
+      });
+      expect(down.status, down.stderr).toBe(0);
+    }
 
     db = new DatabaseSync(dbPath);
     try {

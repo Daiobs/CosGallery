@@ -3435,6 +3435,7 @@ export const galleryService = {
       indexedMediaAssets: storageState.libraryAvailable ? imageRepository.countVisibleMediaAssets() : 0,
       indexedCarousels: postCounts.carousels,
       indexedVideos: storageState.libraryAvailable ? imageRepository.countVisibleVideoCandidates() : 0,
+      hasPlaces: storageState.libraryAvailable ? placeRepository.hasVisiblePlaces() : false,
       scan: this.getScanProgress(),
       storage: {
         available: storageState.libraryAvailable,
@@ -3521,6 +3522,7 @@ export const galleryService = {
       indexedMediaAssets: storageState.libraryAvailable ? imageRepository.countVisibleMediaAssets() : 0,
       indexedCarousels: postCounts.carousels,
       indexedVideos: storageState.libraryAvailable ? imageRepository.countVisibleVideoCandidates() : 0,
+      hasPlaces: storageState.libraryAvailable ? placeRepository.hasVisiblePlaces() : false,
       deletedImages: storageState.libraryAvailable ? imageRepository.countDeleted() : 0,
       galleryStatistics: storageState.libraryAvailable
         ? getCachedGalleryStatistics(databaseManager.connection, databaseManager.generation, () => getGalleryStatistics())

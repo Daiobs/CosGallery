@@ -422,6 +422,7 @@ CREATE TABLE IF NOT EXISTS archive_catalog_local_works (
   work_id INTEGER NULL,
   identity_policy TEXT NOT NULL DEFAULT 'auto' CHECK(identity_policy IN ('auto','manual','local_only')),
   post_id INTEGER NULL REFERENCES posts(id),
+  retained_original_count INTEGER NULL CHECK (retained_original_count IS NULL OR retained_original_count >= 0),
   provenance_json TEXT NULL,
   relative_path TEXT NOT NULL,
   absolute_path TEXT NOT NULL,
@@ -1232,6 +1233,20 @@ CREATE TABLE IF NOT EXISTS smart_collections (
 
 CREATE INDEX IF NOT EXISTS idx_smart_collections_order
   ON smart_collections(is_pinned DESC, sort_order ASC, id ASC);
+
+CREATE TRIGGER IF NOT EXISTS rc_dirty_archive_catalog_local_works_retained_update
+AFTER UPDATE OF retained_original_count ON archive_catalog_local_works
+WHEN OLD.retained_original_count IS NOT NEW.retained_original_count
+BEGIN
+  INSERT INTO resource_catalog_state(creator_id,generation)
+  SELECT creator_id,1 FROM (
+    SELECT creator_id FROM archive_catalog_works WHERE id=OLD.work_id
+    UNION SELECT creator_id FROM archive_catalog_local_creator_folders WHERE id=OLD.local_creator_folder_id
+    UNION SELECT creator_id FROM archive_catalog_works WHERE id=NEW.work_id
+    UNION SELECT creator_id FROM archive_catalog_local_creator_folders WHERE id=NEW.local_creator_folder_id
+  ) WHERE creator_id IS NOT NULL
+  ON CONFLICT(creator_id) DO UPDATE SET generation=generation+1,last_error=NULL,failed_generation=NULL,retry_after=NULL;
+END;
 
 RELEASE __foldergram_schema_init;
 `;

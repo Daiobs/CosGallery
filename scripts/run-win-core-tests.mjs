@@ -180,6 +180,7 @@ export const OPTIONAL_WAVE1_SUITES = [
   'test/governance-stage2-wave1b.test.ts',
   'test/governance-stage2-work-identity.test.ts',
   'test/governance-stage2-upstream-radar.test.ts',
+  'test/phase1-local-identity-and-hygiene.test.ts',
 ];
 
 // Empirically measured Windows CI suite weights (seconds, with Defender exclusion and

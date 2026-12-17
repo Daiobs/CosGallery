@@ -1669,6 +1669,7 @@ export interface AppStatus {
   indexedMediaAssets: number;
   indexedCarousels: number;
   indexedVideos: number;
+  hasPlaces?: boolean;
   scan: ScanProgress;
   storage: {
     available: boolean;

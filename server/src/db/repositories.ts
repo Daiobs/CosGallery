@@ -1596,6 +1596,22 @@ export const folderRepository = {
 };
 
 export const placeRepository = {
+  hasVisiblePlaces(): boolean {
+    const row = database
+      .prepare(
+        `
+        SELECT 1 AS found
+        FROM places
+        CROSS JOIN posts ON posts.place_id = places.id
+        INNER JOIN folders ON folders.id = posts.folder_id
+        WHERE ${VISIBLE_POST_WHERE_SQL}
+        LIMIT 1
+        `
+      )
+      .get() as { found: number } | undefined;
+    return Boolean(row);
+  },
+
   list(): Array<PlaceRecord & { post_count: number }> {
     return database
       .prepare(
@@ -6081,6 +6097,8 @@ export const folderScanStateRepository = {
   }
 };
 
+export const SCAN_RUNS_DEFAULT_RETENTION_LIMIT = 200;
+
 export const scanRunRepository = {
   start(options: { volumeId?: number | null } = {}): number {
     const startedAt = nowIso();
@@ -6122,6 +6140,11 @@ export const scanRunRepository = {
         input.volume_summary_json ?? null,
         runId
       );
+      try {
+        this.pruneOldRuns();
+      } catch {
+        // Best-effort retention pruning must never fail scan completion.
+      }
       return;
     }
     database.prepare(
@@ -6142,6 +6165,76 @@ export const scanRunRepository = {
       input.warning_text ?? null,
       runId
     );
+    try {
+      this.pruneOldRuns();
+    } catch {
+      // Best-effort retention pruning must never fail scan completion.
+    }
+  },
+
+  pruneOldRuns(options: { maxRetained?: number; db?: DatabaseSync } = {}): number {
+    const conn = options.db ?? databaseManager.connection;
+    const maxRetained = Math.max(1, Math.trunc(options.maxRetained ?? SCAN_RUNS_DEFAULT_RETENTION_LIMIT));
+    // O(log N) PK-index short-circuit: avoid write transactions when row count is already within budget.
+    const overflowProbe = conn
+      .prepare('SELECT id FROM scan_runs ORDER BY id DESC LIMIT 1 OFFSET ?')
+      .get(maxRetained) as { id?: number } | undefined;
+    if (!overflowProbe) {
+      return 0;
+    }
+
+    const hasVolumeId = tableHasColumn(conn, 'scan_runs', 'volume_id');
+    const hasWarningCount = tableHasColumn(conn, 'scan_runs', 'warning_count');
+    const perVolumeLatestSql = hasVolumeId
+      ? `SELECT MAX(id) FROM scan_runs WHERE finished_at IS NOT NULL AND status IN ('completed', 'completed_with_errors') GROUP BY COALESCE(volume_id, -1) HAVING MAX(id) IS NOT NULL`
+      : `SELECT id FROM (SELECT id FROM scan_runs WHERE finished_at IS NOT NULL AND status IN ('completed', 'completed_with_errors') ORDER BY id DESC LIMIT 1)`;
+    const issueFilterSql = hasWarningCount
+      ? `status IN ('failed', 'completed_with_errors', 'skipped_unavailable') OR (status = 'completed' AND COALESCE(warning_count, 0) > 0)`
+      : `status IN ('failed', 'completed_with_errors', 'skipped_unavailable')`;
+
+    let deleted = 0;
+    const execute = () => {
+      const result = conn
+        .prepare(
+          `DELETE FROM scan_runs
+           WHERE finished_at IS NOT NULL
+             AND status <> 'running'
+             AND id NOT IN (
+               SELECT id FROM (SELECT id FROM scan_runs ORDER BY id DESC LIMIT ?)
+               UNION
+               SELECT id FROM (SELECT id FROM scan_runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1)
+               UNION
+               ${perVolumeLatestSql}
+               UNION
+               SELECT id FROM (
+                 SELECT id FROM scan_runs
+                 WHERE finished_at IS NOT NULL AND (${issueFilterSql})
+                 ORDER BY id DESC
+                 LIMIT 10
+               )
+             )`
+        )
+        .run(maxRetained);
+      deleted = Number(result.changes ?? 0);
+      if (deleted > 0 && tableExists(conn, 'app_settings')) {
+        conn
+          .prepare(
+            `DELETE FROM app_settings
+             WHERE key LIKE ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM scan_runs
+                 WHERE (? || scan_runs.id) = app_settings.key
+               )`
+          )
+          .run(`${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}%`, SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX);
+      }
+    };
+    if (conn.isTransaction) {
+      execute();
+    } else {
+      withImmediateTransaction(conn, execute);
+    }
+    return deleted;
   },
 
   getById(id: number): ScanRunRecord | undefined {

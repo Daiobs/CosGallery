@@ -474,4 +474,66 @@ describe('gallery statistics placement', () => {
     i18n.global.locale.value = 'zh';
     topNav.unmount();
   });
+
+  it('does not issue empty startup fetchPlaces() requests on mount and gates Places nav on stats.hasPlaces / loaded places', async () => {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const placesStore = usePlacesStore();
+    const fetchSpy = vi.spyOn(placesStore, 'fetchPlaces').mockResolvedValue(undefined);
+    const appStore = useAppStore();
+    appStore.$patch({
+      stats: {
+        folders: 1,
+        indexedImages: 1,
+        indexedPosts: 1,
+        indexedMediaAssets: 1,
+        indexedCarousels: 0,
+        indexedVideos: 0,
+        hasPlaces: false,
+        scan: {
+          isScanning: false,
+          phase: 'idle',
+          processed: 0,
+          total: 0,
+          currentFolder: null,
+          currentFile: null,
+          lastCompletedScan: null
+        },
+        storage: { available: true, reason: null }
+      }
+    });
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: ['home', 'library', 'reels', 'explore', 'places', 'likes', 'collections', 'trash', 'archive-catalog', 'creator-admission', 'work-tags', 'smart-collections', 'settings', 'folder']
+        .map((name) => ({ name, path: name === 'home' ? '/' : `/${name}`, component: { template: '<p>Fixture</p>' } }))
+    });
+    await router.push('/library');
+    await router.isReady();
+
+    const sidebarWrapper = mount(SidebarNav, { global: { plugins: [pinia, router] } });
+    const topNavWrapper = mount(TopNav, { global: { plugins: [pinia, router] } });
+    await flushPromises();
+
+    // Zero startup /api/places requests!
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(false);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(false);
+
+    // When backend status signals places exist, both navs expose /places without eager fetchPlaces().
+    appStore.$patch({ stats: { ...appStore.stats!, hasPlaces: true } });
+    await nextTick();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(true);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(true);
+
+    // Once placesStore actually loads an empty list (e.g. after rebuild cleared places), hide nav cleanly.
+    placesStore.$patch({ hasLoadedList: true, items: [], listError: null });
+    await nextTick();
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(false);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(false);
+
+    sidebarWrapper.unmount();
+    topNavWrapper.unmount();
+  });
 });

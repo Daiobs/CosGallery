@@ -30,6 +30,7 @@ import { remapStagingPathForVolumeRebind } from './volume-rebind-core.js';
 import { assertVolumeWritable, assertVolumeWritableForCommitSync } from './volume-resolver.js';
 import { maintenanceOperationLock } from './maintenance-operation-lock.js';
 import { AdmissionPlanVolumeMismatchError } from './local-admission-plan-ownership.js';
+import { CONFIRMED_PLAN_REF_JSON } from './local-admission-later-completion.js';
 import { storageService } from './storage-service.js';
 import { shutdownCoordinator } from './shutdown-coordinator.js';
 import {
@@ -1025,5 +1026,149 @@ export class LocalReviewWebService {
     this.update(sessionId, { status: 'completed', phase: 'completed', owner_pid: null, error: null,
       result_json: encoded({ completed: true, message: target.kind === 'admission' ? '本审核图集已完成；其余项目请查看原计划的执行状态。' : '原任务已完成；可恢复附件和原件按确认范围保留。', summary,
         ...(target.kind === 'stage3' ? { jobId: target.jobId } : { planId: target.planId }) }) });
+    if (target.kind === 'admission') {
+      this.reconcileCompletedAdmissionBatchState(target.planId);
+    }
+  }
+
+  private reconcileCompletedAdmissionBatchState(planId: string) {
+    if (
+      !tableExists(this.db, 'local_admission_web_batches') ||
+      !tableExists(this.db, 'local_admission_web_items') ||
+      !tableExists(this.db, 'archive_local_admission_items')
+    ) {
+      return;
+    }
+    const stamp = new Date().toISOString();
+    runInWriteTransaction(this.db, 'local_review_reconcile_batch', () => {
+      const batch = this.db
+        .prepare(
+          `SELECT id, state, confirmed_json, owner_pid, owner_token
+           FROM local_admission_web_batches
+           WHERE id = ?`
+        )
+        .get(planId) as
+        | {
+            id: string;
+            state: string;
+            confirmed_json: string | null;
+            owner_pid: number | null;
+            owner_token: string | null;
+          }
+        | undefined;
+      if (
+        !batch ||
+        !['needs_review', 'failed'].includes(batch.state) ||
+        batch.owner_pid !== null ||
+        batch.owner_token !== null ||
+        !batch.confirmed_json
+      ) {
+        return;
+      }
+
+      const itemCounts = this.db
+        .prepare(
+          `SELECT COALESCE(SUM(CASE WHEN action NOT IN ('skip', 'defer') THEN 1 ELSE 0 END), 0) AS selected
+           FROM local_admission_web_items
+           WHERE batch_id = ?`
+        )
+        .get(planId) as { selected: number };
+      const executionCounts = this.db
+        .prepare(
+          `SELECT COALESCE(SUM(CASE WHEN state = 'completed' THEN 1 ELSE 0 END), 0) AS completed,
+                  COALESCE(SUM(CASE WHEN state <> 'completed' THEN 1 ELSE 0 END), 0) AS incomplete
+           FROM archive_local_admission_items
+           WHERE plan_id = ?`
+        )
+        .get(planId) as { completed: number; incomplete: number };
+
+      const selected = Number(itemCounts.selected);
+      const completed = Number(executionCounts.completed);
+      const incomplete = Number(executionCounts.incomplete);
+      if (selected <= 0 || completed !== selected || incomplete !== 0) {
+        return;
+      }
+      const unmatchedSelected = this.db
+        .prepare(
+          `SELECT 1
+           FROM local_admission_web_items x
+           WHERE x.batch_id = ?
+             AND x.action NOT IN ('skip', 'defer')
+             AND NOT EXISTS (
+               SELECT 1
+               FROM archive_local_admission_items a
+               WHERE a.plan_id = ?
+                 AND a.item_key = x.item_key
+                 AND a.state = 'completed'
+             )
+           LIMIT 1`
+        )
+        .get(planId, planId);
+      if (unmatchedSelected) {
+        return;
+      }
+
+      const updated = this.db
+        .prepare(
+          `UPDATE local_admission_web_batches
+           SET state = 'completed',
+               error = NULL,
+               updated_at = ?,
+               confirmed_json = CASE
+                 WHEN EXISTS (
+                   SELECT 1 FROM archive_local_admission_plans p
+                   WHERE p.plan_id = local_admission_web_batches.id
+                     AND json_valid(p.payload_json)
+                 ) THEN ?
+                 ELSE confirmed_json
+               END
+           WHERE id = ?
+             AND state IN ('needs_review', 'failed')
+             AND owner_pid IS NULL
+             AND owner_token IS NULL`
+        )
+        .run(stamp, CONFIRMED_PLAN_REF_JSON, planId);
+      if (updated.changes !== 1) return;
+
+      this.db
+        .prepare('UPDATE local_admission_web_items SET preview_json = NULL WHERE batch_id = ? AND preview_json IS NOT NULL')
+        .run(planId);
+
+      if (
+        !tableExists(this.db, 'local_admission_web_collection_batches') ||
+        !tableExists(this.db, 'local_admission_web_collections')
+      ) {
+        return;
+      }
+      const parent = this.db
+        .prepare('SELECT collection_id FROM local_admission_web_collection_batches WHERE batch_id = ?')
+        .get(planId) as { collection_id: string } | undefined;
+      if (!parent?.collection_id) return;
+
+      this.db
+        .prepare(
+          `UPDATE local_admission_web_collections
+           SET state = 'completed',
+               error = NULL,
+               updated_at = ?
+           WHERE id = ?
+             AND state = 'partial'
+             AND confirmed_json IS NOT NULL
+             AND owner_pid IS NULL
+             AND owner_token IS NULL
+             AND EXISTS (
+               SELECT 1 FROM local_admission_web_collection_batches cb
+               WHERE cb.collection_id = local_admission_web_collections.id
+             )
+             AND NOT EXISTS (
+               SELECT 1
+               FROM local_admission_web_collection_batches cb
+               JOIN local_admission_web_batches b ON b.id = cb.batch_id
+               WHERE cb.collection_id = local_admission_web_collections.id
+                 AND b.state <> 'completed'
+             )`
+        )
+        .run(stamp, parent.collection_id);
+    });
   }
 }

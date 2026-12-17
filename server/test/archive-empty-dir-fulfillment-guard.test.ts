@@ -514,7 +514,10 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
 
     await catalog.reconcileLocalRoot(galleryRoot);
 
-    // Simulate historical row whose relative_path already includes the creator folder prefix.
+    // Phase 1 closes the regeneration path by promoting newly reconciled unique Posts;
+    // reset to pre-Phase-1 historical shape (post_id=NULL, identity_policy='auto', plus a
+    // creator-prefixed relative_path row) to keep testing legacyLocalCoverageSql fallback.
+    db.prepare("UPDATE archive_catalog_local_works SET post_id = NULL, identity_policy = 'auto'").run();
     db.prepare('UPDATE archive_catalog_local_works SET relative_path = ? WHERE work_id = ?')
       .run(`Synthetic/${dirPrefixed}`, sPrefixed.work_id);
 
@@ -671,9 +674,8 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
       imageVolumeId: 2
     });
 
-    await catalog.reconcileLocalRoot(galleryRoot);
-
-    // Attach owned.postId to an unrelated LocalWork row on OtherCreator's folder.
+    // Attach owned.postId to an unrelated LocalWork row on OtherCreator's folder BEFORE
+    // reconciling Synthetic so the Post is already occupied when Synthetic is scanned.
     const otherLocalFolderId = (
       db.prepare('SELECT id FROM archive_catalog_local_creator_folders WHERE creator_id = ?').get(otherCreatorId) as { id: number }
     ).id;
@@ -683,6 +685,8 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
          image_count, total_bytes, match_status, is_active, scanned_at
        ) VALUES (?, NULL, ?, 'OtherWork', ?, 'OtherWork', 1, 100, 'unmatched', 1, '2026-09-01')`
     ).run(otherLocalFolderId, owned.postId, path.join(galleryRoot, 'OtherCreator', 'OtherWork'));
+
+    await catalog.reconcileLocalRoot(galleryRoot);
 
     const tDup = insertDownloadTask(sDup.id, 1, 'pending');
     const tWrongVol = insertDownloadTask(sWrongVol.id, 2, 'claimed', { claimedBy: 'worker-v' });

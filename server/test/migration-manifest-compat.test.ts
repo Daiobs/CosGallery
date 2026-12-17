@@ -91,7 +91,7 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
     const fullMigrationsDir = await copyBundledMigrations(path.join(tempRoot, 'full-migrations'));
     const expectedManifest = inspectInstalledMigrationsDirectory(fullMigrationsDir);
     expect(expectedManifest.count).toBeGreaterThanOrEqual(40);
-    expect(expectedManifest.latestVersion).toBe('000042');
+    expect(expectedManifest.latestVersion).toBe('000043');
 
     const buildInfoPath = path.join(tempRoot, 'build-info.json');
     await fs.writeFile(
@@ -227,7 +227,7 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
            ) VALUES ('batch-000040', '/staging/batch-000040', 'inbox/batch-000040', 'open', '2026-12-12T00:00:00.000Z', '2026-12-12T00:00:00.000Z')`
         )
         .run();
-      expect(listAppliedVersions(seededDb).at(-1)).toBe('000042');
+      expect(listAppliedVersions(seededDb).at(-1)).toBe('000043');
     } finally {
       seededDb.close();
     }
@@ -236,7 +236,7 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
 
     // Rolled-back code has both build-info.json and migrations directory aligned at 000039
     const rolledBackMigrationsDir = await copyBundledMigrations(path.join(tempRoot, 'rollback-000039'), {
-      exclude: ['000040_upstream_staging_and_unpack.sql', '000041_work_namespace_tags.sql', '000042_smart_collections.sql']
+      exclude: ['000040_upstream_staging_and_unpack.sql', '000041_work_namespace_tags.sql', '000042_smart_collections.sql', '000043_phase1_local_identity_and_hygiene.sql']
     });
     const rollbackManifest = inspectInstalledMigrationsDirectory(rolledBackMigrationsDir);
     expect(rollbackManifest.latestVersion).toBe('000039');
@@ -259,7 +259,7 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
     }
     expect(caughtWithBuildInfo).toBeInstanceOf(MigrationCompatibilityError);
     expect((caughtWithBuildInfo as InstanceType<typeof MigrationCompatibilityError>).code).toBe('SCHEMA_AHEAD_OF_CODE');
-    expect((caughtWithBuildInfo as Error).message).toContain('000042');
+    expect((caughtWithBuildInfo as Error).message).toContain('000043');
     expect((caughtWithBuildInfo as Error).message).toContain('000039');
 
     // 2. Even without build-info.json (e.g. tsx/dev rollback), schema-ahead check still fails closed
@@ -327,7 +327,7 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
 
     // Start DB at 000039
     const through039Dir = await copyBundledMigrations(path.join(tempRoot, 'through-000039'), {
-      exclude: ['000040_upstream_staging_and_unpack.sql', '000041_work_namespace_tags.sql', '000042_smart_collections.sql']
+      exclude: ['000040_upstream_staging_and_unpack.sql', '000041_work_namespace_tags.sql', '000042_smart_collections.sql', '000043_phase1_local_identity_and_hygiene.sql']
     });
     const databasePath = path.join(tempRoot, 'db', 'gallery.sqlite');
     await fs.mkdir(path.dirname(databasePath), { recursive: true });
@@ -350,7 +350,7 @@ describe.sequential('migration manifest & applied schema compatibility guards (Â
 
     const db = new DatabaseSync(databasePath, { readOnly: true });
     try {
-      expect(listAppliedVersions(db).at(-1)).toBe('000042');
+      expect(listAppliedVersions(db).at(-1)).toBe('000043');
       expect(
         db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'upstream_staging_batches'").get()
       ).toEqual({ name: 'upstream_staging_batches' });

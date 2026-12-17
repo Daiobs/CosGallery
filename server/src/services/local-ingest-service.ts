@@ -3466,6 +3466,17 @@ export class LocalIngestService {
       missingDifferenceCleared: task?.status === 'ingested'
     });
     const retainOriginals = manualPlacementSummary(summary)?.retainOriginals === true;
+    const retainedCount = summary.retainedOriginalCount;
+    if (
+      typeof retainedCount === 'number' &&
+      Number.isSafeInteger(retainedCount) &&
+      retainedCount >= 0 &&
+      tableHasColumn(this.database, 'archive_catalog_local_works', 'retained_original_count')
+    ) {
+      this.database
+        .prepare('UPDATE archive_catalog_local_works SET retained_original_count = ? WHERE id = ?')
+        .run(retainedCount, exactLocal.id);
+    }
     this.updateJob(jobId, {
       status: 'ingested',
       phase: retainOriginals ? 'done' : 'cleanup',
