@@ -10,6 +10,9 @@ import { useFoldersStore } from '../stores/folders';
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import type { AppStatus, FolderSummary, PlaceDetail, ScanProgress } from '../types/api';
+import { i18n } from '../locales';
+import * as galleryApi from '../api/gallery';
+import { readSidebarInteraction, saveSidebarPreference, SIDEBAR_INTERACTION_KEY, SIDEBAR_CLICK_EXPANDED_KEY } from '../utils/sidebar-preferences';
 
 function createIdleScanProgress(): ScanProgress {
   return {
@@ -39,9 +42,6 @@ function createIdleScanProgress(): ScanProgress {
     lastCompletedScan: null
   };
 }
-import { i18n } from '../locales';
-import * as galleryApi from '../api/gallery';
-import { readSidebarInteraction, saveSidebarPreference, SIDEBAR_INTERACTION_KEY, SIDEBAR_CLICK_EXPANDED_KEY } from '../utils/sidebar-preferences';
 
 enableAutoUnmount(afterEach);
 
@@ -652,17 +652,75 @@ describe('gallery statistics placement', () => {
     expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(false);
     expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(false);
 
-    // P2-1: Slow in-flight fetchPlaces() returning stale empty list must NOT overwrite reset() / syncAvailabilityFromStats(false).
+    // P2-1: Slow in-flight fetchPlaces() returning stale list must NOT overwrite reset() or leave loadingList stuck.
     let resolveSlowPlaces!: (payload: { items: PlaceDetail[] }) => void;
     apiFetchPlacesSpy.mockImplementationOnce(
       () => new Promise((resolve) => { resolveSlowPlaces = resolve; })
     );
     const pendingFetch = placesStore.fetchPlaces(true);
     placesStore.reset();
+    expect(placesStore.loadingList).toBe(false);
     resolveSlowPlaces({ items: [tokyoPlace] });
     await pendingFetch;
+    expect(placesStore.loadingList).toBe(false);
     expect(placesStore.hasLoadedList).toBe(false);
     expect(placesStore.items).toEqual([]);
+
+    // syncAvailabilityFromStats(false) superseding an in-flight fetchPlaces() also clears loadingList cleanly.
+    let resolveToFalsePlaces!: (payload: { items: PlaceDetail[] }) => void;
+    apiFetchPlacesSpy.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveToFalsePlaces = resolve; })
+    );
+    const pendingToFalse = placesStore.fetchPlaces(true);
+    expect(placesStore.loadingList).toBe(true);
+    placesStore.syncAvailabilityFromStats(false);
+    expect(placesStore.loadingList).toBe(false);
+    resolveToFalsePlaces({ items: [tokyoPlace] });
+    await pendingToFalse;
+    expect(placesStore.loadingList).toBe(false);
+    expect(placesStore.hasLoadedList).toBe(false);
+    expect(placesStore.items).toEqual([]);
+
+    // R2-P1: In-flight fetchPlaces(true) while hasLoadedList=true & items=[] superseded by
+    // appStore.fetchStats() -> syncAvailabilityFromStats(true) must clear loadingList=false
+    // so subsequent fetchPlaces() calls do NOT permanently deadlock (both resolve & reject paths).
+    for (const outcome of ['resolve', 'reject'] as const) {
+      placesStore.$patch({ hasLoadedList: true, items: [], loadingList: false, listError: null });
+      let settleInFlight!: (mode: 'resolve' | 'reject') => void;
+      apiFetchPlacesSpy.mockImplementationOnce(
+        () => new Promise((resolve, reject) => {
+          settleInFlight = (mode) => {
+            if (mode === 'resolve') {
+              resolve({ items: [] });
+            } else {
+              reject(new Error('Stale in-flight failure'));
+            }
+          };
+        })
+      );
+      const inFlightRebuildFetch = placesStore.fetchPlaces(true);
+      expect(placesStore.loadingList).toBe(true);
+
+      fetchStatsSpy.mockResolvedValue({ ...baseStats, hasPlaces: true });
+      await appStore.fetchStats({ lightweight: true });
+      expect(placesStore.hasLoadedList).toBe(false);
+      expect(placesStore.loadingList).toBe(false);
+
+      settleInFlight(outcome);
+      await inFlightRebuildFetch;
+      expect(placesStore.loadingList).toBe(false);
+      expect(placesStore.hasLoadedList).toBe(false);
+      expect(placesStore.listError).toBeNull();
+
+      // Next /places visit must NOT deadlock on loadingList and must successfully load places.
+      const callsBeforeRecovery = apiFetchPlacesSpy.mock.calls.length;
+      apiFetchPlacesSpy.mockResolvedValueOnce({ items: [tokyoPlace] });
+      await placesStore.fetchPlaces();
+      expect(apiFetchPlacesSpy).toHaveBeenCalledTimes(callsBeforeRecovery + 1);
+      expect(placesStore.loadingList).toBe(false);
+      expect(placesStore.hasLoadedList).toBe(true);
+      expect(placesStore.items).toEqual([tokyoPlace]);
+    }
 
     sidebarWrapper.unmount();
     topNavWrapper.unmount();

@@ -204,6 +204,7 @@ export const usePlacesStore = defineStore('places', {
       }
       if (this.hasLoadedList && this.items.length === 0) {
         this.listRequestId += 1;
+        this.loadingList = false;
         this.hasLoadedList = false;
       }
     },
