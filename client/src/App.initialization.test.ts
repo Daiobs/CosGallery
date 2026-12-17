@@ -12,6 +12,7 @@ import { useAuthStore } from './stores/auth';
 import { useCreatorReadingStore } from './stores/creator-reading';
 import { useFoldersStore } from './stores/folders';
 import { useLikesStore } from './stores/likes';
+import { usePlacesStore } from './stores/places';
 import { useCollectionsStore } from './stores/collections';
 
 vi.mock('./router', () => ({ canAccessRoute: () => true, routeAllowsPublicShareAccess: () => false, routeLoadRecovery: { state: { value: null } } }));
@@ -165,11 +166,20 @@ describe('protected initial hydration versus business invalidation', () => {
     await flushPromises();
     expect(settingsMounts).toBe(1);
 
-    // Losing access calls resetProtectedState() which also clears storyboard cache (E05)
+    // Losing access calls resetProtectedState() which also clears storyboard cache (E05) and resets placesStore (P1-4)
     clearStoryboardSpy.mockClear();
-    auth.$patch({ enabled: true, accessMode: 'private', authenticated: false });
+    const places = usePlacesStore();
+    places.$patch({
+      hasLoadedList: true,
+      listError: 'Temporary failure',
+      items: [{ id: 1, slug: 'tokyo', name: 'Tokyo', kind: 'city', isApproximate: false, latitude: 35, longitude: 139, cityName: 'Tokyo', admin1Name: null, countryName: 'Japan', countryCode: 'JP', description: null, postCount: 1 }]
+    });
+    auth.$patch({ enabled: true, accessMode: 'password', authenticated: false });
     await flushPromises();
     expect(clearStoryboardSpy).toHaveBeenCalledTimes(1);
+    expect(places.items).toEqual([]);
+    expect(places.hasLoadedList).toBe(false);
+    expect(places.listError).toBeNull();
   });
 
   it('Post-PR71 P1-2 & P3-2: auth reset (stats -> null) while storage is unavailable does NOT trigger false online remount or duplicate saved-items init, and /work-tags is preserved on real recovery', async () => {

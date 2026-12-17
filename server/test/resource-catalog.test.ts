@@ -600,7 +600,23 @@ describe.sequential('read-only own resource catalog', () => {
       mediaPlan.some((row) => /SEARCH p USING INTEGER PRIMARY KEY/.test(row)),
     ).toBe(true);
     expect(mediaPlan.some((row) => /SCAN (p|legacy)\b/.test(row))).toBe(false);
-    expect(statements).toHaveLength(10);
+    // First call on a cold connection may run one-time cached schema-compat probes
+    // (pragma_schema_version / sqlite_master / PRAGMA table_info) alongside the 10 business queries.
+    const isSchemaCompatProbe = (sql: string) =>
+      /^(?:SELECT schema_version FROM pragma_schema_version|SELECT name FROM sqlite_master\b|PRAGMA table_info\()/i.test(
+        sql.trim(),
+      );
+    const schemaProbes = statements.filter(isSchemaCompatProbe);
+    const businessStatements = statements.filter((sql) => !isSchemaCompatProbe(sql));
+    expect(businessStatements).toHaveLength(10);
+    expect(schemaProbes.length).toBeLessThanOrEqual(4);
+
+    // Steady-state calls on the same connection must hit schemaCompatCache with zero extra probes.
+    const warmPrepare = vi.spyOn(db.connection, 'prepare');
+    generate(1);
+    const warmStatements = warmPrepare.mock.calls.map(([sql]) => sql);
+    warmPrepare.mockRestore();
+    expect(warmStatements).toHaveLength(10);
   });
   it('reads Stage3 retained originals only from matching completed target/work evidence', () => {
     const sample = samples[11]!;

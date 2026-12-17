@@ -276,7 +276,15 @@ const route = useRoute();
 const moreMenuOpen = ref(false);
 const moreButton = ref<HTMLButtonElement | null>(null);
 const signOutLabel = computed(() => (authStore.accessMode === 'public' ? t('nav.returnToPublicView') : t('nav.signOut')));
-const showPlacesNav = computed(() => placesStore.items.length > 0 && placesStore.listError === null);
+const showPlacesNav = computed(() => {
+  if (placesStore.listError !== null) {
+    return false;
+  }
+  if (placesStore.hasLoadedList) {
+    return placesStore.items.length > 0;
+  }
+  return appStore.stats?.hasPlaces === true || placesStore.items.length > 0;
+});
 const isHomeReelOverlay = computed(
   () => route.name === 'reels' && route.query.from === 'home' && Boolean(appStore.reelModalBackgroundPath)
 );
@@ -359,7 +367,6 @@ watch(
 );
 
 onMounted(() => {
-  void placesStore.fetchPlaces();
   window.addEventListener('keydown', handleWindowKeydown);
 });
 

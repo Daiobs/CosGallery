@@ -9,9 +9,39 @@ import { usePlacesStore } from '../stores/places';
 import { useFoldersStore } from '../stores/folders';
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
-import type { FolderSummary } from '../types/api';
+import type { AppStatus, FolderSummary, PlaceDetail, ScanProgress } from '../types/api';
 import { i18n } from '../locales';
+import * as galleryApi from '../api/gallery';
 import { readSidebarInteraction, saveSidebarPreference, SIDEBAR_INTERACTION_KEY, SIDEBAR_CLICK_EXPANDED_KEY } from '../utils/sidebar-preferences';
+
+function createIdleScanProgress(): ScanProgress {
+  return {
+    isScanning: false,
+    scanReason: null,
+    phase: 'idle',
+    startedAt: null,
+    runId: null,
+    migrationTotalRows: 0,
+    processedMigrationRows: 0,
+    migratedDerivativeFiles: 0,
+    missingDerivativeFiles: 0,
+    repairedDerivativeFiles: 0,
+    backfilledAssetKeys: 0,
+    discoveredFolders: 0,
+    processedFolders: 0,
+    discoveredImages: 0,
+    processedImages: 0,
+    queuedDerivativeJobs: 0,
+    processedDerivativeJobs: 0,
+    generatedThumbnails: 0,
+    generatedPreviews: 0,
+    currentOperation: null,
+    currentFile: null,
+    currentPhaseMessage: null,
+    currentFolder: null,
+    lastCompletedScan: null
+  };
+}
 
 enableAutoUnmount(afterEach);
 
@@ -383,6 +413,10 @@ describe('personal sidebar interaction', () => {
 });
 
 describe('gallery statistics placement', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('replaces recent creators without changing stored browsing history', async () => {
     i18n.global.locale.value = 'zh';
     const { sidebar, wrapper } = await setup([], ['creator:42']);
@@ -473,5 +507,222 @@ describe('gallery statistics placement', () => {
 
     i18n.global.locale.value = 'zh';
     topNav.unmount();
+  });
+
+  it('does not issue empty startup fetchPlaces() requests on mount and gates Places nav on stats.hasPlaces / loaded places', async () => {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const placesStore = usePlacesStore();
+    const fetchSpy = vi.spyOn(placesStore, 'fetchPlaces').mockResolvedValue(undefined);
+    const appStore = useAppStore();
+    appStore.$patch({
+      stats: {
+        folders: 1,
+        indexedImages: 1,
+        indexedPosts: 1,
+        indexedMediaAssets: 1,
+        indexedCarousels: 0,
+        indexedVideos: 0,
+        hasPlaces: false,
+        scan: createIdleScanProgress(),
+        storage: { available: true, reason: null }
+      }
+    });
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: ['home', 'library', 'reels', 'explore', 'places', 'likes', 'collections', 'trash', 'archive-catalog', 'creator-admission', 'work-tags', 'smart-collections', 'settings', 'folder']
+        .map((name) => ({ name, path: name === 'home' ? '/' : `/${name}`, component: { template: '<p>Fixture</p>' } }))
+    });
+    await router.push('/library');
+    await router.isReady();
+
+    const sidebarWrapper = mount(SidebarNav, { global: { plugins: [pinia, router] } });
+    const topNavWrapper = mount(TopNav, { global: { plugins: [pinia, router] } });
+    await flushPromises();
+
+    // Zero startup /api/places requests!
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(false);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(false);
+
+    // When backend status signals places exist, both navs expose /places without eager fetchPlaces().
+    appStore.$patch({ stats: { ...appStore.stats!, hasPlaces: true } });
+    await nextTick();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(true);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(true);
+
+    // Once placesStore actually loads an empty list (e.g. after rebuild cleared places), hide nav cleanly.
+    placesStore.$patch({ hasLoadedList: true, items: [], listError: null });
+    await nextTick();
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(false);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(false);
+
+    // 0 -> 1 live transition: after user previously visited /places (hasLoadedList=true, items=[]),
+    // when appStore.fetchStats() receives hasPlaces: true, nav reappears AND placesStore invalidates
+    // hasLoadedList so the next /places visit fetches the newly indexed places.
+    fetchSpy.mockRestore();
+    const baseStats: AppStatus = {
+      folders: 1,
+      indexedImages: 1,
+      indexedPosts: 1,
+      indexedMediaAssets: 1,
+      indexedCarousels: 0,
+      indexedVideos: 0,
+      hasPlaces: true,
+      scan: createIdleScanProgress(),
+      storage: { available: true, reason: null },
+      libraryIndex: { rebuildRequired: false, reason: null, ignoredRootMediaCount: 0 },
+      preferences: {
+        accentColor: 'purple',
+        defaultLocale: 'zh',
+        defaultHomeFeedMode: 'random',
+        defaultReelsFeedMode: 'random',
+        defaultFolderImageOrder: 'newest',
+        nestedFolderTitleFormat: 'folder',
+        treatStoriesAsFolders: false,
+        treatCarouselsAsFolders: false
+      },
+      storiesMigration: {
+        hasLegacyStoriesCandidates: false,
+        decisionPending: false
+      },
+      carouselsMigration: {
+        hasLegacyCarouselsCandidates: false,
+        decisionPending: false
+      }
+    };
+    const tokyoPlace: PlaceDetail = {
+      id: 1,
+      slug: 'tokyo',
+      name: 'Tokyo',
+      kind: 'city',
+      isApproximate: false,
+      latitude: 35.6762,
+      longitude: 139.6503,
+      cityName: 'Tokyo',
+      admin1Name: 'Tokyo',
+      countryName: 'Japan',
+      countryCode: 'JP',
+      description: null,
+      postCount: 2
+    };
+    const fetchStatsSpy = vi.spyOn(galleryApi, 'fetchStats').mockResolvedValue(baseStats);
+    const apiFetchPlacesSpy = vi.spyOn(galleryApi, 'fetchPlaces').mockResolvedValue({
+      items: [tokyoPlace]
+    });
+
+    await appStore.fetchStats({ lightweight: true });
+    await nextTick();
+    expect(placesStore.hasLoadedList).toBe(false);
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(true);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(true);
+    // Still zero eager /api/places request until /places actually asks for the list.
+    expect(apiFetchPlacesSpy).not.toHaveBeenCalled();
+
+    // Navigating to /places now fetches the newly indexed place instead of short-circuiting on stale cache.
+    await placesStore.fetchPlaces();
+    expect(apiFetchPlacesSpy).toHaveBeenCalledTimes(1);
+    expect(placesStore.hasLoadedList).toBe(true);
+    expect(placesStore.items).toHaveLength(1);
+
+    // P1-4: A transient placesStore.listError must NOT permanently lock /places hidden once
+    // a subsequent healthy appStore.fetchStats() reports hasPlaces: true!
+    placesStore.$patch({ hasLoadedList: false, items: [], listError: 'Temporary 503 failure' });
+    await nextTick();
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(false);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(false);
+
+    fetchStatsSpy.mockResolvedValue({ ...baseStats, hasPlaces: true });
+    await appStore.fetchStats({ lightweight: true });
+    await nextTick();
+    expect(placesStore.listError).toBeNull();
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(true);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(true);
+
+    // 1 -> 0 live transition: when stats refresh reports hasPlaces: false, stale cached places clear and nav hides.
+    await placesStore.fetchPlaces();
+    expect(placesStore.items).toHaveLength(1);
+    fetchStatsSpy.mockResolvedValue({ ...baseStats, hasPlaces: false });
+    await appStore.fetchStats({ lightweight: true });
+    await nextTick();
+    expect(placesStore.hasLoadedList).toBe(false);
+    expect(placesStore.items).toEqual([]);
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(false);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(false);
+
+    // P2-1: Slow in-flight fetchPlaces() returning stale list must NOT overwrite reset() or leave loadingList stuck.
+    let resolveSlowPlaces!: (payload: { items: PlaceDetail[] }) => void;
+    apiFetchPlacesSpy.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSlowPlaces = resolve; })
+    );
+    const pendingFetch = placesStore.fetchPlaces(true);
+    placesStore.reset();
+    expect(placesStore.loadingList).toBe(false);
+    resolveSlowPlaces({ items: [tokyoPlace] });
+    await pendingFetch;
+    expect(placesStore.loadingList).toBe(false);
+    expect(placesStore.hasLoadedList).toBe(false);
+    expect(placesStore.items).toEqual([]);
+
+    // syncAvailabilityFromStats(false) superseding an in-flight fetchPlaces() also clears loadingList cleanly.
+    let resolveToFalsePlaces!: (payload: { items: PlaceDetail[] }) => void;
+    apiFetchPlacesSpy.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveToFalsePlaces = resolve; })
+    );
+    const pendingToFalse = placesStore.fetchPlaces(true);
+    expect(placesStore.loadingList).toBe(true);
+    placesStore.syncAvailabilityFromStats(false);
+    expect(placesStore.loadingList).toBe(false);
+    resolveToFalsePlaces({ items: [tokyoPlace] });
+    await pendingToFalse;
+    expect(placesStore.loadingList).toBe(false);
+    expect(placesStore.hasLoadedList).toBe(false);
+    expect(placesStore.items).toEqual([]);
+
+    // R2-P1: In-flight fetchPlaces(true) while hasLoadedList=true & items=[] superseded by
+    // appStore.fetchStats() -> syncAvailabilityFromStats(true) must clear loadingList=false
+    // so subsequent fetchPlaces() calls do NOT permanently deadlock (both resolve & reject paths).
+    for (const outcome of ['resolve', 'reject'] as const) {
+      placesStore.$patch({ hasLoadedList: true, items: [], loadingList: false, listError: null });
+      let settleInFlight!: (mode: 'resolve' | 'reject') => void;
+      apiFetchPlacesSpy.mockImplementationOnce(
+        () => new Promise((resolve, reject) => {
+          settleInFlight = (mode) => {
+            if (mode === 'resolve') {
+              resolve({ items: [] });
+            } else {
+              reject(new Error('Stale in-flight failure'));
+            }
+          };
+        })
+      );
+      const inFlightRebuildFetch = placesStore.fetchPlaces(true);
+      expect(placesStore.loadingList).toBe(true);
+
+      fetchStatsSpy.mockResolvedValue({ ...baseStats, hasPlaces: true });
+      await appStore.fetchStats({ lightweight: true });
+      expect(placesStore.hasLoadedList).toBe(false);
+      expect(placesStore.loadingList).toBe(false);
+
+      settleInFlight(outcome);
+      await inFlightRebuildFetch;
+      expect(placesStore.loadingList).toBe(false);
+      expect(placesStore.hasLoadedList).toBe(false);
+      expect(placesStore.listError).toBeNull();
+
+      // Next /places visit must NOT deadlock on loadingList and must successfully load places.
+      const callsBeforeRecovery = apiFetchPlacesSpy.mock.calls.length;
+      apiFetchPlacesSpy.mockResolvedValueOnce({ items: [tokyoPlace] });
+      await placesStore.fetchPlaces();
+      expect(apiFetchPlacesSpy).toHaveBeenCalledTimes(callsBeforeRecovery + 1);
+      expect(placesStore.loadingList).toBe(false);
+      expect(placesStore.hasLoadedList).toBe(true);
+      expect(placesStore.items).toEqual([tokyoPlace]);
+    }
+
+    sidebarWrapper.unmount();
+    topNavWrapper.unmount();
   });
 });

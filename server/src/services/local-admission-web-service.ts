@@ -37,7 +37,15 @@ import { imageDerivativeVersion } from '../utils/derivative-version.js';
 import { parseWorkTitle, createWorkTitleParser } from '../utils/work-title.js';
 import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../db/sql-chunk-utils.js';
 import { recycleEmptyAdmissionParent, type AdmissionParentCleanupResult } from './local-admission-parent-cleanup.js';
-import { laterAdmissionCompletions, admissionItemIdentity, assertNoLaterAdmissionCompletion, type CurrentAdmissionDisposition } from './local-admission-later-completion.js';
+import {
+  CONFIRMED_PLAN_REF_JSON,
+  laterAdmissionCompletions,
+  admissionItemIdentity,
+  assertNoLaterAdmissionCompletion,
+  isConfirmedPlanRef,
+  resolveBatchConfirmedPlanJson,
+  type CurrentAdmissionDisposition
+} from './local-admission-later-completion.js';
 import { LocalAdmissionTitleCandidates, assignPeerClusterIds, type AdmissionMatchEvidence, type AdmissionPeerCandidate } from './local-admission-title-candidates.js';
 import { assertNewAdmissionOwnership, ownershipErrorPlan, ownershipErrorText, AdmissionPlanVolumeMismatchError } from './local-admission-plan-ownership.js';
 import { decodeAdmissionIssue, admissionErrorDetail, admissionErrorMessage } from './local-admission-execution-issue.js';
@@ -1895,7 +1903,7 @@ export class LocalAdmissionWebService {
     const savedPlanRow=isDraft?undefined:(this.db.prepare('SELECT payload_json FROM archive_local_admission_plans WHERE plan_id=?').get(id) as {payload_json:string|null}|undefined);
     const confirmedBatchRow=isDraft?undefined:(this.db.prepare('SELECT confirmed_json FROM local_admission_web_batches WHERE id=?').get(id) as {confirmed_json:string|null}|undefined);
     const savedPlanKeys=extractPlanKeys(savedPlanRow?.payload_json);
-    const confirmedPlanKeys=extractPlanKeys(confirmedBatchRow?.confirmed_json);
+    const confirmedPlanKeys=isConfirmedPlanRef(confirmedBatchRow?.confirmed_json)?savedPlanKeys:extractPlanKeys(confirmedBatchRow?.confirmed_json);
     const rows=this.db.prepare(`SELECT x.item_key,x.summary_json,x.action,i.state,i.last_error,i.work_id,i.local_work_id,l.id existing_local_id,l.post_id,
       EXISTS(SELECT 1 FROM archive_catalog_local_fulfillments f WHERE f.local_work_id=l.id AND f.state='active') fulfilled,
       CASE WHEN ?='draft' THEN x.preview_json ELSE NULL END draft_preview_json
@@ -2194,7 +2202,8 @@ export class LocalAdmissionWebService {
     const next=await this.preview({creatorId:batch.creator_id,parent:context.parent,directories:selected.map(r=>(JSON.parse(String(r.summary_json)) as Summary).sourceRelativePath),
       ...(context.targetVolumeId?{targetVolumeId:context.targetVolumeId}:{}),
       ...(batch.source_evidence_id?{sourceEvidenceId:batch.source_evidence_id}:{})});
-    const previous=batch.confirmed_json?admissionPlanSchema.safeParse(JSON.parse(batch.confirmed_json)):null;
+    const resolvedConfirmedJson=resolveBatchConfirmedPlanJson(this.db,id,batch.confirmed_json);
+    const previous=resolvedConfirmedJson?admissionPlanSchema.safeParse(JSON.parse(resolvedConfirmedJson)):null;
     if(previous?.success){
       const nextContext=JSON.parse(this.row(next.id).context_json) as Context;
       const nextItems=this.db.prepare('SELECT item_key,preview_json,summary_json FROM local_admission_web_items WHERE batch_id=?').all(next.id);
@@ -2609,8 +2618,10 @@ export class LocalAdmissionWebService {
         for(const row of this.db.prepare('SELECT batch_id FROM local_admission_web_collection_batches WHERE collection_id=? ORDER BY position').all(id)){
           const batchId=String(row.batch_id);if(this.get(batchId).state==='completed')continue;
           this.assertNotCompletedLater(batchId);
-          const child=this.row(batchId);if(!child.confirmed_json)throw new AdmissionWebError('子批确认记录缺失，不能推断执行');
-          admissionPlanSchema.parse(JSON.parse(child.confirmed_json));
+          const child=this.row(batchId);
+          const resolvedChildPlan=resolveBatchConfirmedPlanJson(this.db,batchId,child.confirmed_json);
+          if(!resolvedChildPlan)throw new AdmissionWebError('子批确认记录缺失，不能推断执行');
+          admissionPlanSchema.parse(JSON.parse(resolvedChildPlan));
           this.db.prepare("UPDATE local_admission_web_batches SET state='queued',owner_pid=?,owner_token=?,updated_at=?,error=NULL WHERE id=?").run(process.pid,token,now(),batchId);
         }
         this.db.prepare('INSERT INTO local_admission_web_collection_requests VALUES(?,?,?,?,?)').run(request.requestKey,id,'resume',hash(request),now());
@@ -2641,11 +2652,17 @@ export class LocalAdmissionWebService {
             const child=this.row(childId);if(child.owner_token!==token)throw new AdmissionWebError('子批执行所有者已改变');
             this.db.prepare("UPDATE local_admission_web_batches SET state='running',updated_at=? WHERE id=? AND owner_token=?").run(now(),childId,token);
             try{
-              const plan=admissionPlanSchema.parse(JSON.parse(child.confirmed_json!));
+              const resolvedChildPlan=resolveBatchConfirmedPlanJson(this.db,childId,child.confirmed_json);
+              if(!resolvedChildPlan)throw new AdmissionWebError('子批确认记录缺失，不能推断执行');
+              const plan=admissionPlanSchema.parse(JSON.parse(resolvedChildPlan));
               this.creator(plan.creatorId);this.assertCreatorIdle(plan.creatorId);
               const result=await this.admission.apply(plan,{continueReviewable:true});
-              this.db.prepare('UPDATE local_admission_web_batches SET state=?,error=?,updated_at=? WHERE id=? AND owner_token=?')
-                .run(result.completed?'completed':'needs_review',result.completed?null:'部分图集需要核对；其余独立图集已按原计划执行',now(),childId,token);
+              this.db.prepare(
+                `UPDATE local_admission_web_batches
+                 SET state=?,error=?,updated_at=?,
+                     confirmed_json=CASE WHEN ?=1 AND EXISTS(SELECT 1 FROM archive_local_admission_plans p WHERE p.plan_id=local_admission_web_batches.id AND json_valid(p.payload_json) AND json_type(p.payload_json,'$.items')='array') THEN ? ELSE confirmed_json END
+                 WHERE id=? AND owner_token=?`
+              ).run(result.completed?'completed':'needs_review',result.completed?null:'部分图集需要核对；其余独立图集已按原计划执行',now(),result.completed?1:0,CONFIRMED_PLAN_REF_JSON,childId,token);
               if(result.completed)await this.finalizeParent(childId,()=>{this.assertIdle(undefined,id,true);this.assertCreatorIdle(plan.creatorId);});
             }catch(e){
               const checkpoint=this.db.prepare('SELECT state FROM archive_local_admission_items WHERE plan_id=? AND last_error IS NOT NULL ORDER BY rowid LIMIT 1').get(childId);
@@ -2854,7 +2871,7 @@ export class LocalAdmissionWebService {
           }
           recomputeDraftSummaryWithAdRules(summary,confirmed.manifest,adMatcher);
         }
-        this.db.prepare('UPDATE local_admission_web_items SET action=?,summary_json=? WHERE batch_id=? AND item_key=?').run(a.action,JSON.stringify(summary),id,a.key);
+        this.db.prepare('UPDATE local_admission_web_items SET action=?,summary_json=?,preview_json=NULL WHERE batch_id=? AND item_key=?').run(a.action,JSON.stringify(summary),id,a.key);
       }
       this.db.prepare('INSERT INTO local_admission_web_requests VALUES(?,?,?,?,?)').run(request.requestKey,id,'execute',hash(request),now());
   }
@@ -2887,10 +2904,12 @@ export class LocalAdmissionWebService {
     assertStoragePersistentWritable(storageService, 'local admission resume');
     this.assertStandalone(id);
     const request=webResumeSchema.parse(raw);if(this.request(request.requestKey,id,'resume',request))return this.get(id);
-    const row=this.row(id);if(!row.confirmed_json)throw new AdmissionWebError('尚未确认，请先预览并确认');
+    const row=this.row(id);
     if(row.state==='completed')return this.get(id);
+    const resolvedPlanJson=resolveBatchConfirmedPlanJson(this.db,id,row.confirmed_json);
+    if(!resolvedPlanJson)throw new AdmissionWebError('尚未确认，请先预览并确认');
     if(['running','queued'].includes(this.effectiveState(row)))throw new AdmissionWebError('原任务仍在执行，不重复提交');
-    this.assertIdle(id);const plan=admissionPlanSchema.parse(JSON.parse(row.confirmed_json));const token=formatOwnerTokenWithIdentity(randomUUID(),getCurrentProcessIdentity());
+    this.assertIdle(id);const plan=admissionPlanSchema.parse(JSON.parse(resolvedPlanJson));const token=formatOwnerTokenWithIdentity(randomUUID(),getCurrentProcessIdentity());
     this.db.exec('BEGIN IMMEDIATE');
     let deduplicated=false;
     try{
@@ -2918,8 +2937,13 @@ export class LocalAdmissionWebService {
       try {
         this.db.prepare("UPDATE local_admission_web_batches SET state='running',updated_at=? WHERE id=? AND owner_token=?").run(now(),id,token);
         this.assertCreatorIdle(plan.creatorId);
-        const result=await this.admission.apply(plan,{continueReviewable:true});this.db.prepare('UPDATE local_admission_web_batches SET state=?,error=?,updated_at=? WHERE id=? AND owner_token=?')
-          .run(result.completed?'completed':'needs_review',result.completed?null:'部分图集需要核对；其余独立图集已按原计划执行',now(),id,token);
+        const result=await this.admission.apply(plan,{continueReviewable:true});
+        this.db.prepare(
+          `UPDATE local_admission_web_batches
+           SET state=?,error=?,updated_at=?,
+               confirmed_json=CASE WHEN ?=1 AND EXISTS(SELECT 1 FROM archive_local_admission_plans p WHERE p.plan_id=local_admission_web_batches.id AND json_valid(p.payload_json) AND json_type(p.payload_json,'$.items')='array') THEN ? ELSE confirmed_json END
+           WHERE id=? AND owner_token=?`
+        ).run(result.completed?'completed':'needs_review',result.completed?null:'部分图集需要核对；其余独立图集已按原计划执行',now(),result.completed?1:0,CONFIRMED_PLAN_REF_JSON,id,token);
         try{if(result.completed){this.assertIdle(id);await runAdmissionCollectionExclusive(this.db,()=>this.finalizeParent(id,()=>{this.assertIdle(id,undefined,true);this.assertCreatorIdle(plan.creatorId);}));}}
         catch(error){console.error('[local-admission-web] empty parent finalization deferred; admission remains completed:',message(error));}}
       catch(e){

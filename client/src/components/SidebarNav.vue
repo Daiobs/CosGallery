@@ -421,9 +421,15 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
   let desktopMedia: MediaQueryList | undefined
   let touchMedia: MediaQueryList | undefined
 
-  const showPlacesNav = computed(() =>
-    placesStore.items.length > 0 && placesStore.listError === null,
-  )
+  const showPlacesNav = computed(() => {
+    if (placesStore.listError !== null) {
+      return false
+    }
+    if (placesStore.hasLoadedList) {
+      return placesStore.items.length > 0
+    }
+    return appStore.stats?.hasPlaces === true || placesStore.items.length > 0
+  })
   // Until reload, opening a Reel from Home retains Home navigation context.
   const isHomeReelOverlay = computed(() =>
     route.name === 'reels' && route.query.from === 'home' && Boolean(appStore.reelModalBackgroundPath),
@@ -711,7 +717,6 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
   }, { flush: 'post' })
 
   onMounted(() => {
-    void placesStore.fetchPlaces()
     desktopMedia = window.matchMedia('(min-width: 48rem)')
     touchMedia = window.matchMedia('(hover: none), (pointer: coarse)')
     handleMediaChange()

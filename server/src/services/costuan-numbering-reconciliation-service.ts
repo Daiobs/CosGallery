@@ -8,6 +8,7 @@ import {
   localWorkHasUsableIndexedMediaSql
 } from './archive-local-fulfillment-service.js';
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
+import { WorkIdentityService } from './work-identity-service.js';
 import { parseWorkTitle } from '../utils/work-title.js';
 import { isWorkTitleCandidate } from '../utils/work-title-candidate.js';
 import {
@@ -1187,6 +1188,11 @@ export class CostuanNumberingReconciliationService {
         );
       }
 
+      const identityService = new WorkIdentityService(this.database);
+      const canAttachPosts =
+        tableExists(this.database, 'posts') &&
+        tableExists(this.database, 'post_items') &&
+        tableExists(this.database, 'images');
       for (const link of before.localLinksToCreate) {
         const source = this.database.prepare(
           `SELECT work_id FROM archive_catalog_source_works
@@ -1206,6 +1212,9 @@ export class CostuanNumberingReconciliationService {
         ).run(source.work_id, link.order, link.matchMethod, link.localWorkId);
         if (linkResult.changes !== 1) {
           throw new Error(`Local work ${link.localWorkId} changed after dry-run; reconciliation aborted`);
+        }
+        if (canAttachPosts) {
+          identityService.tryAttachUniqueUsablePost(link.localWorkId);
         }
       }
 

@@ -17,7 +17,7 @@ import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js'
 
 import { appConfig } from '../config/env.js';
 import { RETAINED_ORIGINALS_DIRECTORY } from '../constants/retained-originals.js';
-import { databaseManager } from '../db/database.js';
+import { databaseManager, runInWriteTransaction } from '../db/database.js';
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import {
@@ -2662,10 +2662,52 @@ export class LocalIngestService {
           return declared ? `来源声明${declared[1]}张；可展示${summary.imageCount}张，另保留${files.length}张未支持原件，数量与声明不符` : warning;
         });
       warnings.push(`原件已完整保留，${files.length}张 TIFF/HEIC 暂不支持展示；原包和处理中目录保留，禁止自动回收`);
-      this.updateJob(job.id, {
-        validationStatus: 'warning', cleanupStatus: 'not_ready',
-        summaryJson: JSON.stringify({ ...summary, warnings, retainedOriginalCount: files.length, retainedOriginalDirectory: directory,
-          retainedOriginals: { directory, count: files.length, files, verifiedAt: this.timestamp(), previousWarnings, note: input.note.trim() } })
+      runInWriteTransaction(this.database, 'local_ingest_retain_originals', () => {
+        this.updateJob(job.id, {
+          validationStatus: 'warning', cleanupStatus: 'not_ready',
+          summaryJson: JSON.stringify({ ...summary, warnings, retainedOriginalCount: files.length, retainedOriginalDirectory: directory,
+            retainedOriginals: { directory, count: files.length, files, verifiedAt: this.timestamp(), previousWarnings, note: input.note.trim() } })
+        });
+        if (tableHasColumn(this.database, 'archive_catalog_local_works', 'retained_original_count')) {
+          const preferredLocalId =
+            typeof summary.localWorkId === 'number' && Number.isSafeInteger(summary.localWorkId) && summary.localWorkId > 0
+              ? summary.localWorkId
+              : null;
+          let updatedLocal = false;
+          if (preferredLocalId !== null) {
+            const res = this.database
+              .prepare('UPDATE archive_catalog_local_works SET retained_original_count = ? WHERE id = ? AND work_id = ?')
+              .run(files.length, preferredLocalId, mapping.work_id);
+            updatedLocal = Number(res.changes ?? 0) === 1;
+          }
+          if (!updatedLocal && job.target_path) {
+            const matchedLocals = this.database
+              .prepare(
+                `SELECT l.id
+                 FROM archive_catalog_local_works l
+                 JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+                 WHERE l.work_id = ?
+                   AND (
+                     lower(rtrim(replace(?, char(92), '/'), '/')) = lower(rtrim(replace(l.absolute_path, char(92), '/'), '/'))
+                     OR (
+                       trim(replace(f.relative_path, char(92), '/'), '/') <> ''
+                       AND trim(replace(l.relative_path, char(92), '/'), '/') <> ''
+                       AND length(rtrim(replace(?, char(92), '/'), '/')) >= length('/' || trim(replace(f.relative_path, char(92), '/'), '/') || '/' || trim(replace(l.relative_path, char(92), '/'), '/'))
+                       AND lower(substr(
+                         rtrim(replace(?, char(92), '/'), '/'),
+                         length(rtrim(replace(?, char(92), '/'), '/')) - length('/' || trim(replace(f.relative_path, char(92), '/'), '/') || '/' || trim(replace(l.relative_path, char(92), '/'), '/')) + 1
+                       )) = lower('/' || trim(replace(f.relative_path, char(92), '/'), '/') || '/' || trim(replace(l.relative_path, char(92), '/'), '/'))
+                     )
+                   )`
+              )
+              .all(mapping.work_id, job.target_path, job.target_path, job.target_path, job.target_path) as Array<{ id: number }>;
+            if (matchedLocals.length === 1) {
+              this.database
+                .prepare('UPDATE archive_catalog_local_works SET retained_original_count = ? WHERE id = ?')
+                .run(files.length, Number(matchedLocals[0]!.id));
+            }
+          }
+        }
       });
       return this.getJob(job.id);
     });
@@ -3466,14 +3508,27 @@ export class LocalIngestService {
       missingDifferenceCleared: task?.status === 'ingested'
     });
     const retainOriginals = manualPlacementSummary(summary)?.retainOriginals === true;
-    this.updateJob(jobId, {
-      status: 'ingested',
-      phase: retainOriginals ? 'done' : 'cleanup',
-      cleanupStatus: settings.recycleAfterIngest && !retainOriginals ? 'pending' : 'not_ready',
-      summaryJson: JSON.stringify(summary),
-      errorCode: null,
-      errorDetail: null,
-      completedAt: nowIso()
+    const retainedCount = summary.retainedOriginalCount;
+    runInWriteTransaction(this.database, 'local_ingest_reconcile_complete', () => {
+      if (
+        typeof retainedCount === 'number' &&
+        Number.isSafeInteger(retainedCount) &&
+        retainedCount >= 0 &&
+        tableHasColumn(this.database, 'archive_catalog_local_works', 'retained_original_count')
+      ) {
+        this.database
+          .prepare('UPDATE archive_catalog_local_works SET retained_original_count = ? WHERE id = ?')
+          .run(retainedCount, exactLocal.id);
+      }
+      this.updateJob(jobId, {
+        status: 'ingested',
+        phase: retainOriginals ? 'done' : 'cleanup',
+        cleanupStatus: settings.recycleAfterIngest && !retainOriginals ? 'pending' : 'not_ready',
+        summaryJson: JSON.stringify(summary),
+        errorCode: null,
+        errorDetail: null,
+        completedAt: nowIso()
+      });
     });
     workTagAutoTagService.tryAutoTagWorkOnIngest(this.database, exactLocal.work_id);
     if (settings.recycleAfterIngest && !retainOriginals) return this.retryCleanupClaimed(jobId);

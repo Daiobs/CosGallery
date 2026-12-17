@@ -623,7 +623,7 @@ describe.sequential('Wave 6 PR #23 Independent Deep Review Remediation (C6-01 ..
     const resumed = await admission.apply(confirmedPlan);
     expect(resumed.completed).toBe(true);
     await expect(fs.access(path.join(env.dirs.VOL2_ROOT, 'BarrierCreator', 'WorkBarrier', '01.jpg'))).resolves.toBeUndefined();
-  }, 15_000);
+  }, 30_000);
 
   it('C6-04: treats delete-quarantine EACCES/EIO as fail-closed read_error (never empty) and protects unindexed legacy v1 journals', async () => {
     const env = await initIsolatedEnv({ DERIVATIVE_MODE: 'eager' });

@@ -9,6 +9,7 @@ interface PlacesState {
   items: PlaceDetail[];
   loadingList: boolean;
   hasLoadedList: boolean;
+  listRequestId: number;
   listError: string | null;
   currentPlace: PlaceDetail | null;
   currentImages: FeedItem[];
@@ -31,6 +32,7 @@ export const usePlacesStore = defineStore('places', {
     items: [],
     loadingList: false,
     hasLoadedList: false,
+    listRequestId: 0,
     listError: null,
     currentPlace: null,
     currentImages: [],
@@ -53,19 +55,29 @@ export const usePlacesStore = defineStore('places', {
         return;
       }
 
+      const requestId = this.listRequestId + 1;
+      this.listRequestId = requestId;
       this.loadingList = true;
       this.listError = null;
 
       try {
         const payload = await fetchPlaces();
+        if (this.listRequestId !== requestId) {
+          return;
+        }
         this.items = payload.items;
         this.hasLoadedList = true;
       } catch (error) {
+        if (this.listRequestId !== requestId) {
+          return;
+        }
         this.items = [];
         this.hasLoadedList = false;
         this.listError = error instanceof Error ? error.message : i18n.global.t('placesPage.errors.load');
       } finally {
-        this.loadingList = false;
+        if (this.listRequestId === requestId) {
+          this.loadingList = false;
+        }
       }
     },
 
@@ -151,6 +163,49 @@ export const usePlacesStore = defineStore('places', {
         this.actionMessage = error instanceof Error ? error.message : i18n.global.t('settings.places.section.actions.rebuildError');
       } finally {
         this.rebuilding = false;
+      }
+    },
+
+    reset() {
+      this.listRequestId += 1;
+      this.placeRequestId += 1;
+      this.items = [];
+      this.loadingList = false;
+      this.hasLoadedList = false;
+      this.listError = null;
+      this.currentPlace = null;
+      this.currentImages = [];
+      this.currentPage = 1;
+      this.currentHasMore = true;
+      this.loadingPlace = false;
+      this.currentSlug = null;
+      this.placeError = null;
+      this.status = null;
+      this.statusError = null;
+      this.preparing = false;
+      this.rebuilding = false;
+      this.actionMessage = null;
+    },
+
+    syncAvailabilityFromStats(hasPlaces: boolean | undefined) {
+      if (typeof hasPlaces !== 'boolean') {
+        return;
+      }
+      // A healthy /api/status response supersedes any stale transient listError so /places nav never locks hidden.
+      this.listError = null;
+      if (!hasPlaces) {
+        if (this.hasLoadedList || this.items.length > 0 || this.loadingList) {
+          this.listRequestId += 1;
+          this.loadingList = false;
+        }
+        this.items = [];
+        this.hasLoadedList = false;
+        return;
+      }
+      if (this.hasLoadedList && this.items.length === 0) {
+        this.listRequestId += 1;
+        this.loadingList = false;
+        this.hasLoadedList = false;
       }
     },
 

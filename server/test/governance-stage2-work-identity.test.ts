@@ -294,7 +294,14 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
         work_id: 100,
         post_id: 1001,
         match_status: 'matched',
-        identity_policy: 'auto'
+        // Phase 1 Stage A promotes attached matched local copies to manual identity without synthetic work_decisions.
+        identity_policy: 'manual'
+      });
+      expect(
+        db.prepare('SELECT primary_local_work_id, title_policy FROM archive_catalog_works WHERE id = 100').get()
+      ).toEqual({
+        primary_local_work_id: localRow.id,
+        title_policy: 'manual'
       });
       // Preserves legacy no-manual-decision coverage (0 synthetic decision rows) and settles task 50
       expect(db.prepare('SELECT COUNT(*) AS cnt FROM archive_catalog_work_decisions').get()).toEqual({ cnt: 0 });

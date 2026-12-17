@@ -356,7 +356,11 @@ describe.sequential('M1: zero-sidecar admission fulfillment, assertCreatorIdle i
     const confirmedRaw = manager.connection
       .prepare('SELECT confirmed_json FROM local_admission_web_batches WHERE id = ?')
       .get(preview.id) as { confirmed_json: string };
-    const plan = JSON.parse(confirmedRaw.confirmed_json);
+    expect(confirmedRaw.confirmed_json).toBe('{"planRef":true}');
+    const immutablePlanRow = manager.connection
+      .prepare('SELECT payload_json FROM archive_local_admission_plans WHERE plan_id = ?')
+      .get(preview.id) as { payload_json: string };
+    const plan = JSON.parse(immutablePlanRow.payload_json);
     const beforeSwCount = Number(
       (manager.connection.prepare('SELECT COUNT(*) AS n FROM archive_catalog_source_works').get() as { n: number }).n
     );

@@ -58,7 +58,15 @@ describe.sequential('web admission empty-parent finalization', () => {
     confirmed: confirmed(f)
   });
   const cleanup = (f: Fixture) => service.collection(f.collection.id).batches[0].parentCleanup;
-  async function execute(f: Fixture) { await service.executeCollection(f.collection.id, f.request); const original = confirmed(f); await service.waitForIdle(); expect(confirmed(f)).toBe(original); return service.collection(f.collection.id); }
+  async function execute(f: Fixture) {
+    await service.executeCollection(f.collection.id, f.request);
+    const original = confirmed(f);
+    await service.waitForIdle();
+    // Phase 1 Stage D compacts completed batch confirmed_json to planRef while keeping archive_local_admission_plans immutable.
+    expect(confirmed(f)).toBe('{"planRef":true}');
+    expect(manager.connection.prepare('SELECT payload_json FROM archive_local_admission_plans WHERE plan_id=?').get(f.batchId)?.payload_json).toBe(original);
+    return service.collection(f.collection.id);
+  }
   function claim(creatorId: number) {
     const db = manager.connection;
     const work = Number(db.prepare('INSERT INTO archive_catalog_works(creator_id,display_title) VALUES(?,?)').run(creatorId, 'Synthetic active task').lastInsertRowid);

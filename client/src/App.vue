@@ -61,6 +61,7 @@ import { useCreatorReadingStore } from './stores/creator-reading';
 import { clearVideoStoryboardCache } from './composables/useVideoStoryboard';
 import { useFeedStore } from './stores/feed';
 import { useMomentsStore } from './stores/moments';
+import { usePlacesStore } from './stores/places';
 import { useReelsStore } from './stores/reels';
 import { useTrashStore } from './stores/trash';
 import { useViewerStore } from './stores/viewer';
@@ -230,6 +231,7 @@ function resetProtectedState() {
   likesStore.resetForRebuild();
   collectionsStore.resetForRebuild();
   momentsStore.resetForRebuild();
+  usePlacesStore().reset();
   reelsStore.reset();
   exploreStore.reset();
   trashStore.reset();
@@ -417,6 +419,8 @@ watch(
     if (reelsStore.error) reelsStore.reset();
     if (exploreStore.error || exploreStore.searchError) exploreStore.reset();
     if (viewerStore.error) viewerStore.reset();
+    const placesStore = usePlacesStore();
+    if (placesStore.listError || placesStore.placeError) placesStore.reset();
     if (authStore.canUseSavedItems) {
       if (!likesStore.initialized || likesStore.error) {
         void likesStore.initialize(true);

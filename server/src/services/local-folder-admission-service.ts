@@ -1683,7 +1683,7 @@ export class LocalFolderAdmissionService {
         }else{
           this.db.prepare('INSERT INTO archive_local_admission_plans(plan_id,payload_json,content_hash) VALUES(?,?,?)').run(plan.planId,payload,hash(plan));
         }
-        for(const item of plan.items)this.db.prepare("INSERT INTO archive_local_admission_items(plan_id,item_key,state,manifest_json) VALUES(?,?,'planned',?)").run(plan.planId,item.key,json(item.manifest));
+        for(const item of plan.items)this.db.prepare("INSERT INTO archive_local_admission_items(plan_id,item_key,state,manifest_json) VALUES(?,?,'planned','[]')").run(plan.planId,item.key);
         this.db.exec('RELEASE admission_plan');
       } catch(error) {this.db.exec('ROLLBACK TO admission_plan; RELEASE admission_plan');throw error;}
     }
