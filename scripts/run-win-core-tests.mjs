@@ -219,6 +219,7 @@ export const SUITE_WEIGHT_SECONDS = {
   'test/governance-stage2-wave1b.test.ts': 5,
   'test/governance-stage2-work-identity.test.ts': 5,
   'test/governance-stage2-upstream-radar.test.ts': 5,
+  'test/phase1-local-identity-and-hygiene.test.ts': 6,
   'test/storage-topology-validator.test.ts': 7,
   'test/shutdown-coordinator.test.ts': 6,
   'test/local-ingest-hardening.test.ts': 4,
