@@ -164,7 +164,11 @@ onUnmounted(() => {
 // Only this mounted container's tab state; explicit links always take precedence.
 watch(() => route.fullPath, () => {
   if (!route.matched.some(record => record.name === 'creator-admission')) return;
-  if (module.value === 'local') localLocation.value = route.fullPath;
+  if (module.value === 'local') {
+    const rawKind = Array.isArray(route.query.kind) ? route.query.kind[0] : route.query.kind;
+    if (route.name === 'local-review' && rawKind !== 'admission') return;
+    localLocation.value = route.fullPath;
+  }
   else if (module.value === 'radar') radarLocation.value = route.fullPath;
   else if (module.value === 'staging') stagingLocation.value = route.fullPath;
 }, { immediate: true });

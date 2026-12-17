@@ -204,7 +204,13 @@ export const router = createRouter({
     {
       path: '/local-review',
       meta: { requiredCapability: 'canAccessSettings' },
-      redirect: to => ({ name: 'local-review', query: to.query, hash: to.hash })
+      redirect: to => {
+        const rawKind = Array.isArray(to.query.kind) ? to.query.kind[0] : to.query.kind;
+        if (rawKind === 'stage3') {
+          return { name: 'upstream-radar', query: {}, hash: '', replace: true };
+        }
+        return { name: 'local-review', query: to.query, hash: to.hash };
+      }
     },
     {
       path: '/moments/:id',

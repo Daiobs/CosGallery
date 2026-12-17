@@ -86,7 +86,31 @@ WHERE source = 'costuan';
 
 DROP TABLE temp._phase2a_costuan_source_works;
 
--- Step 8: Clean retired Costuan app_settings keys using exact prefix comparisons (never LIKE).
+-- Step 8: Converge any non-terminal legacy Costuan Stage3 web review sessions so
+-- library relocation, creator volume rebind, and diagnostics cannot deadlock on
+-- retired stage3 rows. 100% preserves active/historical admission sessions and
+-- already-terminal (completed/failed) stage3 history.
+DELETE FROM app_settings
+WHERE key IN (
+  SELECT 'local-review-web.owner.v1:' || id
+  FROM local_review_web_sessions
+  WHERE substr(target_key, 1, length('stage3:')) = 'stage3:'
+     OR (json_valid(target_json) AND json_extract(target_json, '$.kind') = 'stage3')
+);
+
+UPDATE local_review_web_sessions
+SET status = 'failed',
+    phase = 'retired',
+    owner_pid = NULL,
+    error = COALESCE(error, 'Legacy Costuan Stage3 review retired (Phase 2A / migration 000044)'),
+    updated_at = CURRENT_TIMESTAMP
+WHERE status NOT IN ('completed', 'failed')
+  AND (
+    substr(target_key, 1, length('stage3:')) = 'stage3:'
+    OR (json_valid(target_json) AND json_extract(target_json, '$.kind') = 'stage3')
+  );
+
+-- Step 9: Clean retired Costuan app_settings keys using exact prefix comparisons (never LIKE).
 -- Preserves local_ingest.settings, archive_bridge_token_*, companion_readonly_grants_v1,
 -- local-admission.waiting-root.v1, upstream_unpack.*, scanner.*, auth.*, library.*,
 -- derivatives.*, app.*, and managed_creators.*.
@@ -96,7 +120,8 @@ WHERE substr(key, 1, length('archive.download-task.staged-at.')) = 'archive.down
    OR substr(key, 1, length('archive.metadata-check.request.')) = 'archive.metadata-check.request.'
    OR substr(key, 1, length('archive.costuan-directory-review.')) = 'archive.costuan-directory-review.'
    OR substr(key, 1, length('archive.costuan-range-review.v1.')) = 'archive.costuan-range-review.v1.'
-   OR key = 'local_ingest.allowlist';
+   OR key = 'local_ingest.allowlist'
+   OR key = 'archive_catalog.inbox_root';
 
 -- migrate:down
 -- Phase 2A (strategy 1-A) only retires legacy Costuan data and leaves all table schemas,

@@ -197,8 +197,12 @@ export class LocalReviewWebService {
       NULL AS baseline_json,execute_key,choices_json,NULL AS recovery_json,result_json,error,created_at,updated_at` : '*';
     const row = this.db.prepare(`SELECT ${projection} FROM local_review_web_sessions WHERE id=?`).get(sessionId) as Row | undefined;
     if (!row) throw new LocalReviewError('审核批次不存在。');
-    if (['preparing', 'submitted', 'running'].includes(row.status) && !active.has(row.id)
-      && (!row.owner_pid || !isReviewOwnerAlive(this.db, row.id, row.owner_pid, row.updated_at))) {
+    if (
+      this.tryParseStoredAdmissionTarget(row.target_json) !== null
+      && ['preparing', 'submitted', 'running'].includes(row.status)
+      && !active.has(row.id)
+      && (!row.owner_pid || !isReviewOwnerAlive(this.db, row.id, row.owner_pid, row.updated_at))
+    ) {
       this.update(row.id, { status: 'interrupted', phase: 'interrupted', owner_pid: null, error: '服务进程已中断；原范围保留，请明确继续。' });
       return this.row(sessionId, lightweight);
     }
@@ -363,8 +367,18 @@ export class LocalReviewWebService {
 
   get(sessionId: string) {
     const row = this.row(sessionId, true);
-    const rawTarget = JSON.parse(row.target_json) as Record<string, unknown>;
     const admissionTarget = this.tryParseStoredAdmissionTarget(row.target_json);
+    let rawTarget: Record<string, unknown> = {};
+    if (!admissionTarget) {
+      try {
+        const parsed = JSON.parse(row.target_json) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          rawTarget = parsed as Record<string, unknown>;
+        }
+      } catch {
+        rawTarget = {};
+      }
+    }
     const target = (admissionTarget ?? rawTarget) as LocalReviewTarget;
     const continuation = admissionTarget ? this.db.prepare(`SELECT COUNT(*) totalItems,
       COALESCE(SUM(CASE WHEN state='completed' THEN 1 ELSE 0 END),0) completedItems,
@@ -740,9 +754,9 @@ export class LocalReviewWebService {
     shutdownCoordinator.assertNotDraining('local review retry');
     assertStoragePersistentWritable(storageService, 'local review retry');
     key.parse(requestKey); const row = this.row(sessionId);
+    const target = this.parseStoredAdmissionTarget(row.target_json);
     if (['running', 'submitted', 'preparing', 'completed'].includes(row.status)) return this.get(sessionId);
     if (!['failed', 'interrupted'].includes(row.status)) throw new LocalReviewError('当前审核不需要继续。');
-    const target = this.parseStoredAdmissionTarget(row.target_json);
     const overview = this.target(target, row.creator_id);
     const siblingState = this.checkSiblingSessions(sessionId, row.target_key, target.kind);
     if (overview.sessionId !== sessionId || siblingState.superseded || siblingState.blockingSiblingId) {

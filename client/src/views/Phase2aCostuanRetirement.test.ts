@@ -28,6 +28,8 @@ import { fetchUpstreamRadarSummary } from '../api/upstream-radar';
 import StagingUnpackEnvModal from '../components/upstream/StagingUnpackEnvModal.vue';
 import StagingUnpackQueuePanel from '../components/upstream/StagingUnpackQueuePanel.vue';
 import { useAuthStore } from '../stores/auth';
+import { pinia } from '../stores/pinia';
+import { router as appRouter } from '../router';
 import {
   admissionDefaultDestination,
   legacyCatalogDestination
@@ -106,8 +108,26 @@ describe('Phase 2A: Costuan frontend surface retirement & preservation boundarie
     vi.restoreAllMocks();
   });
 
-  it('converges CreatorAdmissionView to 3 pipeline tabs and redirects /creator-admission/costuan & retired stage3/workspace bookmarks to upstream-radar', async () => {
-    const router = createRouter({
+  it('converges CreatorAdmissionView to 3 pipeline tabs and redirects retired Costuan/stage3 bookmarks via the real app router', async () => {
+    const appAuth = useAuthStore(pinia);
+    appAuth.$patch({
+      ready: true,
+      capabilities: { ...appAuth.capabilities, canAccessSettings: true, canManageLibrary: true }
+    });
+
+    for (const retiredUrl of [
+      '/creator-admission/costuan?workspace=ingest&jobId=9#jobs',
+      '/creator-admission?kind=stage3&jobId=42&creatorId=17',
+      '/local-review?kind=stage3&jobId=42&creatorId=17#top'
+    ]) {
+      await appRouter.push(retiredUrl);
+      expect(appRouter.currentRoute.value.name, retiredUrl).toBe('upstream-radar');
+      expect(appRouter.currentRoute.value.path, retiredUrl).toBe('/creator-admission/radar');
+      expect(appRouter.currentRoute.value.query, retiredUrl).toEqual({});
+      expect(appRouter.currentRoute.value.hash, retiredUrl).toBe('');
+    }
+
+    const shellRouter = createRouter({
       history: createMemoryHistory(),
       routes: [
         {
@@ -120,25 +140,17 @@ describe('Phase 2A: Costuan frontend surface retirement & preservation boundarie
             { path: 'staging', name: 'upstream-staging', component: { template: '<div data-test="staging-page" />' } },
             { path: 'local', name: 'local-admission-workspace', component: { template: '<div data-test="local-page" />' } },
             { path: 'local/:creatorId', name: 'local-admission', component: { template: '<div data-test="local-creator-page" />' } },
-            { path: 'costuan', redirect: { name: 'upstream-radar', query: {}, hash: '' } },
             { path: 'review', name: 'local-review', component: LocalReviewView }
           ]
         }
       ]
     });
 
-    await router.push('/creator-admission/costuan?workspace=ingest&jobId=9');
-    await router.isReady();
-    expect(router.currentRoute.value.name).toBe('upstream-radar');
-    expect(router.currentRoute.value.query).toEqual({});
-
-    // Retired ?kind=stage3 bookmark even with creatorId must redirect cleanly to radar (never hijack local-admission)
-    await router.push('/creator-admission?kind=stage3&jobId=42&creatorId=17');
-    expect(router.currentRoute.value.name).toBe('upstream-radar');
-    expect(router.currentRoute.value.query).toEqual({});
+    await shellRouter.push('/creator-admission/radar');
+    await shellRouter.isReady();
 
     const wrapper = mount(defineComponent({ components: { RouterView }, template: '<RouterView />' }), {
-      global: { plugins: [router] }
+      global: { plugins: [shellRouter] }
     });
     await flushPromises();
     const tabs = wrapper.findAll('[aria-label="入库方式"] a');
@@ -230,6 +242,8 @@ describe('Phase 2A: Costuan frontend surface retirement & preservation boundarie
     expect(localReviewApi.fetchLocalReviewTarget).not.toHaveBeenCalled();
     expect(wrapper.text()).toContain('请从具体未完成项的“查看并处理”进入');
     expect(wrapper.get('.review-page header a').attributes('href')).toBe('/creator-admission/local');
+    // Visiting retired /creator-admission/review?kind=stage3 must NOT poison the 本地入库 tab location
+    expect(wrapper.get('[data-test="nav-tab-local"]').attributes('href')).toBe('/creator-admission/local');
 
     await router.push('/creator-admission/review?kind=admission&planId=plan-42&itemKey=item-1&creatorId=17');
     await flushPromises();
@@ -239,18 +253,29 @@ describe('Phase 2A: Costuan frontend surface retirement & preservation boundarie
     );
     expect(wrapper.text()).toContain('Admission Work');
     expect(wrapper.get('.review-page header a').attributes('href')).toBe('/creator-admission/local/17?batch=plan-42');
+    expect(wrapper.get('[data-test="nav-tab-local"]').attributes('href')).toBe(
+      '/creator-admission/review?kind=admission&planId=plan-42&itemKey=item-1&creatorId=17'
+    );
   });
 
   it('preserves <option value="costuan"> in StagingUnpackEnvModal and StagingUnpackQueuePanel for manual archive unpack', async () => {
+    const unpackSettings = {
+      unpackInboxRoot: 'G:\\unpack-inbox',
+      processingRoot: 'G:\\unpack-processing',
+      waitingRoot: 'G:\\unpack-waiting',
+      galleryRoot: 'G:\\gallery',
+      sevenZipPath: 'C:\\Program Files\\7-Zip\\7z.exe',
+      fileStableSeconds: 5
+    };
     const envModal = mount(StagingUnpackEnvModal, {
       props: {
         open: true,
         working: false,
-        settings: { unpackInboxRoot: 'G:\\unpack-inbox', fileStableSeconds: 5 },
+        settings: unpackSettings,
         validation: null,
         passwords: [],
-        error: null,
-        notice: null
+        error: '',
+        notice: ''
       }
     });
     const vaultOptions = envModal
@@ -278,7 +303,7 @@ describe('Phase 2A: Costuan frontend surface retirement & preservation boundarie
       props: {
         working: false,
         scanning: false,
-        settings: { unpackInboxRoot: 'G:\\unpack-inbox', fileStableSeconds: 5 },
+        settings: unpackSettings,
         scanResult: {
           inboxRoot: 'G:\\unpack-inbox',
           exists: true,

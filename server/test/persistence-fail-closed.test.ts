@@ -1261,7 +1261,7 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
         const admissionWeb = new LocalAdmissionWebService(databaseManager.connection, galleryRoot);
         await expect(admissionWeb.saveSettings(galleryRoot)).rejects.toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
 
-        const reviewWeb = new LocalReviewWebService(databaseManager.connection, { galleryRoot, admission: folderAdmission, ingest });
+        const reviewWeb = new LocalReviewWebService(databaseManager.connection, { galleryRoot, admission: folderAdmission });
         expect(() => reviewWeb.create({})).toThrow(expect.objectContaining({ code: 'DATABASE_UNAVAILABLE' }));
 
         const recovery = createApplicationRecoveryService(':memory:');

@@ -200,7 +200,7 @@ type ExistingLocalWorkLink = {
   match_status: MatchStatus;
   match_method: string | null;
   work_creator_id: number | null;
-  has_active_source: number;
+  is_work_removed: number;
   identity_policy: string;
 };
 
@@ -1665,8 +1665,7 @@ export class ArchiveCatalogService {
               && existing.work_id !== null
               && existing.match_status === 'matched'
               && existing.work_creator_id === creatorId
-              && (existing.identity_policy !== 'auto' || existing.post_id !== null || existing.has_active_source === 1)
-              && (existing.identity_policy !== 'auto' || existing.post_id !== null || !claimedWorkIds.has(existing.work_id))
+              && existing.is_work_removed === 0
             ) {
               preservedByRelativePath.set(relativePath, existing);
               claimedWorkIds.add(existing.work_id);
@@ -2485,6 +2484,9 @@ export class ArchiveCatalogService {
   }
 
   private listExistingLocalWorkLinks(rootPath: string, creatorRelativePath: string, volumeId?: number): ExistingLocalWorkLink[] {
+    const removedExpr = tableExists(this.database, 'work_removals')
+      ? 'CASE WHEN EXISTS (SELECT 1 FROM work_removals wr WHERE wr.work_id = local_works.work_id) THEN 1 ELSE 0 END'
+      : '0';
     if (volumeId !== undefined) {
       return this.database.prepare(
         `SELECT
@@ -2497,16 +2499,7 @@ export class ArchiveCatalogService {
            local_works.match_status,
            local_works.match_method,
            works.creator_id AS work_creator_id,
-           CASE WHEN EXISTS (
-             SELECT 1
-             FROM archive_catalog_source_works source_works
-             JOIN archive_catalog_collections collections
-               ON collections.id = source_works.collection_id
-             WHERE source_works.work_id = local_works.work_id
-               AND source_works.is_active = 1
-               AND collections.is_active = 1
-               AND collections.creator_id = works.creator_id
-           ) THEN 1 ELSE 0 END AS has_active_source
+           ${removedExpr} AS is_work_removed
          FROM archive_catalog_local_creator_folders local_folders
          JOIN archive_catalog_local_works local_works
            ON local_works.local_creator_folder_id = local_folders.id
@@ -2527,16 +2520,7 @@ export class ArchiveCatalogService {
          local_works.match_status,
          local_works.match_method,
          works.creator_id AS work_creator_id,
-         CASE WHEN EXISTS (
-           SELECT 1
-           FROM archive_catalog_source_works source_works
-           JOIN archive_catalog_collections collections
-             ON collections.id = source_works.collection_id
-           WHERE source_works.work_id = local_works.work_id
-             AND source_works.is_active = 1
-             AND collections.is_active = 1
-             AND collections.creator_id = works.creator_id
-         ) THEN 1 ELSE 0 END AS has_active_source
+         ${removedExpr} AS is_work_removed
        FROM archive_catalog_local_creator_folders local_folders
        JOIN archive_catalog_local_works local_works
          ON local_works.local_creator_folder_id = local_folders.id

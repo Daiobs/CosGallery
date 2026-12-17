@@ -661,7 +661,7 @@ describe('process-identity PID-reuse protection across all 4 lock sites', () => 
       db.prepare(
         `INSERT INTO local_review_web_sessions (
            id, creator_id, target_key, target_json, request_key, status, phase, owner_pid, created_at, updated_at
-         ) VALUES ('rev-1', 1, 'stage3:1', '{"kind":"stage3","jobId":1}', 'req-1', 'running', 'verifying', ?, ?, ?)`
+         ) VALUES ('rev-1', 1, 'admission:plan-1:item-1', '{"kind":"admission","planId":"plan-1","itemKey":"item-1"}', 'req-1', 'running', 'verifying', ?, ?, ?)`
       ).run(process.pid, now, now);
       writeReviewSessionOwnerIdentity(db, 'rev-1', staleIdentity);
 

@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { resolveBinary } from 'dbmate';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { ArchiveCatalogService } from '../src/services/archive-catalog-service.js';
+import { ArchiveCatalogPipelineService } from '../src/services/archive-catalog-pipeline-service.js';
 import { ResourceCatalogBuilder } from '../src/services/resource-catalog-builder.js';
 import { requestTestApp } from './http-test-utils.js';
 
@@ -148,8 +150,9 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
       `INSERT INTO archive_catalog_source_works (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, is_active, first_seen_at, last_seen_at)
        VALUES (701, 501, 100, 'costuan', 'sw-c-1', 1, 'NO.001', 'Alpha', 1, ?, ?),
               (702, 502, 100, 'costuan', 'sw-c-2', 2, 'NO.002', 'Second', 1, ?, ?),
+              (703, 502, 100, 'legacy-mismatch', 'sw-c-mismatch', 3, 'NO.003', 'Mismatched Source Tag In Costuan Collection', 1, ?, ?),
               (801, 601, 200, 'ecytt', 'sw-e-1', 1, 'NO.001', 'Beta', 1, ?, ?)`
-    ).run(NOW, NOW, NOW, NOW, NOW, NOW);
+    ).run(NOW, NOW, NOW, NOW, NOW, NOW, NOW, NOW);
 
     db.prepare(
       `INSERT INTO archive_catalog_local_creator_folders (id, volume_id, gallery_folder_id, creator_id, root_path, relative_path, absolute_path, folder_name, match_status, match_method, is_active, scanned_at)
@@ -229,27 +232,43 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
               (200, 'sw-e-1', 601, 907)`
     ).run();
 
-    // Source evidence admission link referencing Costuan source_work_id
+    // Source evidence admission links referencing Costuan (must detach) and Ecytt (control row, must preserve)
     db.prepare(
       `INSERT INTO source_evidence_pages (id, platform, page_key, creator_id, created_at)
-       VALUES (1701, 'costuan', 'page-1', 1, ?)`
-    ).run(NOW);
+       VALUES (1701, 'costuan', 'page-1', 1, ?),
+              (1711, 'ecytt', 'page-e-1', 2, ?)`
+    ).run(NOW, NOW);
     db.prepare(
       `INSERT INTO source_evidence_observations (id, page_id, candidate_creator_id, request_key, payload_hash, payload_json, identity_state, identity_reason, parsed_json, completeness, created_at)
-       VALUES (1702, 1701, 1, 'req-1', 'hash-1', '{}', 'confirmed', 'ok', '[]', 'partial', ?)`
-    ).run(NOW);
+       VALUES (1702, 1701, 1, 'req-1', 'hash-1', '{}', 'confirmed', 'ok', '[]', 'partial', ?),
+              (1712, 1711, 2, 'req-e-1', 'hash-e-1', '{}', 'confirmed', 'ok', '[]', 'partial', ?)`
+    ).run(NOW, NOW);
     db.prepare(
       `INSERT INTO source_evidence_admission_links (id, link_key, observation_id, creator_id, work_id, local_work_id, link_kind, source_work_id, identity_decision_id, reason, payload_hash, created_at)
-       VALUES (1703, 'lnk-1', 1702, 1, 501, 401, 'exact', 701, 902, 'exact link', 'ph-1', ?)`
-    ).run(NOW);
+       VALUES (1703, 'lnk-1', 1702, 1, 501, 401, 'exact', 701, 902, 'exact link', 'ph-1', ?),
+              (1713, 'lnk-e-1', 1712, 2, 601, 402, 'exact', 801, 906, 'ecytt exact link', 'ph-e-1', ?)`
+    ).run(NOW, NOW);
 
-    // Immutable local admission plan
+    // Immutable local admission plan + historical stage3 vs active admission web review sessions
     db.prepare(
       `INSERT INTO archive_local_admission_plans (plan_id, content_hash, payload_json, created_at, updated_at)
        VALUES ('plan-immutable-1', 'hash-plan-1', '{"creatorId":1,"items":["a"]}', ?, ?)`
     ).run(NOW, NOW);
 
-    // app_settings: legacy Costuan keys + SQL LIKE wildcard traps (_ and %) + REAL protected production keys
+    db.prepare(
+      `INSERT INTO local_review_web_sessions (id, creator_id, target_key, target_json, request_key, status, phase, owner_pid, title, error, created_at, updated_at)
+       VALUES
+         ('s3-preparing', 1, 'stage3:10', '{"kind":"stage3","jobId":10}', 'req-s3-10', 'preparing', 'inspecting', 99991, 'Stage3 Prep', NULL, ?, ?),
+         ('s3-ready-json', 1, 'legacy-non-prefix-key', '{"kind":"stage3","jobId":11}', 'req-s3-11', 'ready', 'ready', NULL, 'Stage3 Ready', NULL, ?, ?),
+         ('s3-interrupted', 1, 'stage3:12', '{"kind":"stage3","jobId":12}', 'req-s3-12', 'interrupted', 'interrupted', NULL, 'Stage3 Interrupted', 'Prior custom interruption', ?, ?),
+         ('s3-completed', 1, 'stage3:13', '{"kind":"stage3","jobId":13}', 'req-s3-13', 'completed', 'completed', NULL, 'Stage3 Done', NULL, ?, ?),
+         ('adm-running', 2, 'admission:plan-immutable-1:item-1', '{"kind":"admission","planId":"plan-immutable-1","itemKey":"item-1"}', 'req-adm-1', 'running', 'applying', 99992, 'Admission Running', NULL, ?, ?)`
+    ).run(NOW, NOW, NOW, NOW, NOW, NOW, NOW, NOW, NOW, NOW);
+
+    // Sync resource_catalog_state built_generation = generation before 000044 to assert dirty triggers fire
+    db.prepare(`UPDATE resource_catalog_state SET built_generation = generation WHERE creator_id IN (1, 2)`).run();
+
+    // app_settings: legacy Costuan keys + review owner sidecars + SQL LIKE wildcard traps (_ and %) + REAL protected production keys
     const insertSetting = db.prepare(`INSERT INTO app_settings (key, value) VALUES (?, ?)`);
     for (const [key, value] of [
       ['archive.download-task.staged-at.1101', '2026-09-01T00:00:00Z'],
@@ -258,6 +277,9 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
       ['archive.costuan-directory-review.1', '{"note":"old"}'],
       ['archive.costuan-range-review.v1.1.deadbeef', '{"note":"old-range"}'],
       ['local_ingest.allowlist', '["CostuanOnly"]'],
+      ['archive_catalog.inbox_root', '/legacy-costuan-inbox'],
+      ['local-review-web.owner.v1:s3-preparing', '{"pid":99991}'],
+      ['local-review-web.owner.v1:adm-running', '{"pid":99992}'],
       // Real SQL LIKE wildcard traps: '_' and '%' must NOT match under substr() exact prefix checks
       ['archive.download-task.staged-at_keep', 'keep-underscore'],
       ['archive.metadata-task.context%keep', 'keep-percent'],
@@ -296,9 +318,10 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
     expect(migrated.prepare('PRAGMA integrity_check').all()).toEqual([{ integrity_check: 'ok' }]);
     expect(migrated.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
 
-    // Costuan catalog & 7 pure legacy tables zeroed, non-Costuan preserved
+    // Costuan catalog & 7 pure legacy tables zeroed (including mismatched source tag inside Costuan collection), non-Costuan preserved
     const count = (sql: string) => (migrated.prepare(sql).get() as { n: number }).n;
     expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_source_works WHERE source = 'costuan'`)).toBe(0);
+    expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_source_works WHERE id = 703`)).toBe(0);
     expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_source_works WHERE source = 'ecytt'`)).toBe(1);
     expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_collections WHERE source = 'costuan'`)).toBe(0);
     expect(count(`SELECT COUNT(*) AS n FROM archive_catalog_collections WHERE source = 'ecytt'`)).toBe(1);
@@ -339,12 +362,12 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
       migrated.prepare(`SELECT content_hash, payload_json FROM archive_local_admission_plans WHERE plan_id = 'plan-immutable-1'`).get()
     ).toEqual({ content_hash: 'hash-plan-1', payload_json: '{"creatorId":1,"items":["a"]}' });
 
-    // Work decisions: Costuan accept_version revoked+nulled; same_work/source_mapping/unique_name stay ACTIVE+nulled; ecytt & null-source untouched
+    // Work decisions: Costuan accept_version revoked+nulled (preserving prior revoked_at); same_work/source_mapping/unique_name stay ACTIVE+nulled; ecytt & null-source untouched
     const decisions = new Map(
       (
         migrated
-          .prepare(`SELECT id, kind, source_work_id, state, revoked_reason FROM archive_catalog_work_decisions`)
-          .all() as Array<{ id: number; kind: string; source_work_id: number | null; state: string; revoked_reason: string | null }>
+          .prepare(`SELECT id, kind, source_work_id, state, revoked_at, revoked_reason FROM archive_catalog_work_decisions`)
+          .all() as Array<{ id: number; kind: string; source_work_id: number | null; state: string; revoked_at: string | null; revoked_reason: string | null }>
       ).map((row) => [row.id, row])
     );
     expect(decisions.get(901)).toMatchObject({
@@ -353,23 +376,77 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
       state: 'revoked',
       revoked_reason: 'Legacy Costuan source retired (Phase 2A / migration 000044)'
     });
-    expect(decisions.get(902)).toMatchObject({ kind: 'same_work', source_work_id: null, state: 'active', revoked_reason: null });
-    expect(decisions.get(903)).toMatchObject({ kind: 'source_mapping', source_work_id: null, state: 'active', revoked_reason: null });
-    expect(decisions.get(904)).toMatchObject({ kind: 'unique_name', source_work_id: null, state: 'active', revoked_reason: null });
-    expect(decisions.get(905)).toMatchObject({ kind: 'same_work', source_work_id: null, state: 'active', revoked_reason: null });
-    expect(decisions.get(906)).toMatchObject({ kind: 'accept_version', source_work_id: 801, state: 'active', revoked_reason: null });
-    expect(decisions.get(907)).toMatchObject({ kind: 'source_binding', source_work_id: 801, state: 'active', revoked_reason: null });
+    expect(decisions.get(901)?.revoked_at).toBeTruthy();
+    expect(decisions.get(902)).toMatchObject({ kind: 'same_work', source_work_id: null, state: 'active', revoked_at: null, revoked_reason: null });
+    expect(decisions.get(903)).toMatchObject({ kind: 'source_mapping', source_work_id: null, state: 'active', revoked_at: null, revoked_reason: null });
+    expect(decisions.get(904)).toMatchObject({ kind: 'unique_name', source_work_id: null, state: 'active', revoked_at: null, revoked_reason: null });
+    expect(decisions.get(905)).toMatchObject({ kind: 'same_work', source_work_id: null, state: 'active', revoked_at: null, revoked_reason: null });
+    expect(decisions.get(906)).toMatchObject({ kind: 'accept_version', source_work_id: 801, state: 'active', revoked_at: null, revoked_reason: null });
+    expect(decisions.get(907)).toMatchObject({ kind: 'source_binding', source_work_id: 801, state: 'active', revoked_at: null, revoked_reason: null });
     expect(decisions.get(908)).toMatchObject({
       kind: 'accept_version',
       source_work_id: null,
       state: 'revoked',
+      revoked_at: '2026-08-01T00:00:00Z',
       revoked_reason: 'Prior manual revoke'
     });
 
-    // Source evidence admission link preserved with source_work_id = NULL
+    // Source evidence admission links: Costuan detached (NULL), Ecytt control preserved (801)
     expect(
       migrated.prepare(`SELECT work_id, source_work_id, identity_decision_id FROM source_evidence_admission_links WHERE id = 1703`).get()
     ).toEqual({ work_id: 501, source_work_id: null, identity_decision_id: 902 });
+    expect(
+      migrated.prepare(`SELECT work_id, source_work_id, identity_decision_id FROM source_evidence_admission_links WHERE id = 1713`).get()
+    ).toEqual({ work_id: 601, source_work_id: 801, identity_decision_id: 906 });
+
+    // Non-terminal stage3 review sessions converged to failed/retired & owner sidecar cleaned; terminal stage3 & active admission untouched
+    const reviewSessions = new Map(
+      (
+        migrated
+          .prepare(`SELECT id, status, phase, owner_pid, error FROM local_review_web_sessions`)
+          .all() as Array<{ id: string; status: string; phase: string; owner_pid: number | null; error: string | null }>
+      ).map((row) => [row.id, row])
+    );
+    expect(reviewSessions.get('s3-preparing')).toEqual({
+      id: 's3-preparing',
+      status: 'failed',
+      phase: 'retired',
+      owner_pid: null,
+      error: 'Legacy Costuan Stage3 review retired (Phase 2A / migration 000044)'
+    });
+    expect(reviewSessions.get('s3-ready-json')).toEqual({
+      id: 's3-ready-json',
+      status: 'failed',
+      phase: 'retired',
+      owner_pid: null,
+      error: 'Legacy Costuan Stage3 review retired (Phase 2A / migration 000044)'
+    });
+    expect(reviewSessions.get('s3-interrupted')).toEqual({
+      id: 's3-interrupted',
+      status: 'failed',
+      phase: 'retired',
+      owner_pid: null,
+      error: 'Prior custom interruption'
+    });
+    expect(reviewSessions.get('s3-completed')).toMatchObject({
+      id: 's3-completed',
+      status: 'completed',
+      phase: 'completed',
+      owner_pid: null
+    });
+    expect(reviewSessions.get('adm-running')).toMatchObject({
+      id: 'adm-running',
+      status: 'running',
+      phase: 'applying',
+      owner_pid: 99992,
+      error: null
+    });
+
+    // Existing resource_catalog_state triggers fired dirty generation bump for affected creator
+    const rcState1 = migrated
+      .prepare(`SELECT generation, built_generation FROM resource_catalog_state WHERE creator_id = 1`)
+      .get() as { generation: number; built_generation: number };
+    expect(rcState1.generation).toBeGreaterThan(rcState1.built_generation);
 
     // app_settings cleaned strictly, protected & SQL LIKE wildcard-trap keys preserved
     const remainingKeys = (
@@ -381,6 +458,9 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
     expect(remainingKeys).not.toContain('archive.costuan-directory-review.1');
     expect(remainingKeys).not.toContain('archive.costuan-range-review.v1.1.deadbeef');
     expect(remainingKeys).not.toContain('local_ingest.allowlist');
+    expect(remainingKeys).not.toContain('archive_catalog.inbox_root');
+    expect(remainingKeys).not.toContain('local-review-web.owner.v1:s3-preparing');
+    expect(remainingKeys).toContain('local-review-web.owner.v1:adm-running');
     for (const preserved of [
       'archive.download-task.staged-at_keep',
       'archive.metadata-task.context%keep',
@@ -644,5 +724,134 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
     expect('metadata' in refresh).toBe(false);
     expect(databaseManager.connection.prepare('SELECT COUNT(*) AS n FROM archive_catalog_download_tasks').get()).toEqual({ n: 0 });
     expect(databaseManager.connection.prepare('SELECT COUNT(*) AS n FROM archive_catalog_metadata_tasks').get()).toEqual({ n: 0 });
+  });
+
+  it('preserves unpromoted (auto, post_id IS NULL) matched local works across post-000044 gallery scan reconciliation (cover.jpg, multi-copy, offline returning online)', async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-phase2a-p01-'));
+    cleanupPaths.push(tempRoot);
+    const galleryRoot = path.join(tempRoot, 'gallery');
+    const creatorDir = path.join(galleryRoot, 'LocalFirstCreator');
+    const coverWorkDir = path.join(creatorDir, 'NO.001 CoverSkip');
+    const multiCopyADir = path.join(creatorDir, 'NO.002 MultiCopy A');
+    const multiCopyBDir = path.join(creatorDir, 'NO.002 MultiCopy B');
+    const offlineReturnDir = path.join(creatorDir, 'NO.003 OfflineReturn');
+    const removedWorkDir = path.join(creatorDir, 'NO.004 RemovedWork');
+    for (const dir of [coverWorkDir, multiCopyADir, multiCopyBDir, offlineReturnDir, removedWorkDir]) {
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, '01.jpg'), Buffer.from('synthetic-image-bytes'));
+    }
+
+    const dbPath = path.join(tempRoot, 'gallery.sqlite');
+    const dir043 = await copyMigrationsThrough(path.join(tempRoot, 'migrations-043'), '000043');
+    runDbmate(dbPath, dir043, 'up');
+
+    const db = new DatabaseSync(dbPath);
+    closeCallbacks.push(() => db.close());
+    db.exec('PRAGMA foreign_keys = ON;');
+
+    const resolvedGallery = path.resolve(galleryRoot);
+    db.prepare(
+      `UPDATE storage_volumes
+       SET slug = 'primary', display_name = 'Primary', root_path = ?, canonical_root_key = ?,
+           is_enabled = 1, is_writable = 1, access_mode = 'read_write'
+       WHERE id = 1`
+    ).run(resolvedGallery, resolvedGallery.toLowerCase());
+
+    db.prepare(
+      `INSERT INTO archive_catalog_creators (id, canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at)
+       VALUES (1, 'LocalFirstCreator', 'localfirstcreator', 'costuan', 'lf-1', 1, ?, ?)`
+    ).run(NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO archive_catalog_collections (id, creator_id, source, source_collection_id, title, source_url, declared_work_count, observed_at, is_active, created_at, updated_at)
+       VALUES (100, 1, 'costuan', 'col-lf-1', 'Legacy Costuan Col', 'https://www.costuan.com/900.html', 4, ?, 1, ?, ?)`
+    ).run(NOW, NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO archive_catalog_works (id, creator_id, display_title, title_policy, created_at, updated_at)
+       VALUES (9001, 1, 'NO.001 CoverSkip', 'auto', ?, ?),
+              (9002, 1, 'NO.002 MultiCopy', 'auto', ?, ?),
+              (9003, 1, 'NO.003 OfflineReturn', 'auto', ?, ?),
+              (9004, 1, 'NO.004 RemovedWork', 'auto', ?, ?)`
+    ).run(NOW, NOW, NOW, NOW, NOW, NOW, NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO archive_catalog_source_works (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, is_active, first_seen_at, last_seen_at)
+       VALUES (9101, 9001, 100, 'costuan', 'sw-9001', 1, 'NO.001', 'CoverSkip', 1, ?, ?),
+              (9102, 9002, 100, 'costuan', 'sw-9002', 2, 'NO.002', 'MultiCopy', 1, ?, ?),
+              (9103, 9003, 100, 'costuan', 'sw-9003', 3, 'NO.003', 'OfflineReturn', 1, ?, ?),
+              (9104, 9004, 100, 'costuan', 'sw-9004', 4, 'NO.004', 'RemovedWork', 1, ?, ?)`
+    ).run(NOW, NOW, NOW, NOW, NOW, NOW, NOW, NOW);
+
+    db.prepare(
+      `INSERT INTO archive_catalog_local_creator_folders (id, volume_id, gallery_folder_id, creator_id, root_path, relative_path, absolute_path, folder_name, match_status, match_method, is_active, scanned_at)
+       VALUES (301, 1, NULL, 1, ?, 'LocalFirstCreator', ?, 'LocalFirstCreator', 'matched', 'manual', 1, ?)`
+    ).run(resolvedGallery, creatorDir, NOW);
+
+    // All 4 surviving rows intentionally remain (identity_policy = 'auto', post_id = NULL) — simulating
+    // cover.jpg skip, multi_active_copies skip, and offline is_active = 0 copy returning online
+    db.prepare(
+      `INSERT INTO archive_catalog_local_works (id, local_creator_folder_id, work_id, identity_policy, post_id, relative_path, absolute_path, folder_name, parsed_source_order, image_count, video_count, total_bytes, match_status, match_method, is_active, scanned_at)
+       VALUES
+         (4001, 301, 9001, 'auto', NULL, 'NO.001 CoverSkip', ?, 'NO.001 CoverSkip', 1, 1, 0, 21, 'matched', 'shared-exact-title', 1, ?),
+         (4002, 301, 9002, 'auto', NULL, 'NO.002 MultiCopy A', ?, 'NO.002 MultiCopy A', 2, 1, 0, 21, 'matched', 'shared-exact-title', 1, ?),
+         (4003, 301, 9002, 'auto', NULL, 'NO.002 MultiCopy B', ?, 'NO.002 MultiCopy B', 2, 1, 0, 21, 'matched', 'shared-exact-title', 1, ?),
+         (4004, 301, 9003, 'auto', NULL, 'NO.003 OfflineReturn', ?, 'NO.003 OfflineReturn', 3, 1, 0, 21, 'matched', 'shared-exact-title', 0, ?),
+         (4005, 301, 9004, 'auto', NULL, 'NO.004 RemovedWork', ?, 'NO.004 RemovedWork', 4, 1, 0, 21, 'matched', 'shared-exact-title', 1, ?)`
+    ).run(coverWorkDir, NOW, multiCopyADir, NOW, multiCopyBDir, NOW, offlineReturnDir, NOW, removedWorkDir, NOW);
+
+    // Mark work 9004 as explicitly removed so we also verify work_removals stays respected
+    db.prepare(
+      `INSERT INTO removal_operations (operation_id, kind, target_id, mode, state, payload_json, created_at, updated_at)
+       VALUES ('remove-9004', 'work', 9004, 'trash', 'completed', '{}', ?, ?)`
+    ).run(NOW, NOW);
+    db.prepare(
+      `INSERT INTO work_removals (work_id, state, operation_id, snapshot_json, created_at)
+       VALUES (9004, 'trashed', 'remove-9004', '{}', ?)`
+    ).run(NOW);
+
+    db.close();
+    closeCallbacks.pop();
+
+    // Run 000044: wipes all Costuan source_works so has_active_source would be 0 for every work
+    runDbmate(dbPath, migrationsDir, 'up');
+
+    const migrated = new DatabaseSync(dbPath);
+    closeCallbacks.push(() => migrated.close());
+    migrated.exec('PRAGMA foreign_keys = ON;');
+    expect(
+      (migrated.prepare('SELECT COUNT(*) AS n FROM archive_catalog_source_works').get() as { n: number }).n
+    ).toBe(0);
+
+    // Trigger post-000044 gallery scan reconciliation via both direct service and pipeline refreshAfterGalleryScan
+    const catalog = new ArchiveCatalogService(migrated);
+    const directRes = await catalog.reconcileLocalRoot(resolvedGallery, undefined, { volumeId: 1 });
+    expect(directRes.matchedWorks).toBe(4);
+    expect(directRes.unmatchedWorks).toBe(0);
+    expect(directRes.ambiguousWorks).toBe(0);
+
+    const pipeline = new ArchiveCatalogPipelineService(migrated);
+    const refreshRes = await pipeline.refreshAfterGalleryScan({
+      galleryRoot: resolvedGallery,
+      reportPath: path.join(tempRoot, 'report.json')
+    });
+    expect(refreshRes.local.matchedWorks).toBe(4);
+    expect(refreshRes.local.unmatchedWorks).toBe(0);
+
+    const rows = migrated
+      .prepare(
+        `SELECT relative_path, work_id, match_status, is_active
+         FROM archive_catalog_local_works
+         ORDER BY relative_path`
+      )
+      .all() as Array<{ relative_path: string; work_id: number | null; match_status: string; is_active: number }>;
+
+    expect(rows).toEqual([
+      { relative_path: 'NO.001 CoverSkip', work_id: 9001, match_status: 'matched', is_active: 1 },
+      { relative_path: 'NO.002 MultiCopy A', work_id: 9002, match_status: 'matched', is_active: 1 },
+      { relative_path: 'NO.002 MultiCopy B', work_id: 9002, match_status: 'matched', is_active: 1 },
+      { relative_path: 'NO.003 OfflineReturn', work_id: 9003, match_status: 'matched', is_active: 1 },
+      { relative_path: 'NO.004 RemovedWork', work_id: 9004, match_status: 'matched', is_active: 0 }
+    ]);
   });
 });

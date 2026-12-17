@@ -1628,17 +1628,23 @@ describe('ArchiveCatalogView', () => {
     expect(scanLocalIngestInbox).not.toHaveBeenCalled();
   });
 
-  it('does not trigger retired download task planning or navigate to Costuan workspace from the ledger', async () => {
+  it('keeps ArchiveCatalogView scoped to roster and resources across workspace toggles without calling retired Costuan APIs', async () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [
-      { path: '/archive-catalog', component: ArchiveCatalogView },
-      { path: '/creator-admission/upstream-radar', name: 'upstream-radar', component: { template: '<div data-test="radar" />' } }
+      { path: '/archive-catalog', name: 'archive-catalog', component: ArchiveCatalogView },
+      { path: '/creator-admission/radar', name: 'upstream-radar', component: { template: '<div data-test="radar" />' } }
     ] });
     await router.push('/archive-catalog'); await router.isReady();
     const root = mount(defineComponent({ template: '<RouterView />' }), { global: { plugins: [router] } }); await flushPromises();
-    const roster = root.findComponent({ name: 'ManagedCreatorRoster' });
-    expect(roster.exists()).toBe(true);
+    expect(root.findAll('[aria-label="账本工作区"] button').map(btn => btn.text())).toEqual(['博主库', '资源目录']);
+    expect(root.findComponent({ name: 'ManagedCreatorRoster' }).exists()).toBe(true);
+    await root.get('[data-test="workspace-resources"]').trigger('click'); await flushPromises();
+    expect(root.get('[data-test="workspace-resources"]').attributes('aria-pressed')).toBe('true');
+    await root.get('[data-test="workspace-roster"]').trigger('click'); await flushPromises();
+    expect(root.get('[data-test="workspace-roster"]').attributes('aria-pressed')).toBe('true');
     expect(planArchiveDownloadTasks).not.toHaveBeenCalled();
     expect(fetchLocalIngestSettings).not.toHaveBeenCalled();
+    expect(fetchDownloadCreators).not.toHaveBeenCalled();
+    expect(fetchMetadataCreators).not.toHaveBeenCalled();
     expect(router.currentRoute.value.path).toBe('/archive-catalog');
   });
 

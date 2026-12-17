@@ -431,19 +431,19 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
   it('defers JSON body parsing until after auth/origin checks and preserves route-scoped body limits', async () => {
     const hugeMalformedJson = `{${'x'.repeat(2_200_000)}`;
 
-    // Unauthenticated huge malformed payload must fail with 401 before body parsing (never 400 or 413)
+    // Unauthenticated huge malformed payload must fail with 401 before route-scoped body parsing (never 400 or 413)
     const unauth = await sendRawHttp(app, {
-      method: 'POST',
-      urlPath: '/api/archive-bridge/upstream-staging/claim',
+      method: 'PATCH',
+      urlPath: '/api/archive-bridge/upstream-staging/tasks/batch-status',
       headers: { ...host, 'Content-Type': 'application/json' },
       rawBody: hugeMalformedJson
     });
     expect(unauth.status).toBe(401);
 
-    // Disallowed Origin huge malformed payload must fail with 403 before body parsing
+    // Disallowed Origin huge malformed payload must fail with 403 before route-scoped body parsing
     const badOrigin = await sendRawHttp(app, {
-      method: 'POST',
-      urlPath: '/api/archive-bridge/upstream-staging/claim',
+      method: 'PATCH',
+      urlPath: '/api/archive-bridge/upstream-staging/tasks/batch-status',
       headers: {
         ...host,
         origin: 'https://evil.invalid',
@@ -467,7 +467,7 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
     });
     expect(oversizedClaim.status).toBe(413);
 
-    // Authenticated route-scoped batch-status parser accepts > 256kb payloads (up to 512kb) without 413
+    // Authenticated route-scoped batch-status parser accepts > 256kb payloads (up to 512kb) and reaches Zod validation
     const largeBatchStatus = await sendRawHttp(app, {
       method: 'PATCH',
       urlPath: '/api/archive-bridge/upstream-staging/tasks/batch-status',
@@ -483,8 +483,26 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
         padding: 'a'.repeat(300_000)
       })
     });
-    expect(largeBatchStatus.status).not.toBe(413);
     expect(largeBatchStatus.status).toBe(400);
+    expect(largeBatchStatus.body).toMatchObject({ ok: false, code: 'INVALID_STAGING_INPUT' });
+
+    // Authenticated route-scoped batch-status parser still rejects payloads exceeding its 512kb upper bound with 413
+    const oversizedBatchStatus = await sendRawHttp(app, {
+      method: 'PATCH',
+      urlPath: '/api/archive-bridge/upstream-staging/tasks/batch-status',
+      headers: {
+        ...host,
+        origin: chromeOrigin,
+        'x-cosgallery-bridge-token': bridgeToken,
+        'Content-Type': 'application/json'
+      },
+      rawBody: JSON.stringify({
+        workerId: 'bridge-sec-worker',
+        updates: [],
+        padding: 'a'.repeat(600_000)
+      })
+    });
+    expect(oversizedBatchStatus.status).toBe(413);
 
     // Unknown bridge route terminates with 404 (never falls through to /api)
     const unknown = await sendRawHttp(app, {

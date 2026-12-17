@@ -3,7 +3,7 @@
     <header class="flex flex-wrap items-start justify-between gap-3">
       <div>
         <h2 id="companion-grants-title" class="m-0 text-[1.18rem]">Companion 只读连接</h2>
-        <p class="mt-1 mb-0 text-sm text-muted">为独立浏览辅助插件创建专用授权；与 CostuanArchiveManager 的采集连接无关，不允许采集、绑定来源或执行入库。</p>
+        <p class="mt-1 mb-0 text-sm text-muted">为独立浏览辅助插件创建专用授权；与转存助手桥接连接无关，不允许采集、绑定来源或执行入库。</p>
       </div>
       <button type="button" class="btn-secondary" :disabled="busy" @click="load">刷新授权</button>
     </header>

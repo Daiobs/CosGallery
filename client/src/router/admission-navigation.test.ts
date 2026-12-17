@@ -66,6 +66,11 @@ describe('creator admission routing compatibility', () => {
     await router.push('/creator-admission?kind=stage3&jobId=42&creatorId=17');
     expect(router.currentRoute.value.name).toBe('upstream-radar');
     expect(router.currentRoute.value.query).toEqual({});
+    await router.push('/local-review?kind=stage3&jobId=42&creatorId=17#top');
+    expect(router.currentRoute.value.name).toBe('upstream-radar');
+    expect(router.currentRoute.value.path).toBe('/creator-admission/radar');
+    expect(router.currentRoute.value.query).toEqual({});
+    expect(router.currentRoute.value.hash).toBe('');
     await router.push('/creator-admission/staging');
     expect(router.currentRoute.value.name).toBe('upstream-staging');
     expect(router.currentRoute.value.meta.admission).toBe(true);
