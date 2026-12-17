@@ -1055,4 +1055,103 @@ describe('ReelsView', () => {
     expect(routeMocks.route.params).toEqual({});
     wrapper.unmount();
   });
+
+  it('Post-PR71 P2-06: automatically recovers /reels and /reels/:id when isLibraryUnavailable transitions true -> false', async () => {
+    const appStore = useAppStore();
+    const reelsStore = useReelsStore();
+    appStore.stats = {
+      storage: { available: false },
+      scan: { lastCompletedScan: null }
+    } as never;
+
+    // 1. /reels route mounted while library is unavailable -> does not load until storage returns online
+    routeMocks.route.params = {};
+    const loadInitialSpy = vi.spyOn(reelsStore, 'loadInitial').mockImplementation(async () => {
+      reelsStore.$patch({
+        items: [createReelItem(501, 'alpha', 'Alpha')],
+        activeReelId: 501,
+        initialized: true,
+        error: null
+      });
+    });
+
+    const wrapper = mount(ReelsView);
+    await flushPromises();
+    expect(loadInitialSpy).toHaveBeenCalledTimes(0);
+
+    appStore.stats = {
+      storage: { available: true },
+      scan: { lastCompletedScan: null }
+    } as never;
+    await flushPromises();
+    expect(loadInitialSpy).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
+
+    // 2. /reels/:id route mounted while library is unavailable -> loads linked reel once online
+    reelsStore.reset();
+    const openReelSpy = vi.spyOn(reelsStore, 'openReel').mockImplementation(async (id: number) => {
+      reelsStore.$patch({
+        items: [createReelItem(id, 'beta', 'Beta')],
+        activeReelId: id,
+        initialized: true,
+        error: null
+      });
+      return true;
+    });
+    appStore.stats = {
+      storage: { available: false },
+      scan: { lastCompletedScan: null }
+    } as never;
+    routeMocks.route.params = { id: '502' };
+
+    const wrapper2 = mount(ReelsView);
+    await flushPromises();
+    expect(openReelSpy).toHaveBeenCalledTimes(0);
+
+    appStore.stats = {
+      storage: { available: true },
+      scan: { lastCompletedScan: null }
+    } as never;
+    await flushPromises();
+    expect(openReelSpy).toHaveBeenCalledTimes(1);
+    expect(openReelSpy).toHaveBeenCalledWith(502);
+    wrapper2.unmount();
+  });
+
+  it('Post-PR71 P1-2: ignores stats -> null transition (auth reset) while storage is unavailable instead of triggering a false online reload', async () => {
+    const appStore = useAppStore();
+    const reelsStore = useReelsStore();
+    appStore.stats = {
+      storage: { available: false },
+      scan: { lastCompletedScan: null }
+    } as never;
+    routeMocks.route.params = {};
+    const loadInitialSpy = vi.spyOn(reelsStore, 'loadInitial').mockResolvedValue(undefined);
+
+    const wrapper = mount(ReelsView);
+    await flushPromises();
+    expect(loadInitialSpy).toHaveBeenCalledTimes(0);
+
+    // Simulate resetProtectedState() setting stats = null while storage is still offline
+    appStore.stats = null;
+    await flushPromises();
+    expect(loadInitialSpy).toHaveBeenCalledTimes(0);
+
+    // Returning to offline stats still does not reload
+    appStore.stats = {
+      storage: { available: false },
+      scan: { lastCompletedScan: null }
+    } as never;
+    await flushPromises();
+    expect(loadInitialSpy).toHaveBeenCalledTimes(0);
+
+    // Genuine recovery to available: true triggers exactly one reload
+    appStore.stats = {
+      storage: { available: true },
+      scan: { lastCompletedScan: null }
+    } as never;
+    await flushPromises();
+    expect(loadInitialSpy).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
+  });
 });

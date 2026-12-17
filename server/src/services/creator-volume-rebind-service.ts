@@ -496,6 +496,48 @@ function countCreatorActiveTrashAndOps(
         )?.cnt ?? 0
       );
     }
+    if (tableExists(database, 'upstream_unpack_jobs')) {
+      activeOpsCount += Number(
+        (
+          database
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM upstream_unpack_jobs
+               WHERE creator_id = ? AND status IN ('queued', 'unpacking')`
+            )
+            .get(canonicalCreatorId) as { cnt: number } | undefined
+        )?.cnt ?? 0
+      );
+    }
+    if (tableExists(database, 'upstream_staging_tasks')) {
+      activeOpsCount += Number(
+        (
+          database
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM upstream_staging_tasks
+               WHERE creator_id = ? AND status IN ('claimed', 'unpacking')`
+            )
+            .get(canonicalCreatorId) as { cnt: number } | undefined
+        )?.cnt ?? 0
+      );
+    }
+    if (
+      tableExists(database, 'archive_catalog_download_tasks') &&
+      tableExists(database, 'archive_catalog_source_works') &&
+      tableExists(database, 'archive_catalog_works')
+    ) {
+      activeOpsCount += Number(
+        (
+          database
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM archive_catalog_download_tasks t
+               JOIN archive_catalog_source_works s ON s.id = t.source_work_id
+               JOIN archive_catalog_works w ON w.id = s.work_id
+               WHERE w.creator_id = ? AND t.status IN ('claimed', 'downloading')`
+            )
+            .get(canonicalCreatorId) as { cnt: number } | undefined
+        )?.cnt ?? 0
+      );
+    }
   }
 
   return { activeMediaTrashCount, activeWorkTrashCount, activeOpsCount };
@@ -796,7 +838,7 @@ function preflightInternal(
   if (activeOpsCount > 0) {
     blockers.push({
       code: 'CREATOR_HAS_ACTIVE_OPERATIONS',
-      message: `该博主存在 ${activeOpsCount} 项进行中的删除、入库或审核任务，请先收敛后再执行跨盘安全重绑。`,
+      message: `该博主存在 ${activeOpsCount} 项进行中的删除、入库、审核、解包、转存或下载任务，请先收敛后再执行跨盘安全重绑。`,
       count: activeOpsCount
     });
   }

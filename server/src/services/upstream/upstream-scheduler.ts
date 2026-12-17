@@ -58,7 +58,11 @@ async function runDueUpstreamSyncs(): Promise<void> {
     }
     try {
       const result = await service.syncSource(source.source, { signal: deps.getSignal() });
-      if (result.updatedCount > 0 || result.circuitOpenCount > 0 || result.errorCount > 0) {
+      if (result.incrementalTruncated || result.isComplete === false) {
+        log.warn(
+          `Upstream radar [${source.source}] scheduled sync incomplete (cursor not advanced; run full sync): truncated=${Boolean(result.incrementalTruncated)}, missingPosts=${result.missingPostIds?.length ?? 0}, updated=${result.updatedCount}, circuitOpen=${result.circuitOpenCount}, errors=${result.errorCount}`
+        );
+      } else if (result.updatedCount > 0 || result.circuitOpenCount > 0 || result.errorCount > 0) {
         log.info(
           `Upstream radar [${source.source}] sync finished: updated=${result.updatedCount}, circuitOpen=${result.circuitOpenCount}, errors=${result.errorCount}`
         );

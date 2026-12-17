@@ -14,7 +14,7 @@
   <AuthGate v-else-if="authStore.requiresLogin" />
   <AppShell v-else>
     <div class="app__background-route" :inert="showReelModal || undefined" :aria-hidden="showReelModal ? 'true' : undefined">
-      <RouterView :route="displayRoute" />
+      <RouterView :key="preserveRouteOnLibraryRecovery ? 'preserved' : libraryRecoveryVersion" :route="displayRoute" />
     </div>
     <div
       v-if="showReelModal"
@@ -26,10 +26,10 @@
       tabindex="-1"
       @keydown="trapReelModalFocus"
     >
-      <ReelsView />
+      <ReelsView :key="libraryRecoveryVersion" />
     </div>
     <div v-if="showImageModal" class="app__image-modal-layer" @click.self="closeImageModal">
-      <PostView :id="String(route.params.id ?? '')" modal @close="closeImageModal" />
+      <PostView :key="libraryRecoveryVersion" :id="String(route.params.id ?? '')" modal @close="closeImageModal" />
     </div>
   </AppShell>
   <AdminUnlockDialog v-if="authStore.unlockDialogOpen" />
@@ -58,6 +58,7 @@ import { useExploreStore } from './stores/explore';
 import { useLikesStore } from './stores/likes';
 import { useFoldersStore } from './stores/folders';
 import { useCreatorReadingStore } from './stores/creator-reading';
+import { clearVideoStoryboardCache } from './composables/useVideoStoryboard';
 import { useFeedStore } from './stores/feed';
 import { useMomentsStore } from './stores/moments';
 import { useReelsStore } from './stores/reels';
@@ -220,6 +221,7 @@ function shouldRestoreLockedScroll(): boolean {
 }
 
 function resetProtectedState() {
+  clearVideoStoryboardCache();
   useCreatorReadingStore().invalidate();
   unlockModalScroll({ restoreScroll: false });
   appStore.resetProtectedState();
@@ -384,6 +386,60 @@ watch(
     }
 
     await foldersStore.fetchFolders(true);
+  }
+);
+
+const libraryRecoveryVersion = ref(0);
+const preserveRouteOnLibraryRecovery = computed(() =>
+  displayRoute.value?.name === 'settings' ||
+  displayRoute.value?.name === 'archive-catalog' ||
+  displayRoute.value?.name === 'work-tags' ||
+  Boolean(displayRoute.value?.matched.some((record) => record.name === 'creator-admission'))
+);
+
+// P2-06 + M-06: Single-point automatic recovery when library storage returns online
+// (isLibraryUnavailable: true -> false AND stats.storage.available === true, ignoring
+// resetProtectedState() stats=null transitions during auth switches). Pre-flush ensures
+// stuck views unmount before their post-watchers run while preserving stateful admin workspaces.
+watch(
+  () => appStore.isLibraryUnavailable,
+  (unavailable, wasUnavailable) => {
+    if (
+      wasUnavailable !== true ||
+      unavailable !== false ||
+      appStore.stats?.storage.available !== true
+    ) {
+      return;
+    }
+    clearVideoStoryboardCache();
+    useCreatorReadingStore().invalidate();
+    if (feedStore.error) feedStore.resetForRebuild();
+    if (reelsStore.error) reelsStore.reset();
+    if (exploreStore.error || exploreStore.searchError) exploreStore.reset();
+    if (viewerStore.error) viewerStore.reset();
+    if (authStore.canUseSavedItems) {
+      if (!likesStore.initialized || likesStore.error) {
+        void likesStore.initialize(true);
+      }
+      if (!collectionsStore.initialized || collectionsStore.error) {
+        void collectionsStore.initialize(true);
+      }
+    }
+    libraryRecoveryVersion.value += 1;
+  }
+);
+
+// E05: Clear storyboard caches when a scan completes (skipping initial stats hydration)
+// so files reconciled/moved on disk fetch fresh storyboard manifests without stale 409 sheets.
+watch(
+  () => [Boolean(appStore.stats), appStore.stats?.scan.lastCompletedScan?.id ?? null] as const,
+  ([hasStats, nextScanId], previous) => {
+    if (!hasStats || !previous?.[0]) {
+      return;
+    }
+    if (nextScanId !== null && nextScanId !== previous[1]) {
+      clearVideoStoryboardCache();
+    }
   }
 );
 

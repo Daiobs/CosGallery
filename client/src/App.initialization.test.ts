@@ -1,9 +1,11 @@
+import { defineComponent, onMounted } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { createPinia, setActivePinia } from 'pinia';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
 import { fetchFolders } from './api/gallery';
+import * as storyboardModule from './composables/useVideoStoryboard';
 import type { AppStatus, FolderSummary } from './types/api';
 import { useAppStore } from './stores/app';
 import { useAuthStore } from './stores/auth';
@@ -82,5 +84,208 @@ describe('protected initial hydration versus business invalidation', () => {
     await flushPromises();
     expect(fetchFolders).toHaveBeenCalledTimes(2);
     expect(useFoldersStore().items).toEqual([]);
+  });
+
+  it('Post-PR71 P2-06 + M-06 + E05: remounts stuck gallery routes once on isLibraryUnavailable true -> false, preserves /settings & /creator-admission, and clears storyboard cache on scan completion & protected reset', async () => {
+    const app = useAppStore();
+    const auth = useAuthStore();
+    vi.spyOn(app, 'fetchStats').mockImplementation(async () => {
+      app.stats = { folders: 0, indexedPosts: 0, storage: { available: false }, scan: { lastCompletedScan: { id: 1 } } } as AppStatus;
+    });
+    vi.mocked(fetchFolders).mockResolvedValue([]);
+    const clearStoryboardSpy = vi.spyOn(storyboardModule, 'clearVideoStoryboardCache');
+
+    let galleryMounts = 0;
+    let galleryLoads = 0;
+    let settingsMounts = 0;
+    const GalleryStub = defineComponent({
+      setup() {
+        onMounted(() => {
+          galleryMounts += 1;
+          if (!app.isLibraryUnavailable) {
+            galleryLoads += 1;
+          }
+        });
+        return {};
+      },
+      template: '<div data-test="gallery-stub" />'
+    });
+    const SettingsStub = defineComponent({
+      setup() {
+        onMounted(() => {
+          settingsMounts += 1;
+        });
+        return {};
+      },
+      template: '<div data-test="settings-stub" />'
+    });
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/reels', name: 'reels', component: GalleryStub },
+        { path: '/settings', name: 'settings', component: SettingsStub }
+      ]
+    });
+    await router.push('/reels');
+
+    mount(App, {
+      global: {
+        plugins: [router],
+        stubs: { AppShell: { template: '<main><slot /></main>' }, AdminUnlockDialog: true }
+      }
+    });
+    await flushPromises();
+
+    // Initial hydration with unavailable storage mounts once, loads 0 times, does NOT spuriously clear storyboard cache
+    expect(galleryMounts).toBe(1);
+    expect(galleryLoads).toBe(0);
+    expect(clearStoryboardSpy).toHaveBeenCalledTimes(0);
+
+    // Storage recovers online (true -> false): gallery route remounts cleanly ONCE and loads ONCE, storyboard cache cleared
+    app.stats = stats(1, 1);
+    await flushPromises();
+    expect(galleryMounts).toBe(2);
+    expect(galleryLoads).toBe(1);
+    expect(clearStoryboardSpy).toHaveBeenCalledTimes(1);
+
+    // Subsequent scan completion (scan id 1 -> 2) clears storyboard cache (E05) without remounting gallery route
+    app.stats = stats(1, 2);
+    await flushPromises();
+    expect(galleryMounts).toBe(2);
+    expect(clearStoryboardSpy).toHaveBeenCalledTimes(2);
+
+    // Stateful /settings route MUST NOT be remounted across isLibraryUnavailable true -> false!
+    await router.push('/settings');
+    await flushPromises();
+    expect(settingsMounts).toBe(1);
+    app.stats = { folders: 0, indexedPosts: 0, storage: { available: false }, scan: { lastCompletedScan: { id: 2 } } } as AppStatus;
+    await flushPromises();
+    app.stats = stats(1, 2);
+    await flushPromises();
+    expect(settingsMounts).toBe(1);
+
+    // Losing access calls resetProtectedState() which also clears storyboard cache (E05)
+    clearStoryboardSpy.mockClear();
+    auth.$patch({ enabled: true, accessMode: 'private', authenticated: false });
+    await flushPromises();
+    expect(clearStoryboardSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('Post-PR71 P1-2 & P3-2: auth reset (stats -> null) while storage is unavailable does NOT trigger false online remount or duplicate saved-items init, and /work-tags is preserved on real recovery', async () => {
+    const app = useAppStore();
+    const auth = useAuthStore();
+    const likes = useLikesStore();
+    const collections = useCollectionsStore();
+    // Start in anonymous public guest mode so unlocking admin triggers a real identityChanged -> resetProtectedState()
+    auth.$patch({
+      enabled: true,
+      accessMode: 'public',
+      authenticated: false,
+      role: 'anonymous',
+      likesMode: 'local',
+      capabilities: {
+        canManageLibrary: false,
+        canDeleteMedia: false,
+        canAccessSettings: false,
+        canUseSharedLikes: false,
+        canUseLocalFavorites: true,
+        canUseSharedCollections: false,
+        canUseLocalCollections: true
+      }
+    });
+    let resolveNextStats!: () => void;
+    let statsCallCount = 0;
+    vi.spyOn(app, 'fetchStats').mockImplementation(async () => {
+      statsCallCount += 1;
+      if (statsCallCount === 1) {
+        app.stats = { folders: 0, indexedPosts: 0, storage: { available: false }, scan: { lastCompletedScan: null } } as AppStatus;
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        resolveNextStats = resolve;
+      });
+      app.stats = { folders: 0, indexedPosts: 0, storage: { available: false }, scan: { lastCompletedScan: null } } as AppStatus;
+    });
+    vi.mocked(fetchFolders).mockResolvedValue([]);
+    const likesInitSpy = vi.spyOn(likes, 'initialize').mockResolvedValue(undefined);
+    const collectionsInitSpy = vi.spyOn(collections, 'initialize').mockResolvedValue(undefined);
+
+    let galleryMounts = 0;
+    let workTagsMounts = 0;
+    const GalleryStub = defineComponent({
+      setup() {
+        onMounted(() => { galleryMounts += 1; });
+        return {};
+      },
+      template: '<div data-test="gallery-stub" />'
+    });
+    const WorkTagsStub = defineComponent({
+      setup() {
+        onMounted(() => { workTagsMounts += 1; });
+        return {};
+      },
+      template: '<div data-test="work-tags-stub" />'
+    });
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/reels', name: 'reels', component: GalleryStub },
+        { path: '/work-tags', name: 'work-tags', component: WorkTagsStub }
+      ]
+    });
+    await router.push('/reels');
+
+    mount(App, {
+      global: {
+        plugins: [router],
+        stubs: { AppShell: { template: '<main><slot /></main>' }, AdminUnlockDialog: true }
+      }
+    });
+    await flushPromises();
+    expect(galleryMounts).toBe(1);
+    expect(app.isLibraryUnavailable).toBe(true);
+
+    // Clear initial boot calls, then simulate unlocking admin while storage is offline:
+    // resetProtectedState() flips app.stats = null (isLibraryUnavailable: true -> false with stats === null)
+    likesInitSpy.mockClear();
+    collectionsInitSpy.mockClear();
+    auth.$patch({
+      enabled: true,
+      accessMode: 'public',
+      authenticated: true,
+      role: 'admin',
+      likesMode: 'shared',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+    await flushPromises();
+
+    // Must NOT spuriously remount /reels or fire duplicate likes/collections initialize(true) while stats === null!
+    expect(galleryMounts).toBe(1);
+    expect(likesInitSpy).toHaveBeenCalledTimes(1);
+    expect(collectionsInitSpy).toHaveBeenCalledTimes(1);
+
+    // Resolve stats back to offline -> still no remount
+    resolveNextStats();
+    await flushPromises();
+    expect(galleryMounts).toBe(1);
+    expect(app.isLibraryUnavailable).toBe(true);
+
+    // P3-2: /work-tags admin workspace MUST be preserved across genuine offline -> online recovery
+    await router.push('/work-tags');
+    await flushPromises();
+    expect(workTagsMounts).toBe(1);
+    app.stats = stats(1, 2);
+    await flushPromises();
+    expect(workTagsMounts).toBe(1);
   });
 });

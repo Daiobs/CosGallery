@@ -41,6 +41,7 @@ import {
   stopUpstreamRadarScheduler,
   triggerUpstreamRadarSchedulerTick
 } from '../src/services/upstream/upstream-scheduler.js';
+import { ProcessAbortedError } from '../src/utils/run-process.js';
 import { requestTestApp } from './http-test-utils.js';
 
 const VALID_7Z_MAGIC = Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04]);
@@ -1356,6 +1357,557 @@ describe('Governance Stage 1 Track 1: G01/G03/G04/G05, Manual Retry-Cleanup Gate
       const acked = unpacker.acknowledgeCleanupFailure(jobId);
       expect(acked.cleanupStatus).toBe('recycled');
       expect(readUpstreamUnpackRuntimeProof(db, jobId)).toBeNull();
+    });
+  });
+
+  describe('Post-PR71 P1-01 + M-01: cleanup retry/ack mutual exclusion, Target 1/2 re-checks, and non-swallowed abort errors', () => {
+    async function seedIngestedFailedCleanupJob(name: string, withWorkdir = true) {
+      const archivePath = await writeArchive(name);
+      const entryId = insertEntry(name);
+      const unpacker = createUnpacker();
+      const job = await unpacker.unpackItem({ mode: 'manual', archivePath, source: 'ecytt', creatorId, entryId });
+      const now = new Date().toISOString();
+      db.prepare(
+        `UPDATE upstream_unpack_jobs
+         SET status = 'ingested', cleanup_status = 'failed', cleanup_error = 'prior transient error', updated_at = ?
+         WHERE id = ?`
+      ).run(now, job.id);
+      let workDir: string | null = null;
+      if (withWorkdir) {
+        workDir = path.join(processingRoot, `unpack-${job.id}`);
+        await fs.mkdir(workDir, { recursive: true });
+        await fs.writeFile(path.join(workDir, 'residual.tmp'), 'residual');
+        const proof = await captureOwnedWorkDirProof({ unpackJobId: job.id, processingRoot, workDirPath: workDir });
+        writeUpstreamUnpackRuntimeProof(db, {
+          version: 1,
+          unpackJobId: job.id,
+          workdirProof: proof,
+          publishIntent: null
+        });
+      }
+      return { job, archivePath, workDir };
+    }
+
+    it('rejects concurrent acknowledgeCleanupFailure with 409 CLEANUP_IN_FLIGHT, prevents recycle after prior ack or mid-hash flip (Target 1 & 2), and deduplicates concurrent retries', async () => {
+      // 1. Acknowledge FIRST -> subsequent retry returns recycled with 0 recycler calls
+      const first = await seedIngestedFailedCleanupJob('p101-ack-first.7z', true);
+      const recycleSpy1 = vi.fn(async () => undefined);
+      const unpacker1 = createUnpacker({ recycler: { recycle: recycleSpy1 } });
+      expect(unpacker1.acknowledgeCleanupFailure(first.job.id).cleanupStatus).toBe('recycled');
+      const retryAfterAck = await unpacker1.recycleCompletedJobSource(first.job.id);
+      expect(retryAfterAck.cleanupStatus).toBe('recycled');
+      expect(recycleSpy1).toHaveBeenCalledTimes(0);
+
+      // 2. Retry in-flight during hash: concurrent acknowledgeCleanupFailure MUST reject 409 CLEANUP_IN_FLIGHT;
+      //    duplicate retry deduplicates onto same in-flight promise (single recycle per target).
+      const second = await seedIngestedFailedCleanupJob('p101-concurrent-ack.7z', true);
+      let enteredOpen!: () => void;
+      const openReached = new Promise<void>((resolve) => {
+        enteredOpen = resolve;
+      });
+      let releaseOpen!: () => void;
+      const openGate = new Promise<void>((resolve) => {
+        releaseOpen = resolve;
+      });
+      const realOpen = fs.open.bind(fs);
+      let blockedOnce = false;
+      const openSpy = vi.spyOn(fs, 'open').mockImplementation(async (p, flags, mode) => {
+        if (!blockedOnce && path.normalize(String(p)).toLowerCase() === path.normalize(second.archivePath).toLowerCase()) {
+          blockedOnce = true;
+          enteredOpen();
+          await openGate;
+        }
+        return realOpen(p, flags, mode);
+      });
+      const recycleSpy2 = vi.fn(async () => undefined);
+      const unpacker2a = createUnpacker({ recycler: { recycle: recycleSpy2 } });
+      const unpacker2b = createUnpacker({ recycler: { recycle: recycleSpy2 } });
+      try {
+        const retryA = unpacker2a.recycleCompletedJobSource(second.job.id);
+        await openReached;
+        // Another unpacker instance on the same DB sees inFlightCleanups -> 409 CLEANUP_IN_FLIGHT!
+        let ackErr: unknown = null;
+        try {
+          unpacker2b.acknowledgeCleanupFailure(second.job.id);
+        } catch (err) {
+          ackErr = err;
+        }
+        expect(ackErr).toMatchObject({ status: 409, code: 'CLEANUP_IN_FLIGHT' });
+        // Duplicate retry deduplicates onto the exact same in-flight run (only 1 recycle per target, NOT 2x!)
+        const retryB = unpacker2b.recycleCompletedJobSource(second.job.id);
+        releaseOpen();
+        const [resA, resB] = await Promise.all([retryA, retryB]);
+        expect(resA.cleanupStatus).toBe('recycled');
+        expect(resB).toEqual(resA);
+        // Target 1 (archive) + Target 2 (residual workdir) each recycled exactly once
+        expect(recycleSpy2).toHaveBeenCalledTimes(2);
+      } finally {
+        openSpy.mockRestore();
+      }
+
+      // 3. Defense-in-depth: if DB cleanup_status flips to 'recycled' (and runtime_proof deleted) mid-hash,
+      //    NEITHER Target 1 NOR Target 2 may call recycler.recycle!
+      const third = await seedIngestedFailedCleanupJob('p101-mid-hash-flip.7z', true);
+      let enteredThird!: () => void;
+      const thirdReached = new Promise<void>((resolve) => {
+        enteredThird = resolve;
+      });
+      let releaseThird!: () => void;
+      const thirdGate = new Promise<void>((resolve) => {
+        releaseThird = resolve;
+      });
+      let thirdBlocked = false;
+      const openSpy3 = vi.spyOn(fs, 'open').mockImplementation(async (p, flags, mode) => {
+        if (!thirdBlocked && path.normalize(String(p)).toLowerCase() === path.normalize(third.archivePath).toLowerCase()) {
+          thirdBlocked = true;
+          enteredThird();
+          await thirdGate;
+        }
+        return realOpen(p, flags, mode);
+      });
+      const recycleSpy3 = vi.fn(async () => undefined);
+      const unpacker3 = createUnpacker({ recycler: { recycle: recycleSpy3 } });
+      try {
+        const retry3 = unpacker3.recycleCompletedJobSource(third.job.id);
+        await thirdReached;
+        db.prepare("UPDATE upstream_unpack_jobs SET cleanup_status = 'recycled', cleanup_error = 'MANUAL_CLEANUP_ACKNOWLEDGED: kept' WHERE id = ?").run(
+          third.job.id
+        );
+        db.prepare('DELETE FROM app_settings WHERE key = ?').run(`upstream_unpack.runtime_proof.v1:${third.job.id}`);
+        releaseThird();
+        const result3 = await retry3;
+        expect(result3.cleanupStatus).toBe('recycled');
+        expect(recycleSpy3).toHaveBeenCalledTimes(0);
+      } finally {
+        openSpy3.mockRestore();
+      }
+    });
+
+    it('M-01: aborts sha256FileFromHandle and rethrows ServiceShuttingDownError/ProcessAbortedError without writing cleanup_status=failed (Target 1 and Target 2)', async () => {
+      // Case A: Abort mid-hash in Target 1 -> rejects with ProcessAbortedError, 0 recycle calls, cleanup_status stays 'pending'
+      const caseA = await seedIngestedFailedCleanupJob('m01-abort-hash.7z', true);
+      db.prepare("UPDATE upstream_unpack_jobs SET cleanup_status = 'pending', cleanup_error = NULL WHERE id = ?").run(caseA.job.id);
+      const controllerA = new AbortController();
+      const realOpen = fs.open.bind(fs);
+      const openSpyA = vi.spyOn(fs, 'open').mockImplementation(async (p, flags, mode) => {
+        const handle = await realOpen(p, flags, mode);
+        if (path.normalize(String(p)).toLowerCase() === path.normalize(caseA.archivePath).toLowerCase()) {
+          const origRead = handle.read.bind(handle);
+          vi.spyOn(handle, 'read').mockImplementation((async (...args: Parameters<typeof origRead>) => {
+            controllerA.abort(new Error('Client aborted during hash'));
+            return origRead(...args);
+          }) as typeof origRead);
+        }
+        return handle;
+      });
+      const recycleSpyA = vi.fn(async () => undefined);
+      const unpackerA = createUnpacker({ recycler: { recycle: recycleSpyA } });
+      try {
+        await expect(
+          unpackerA.recycleCompletedJobSource(caseA.job.id, { signal: controllerA.signal })
+        ).rejects.toBeInstanceOf(ProcessAbortedError);
+        expect(recycleSpyA).toHaveBeenCalledTimes(0);
+        const rowA = db
+          .prepare('SELECT cleanup_status, cleanup_error FROM upstream_unpack_jobs WHERE id = ?')
+          .get(caseA.job.id) as { cleanup_status: string; cleanup_error: string | null };
+        expect(rowA).toEqual({ cleanup_status: 'pending', cleanup_error: null });
+      } finally {
+        openSpyA.mockRestore();
+      }
+
+      // Case B: Shutdown starts right after Target 1 succeeds -> Target 1 checkpoint persisted,
+      // Target 2 throws ServiceShuttingDownError (NOT swallowed), Target 2 NOT recycled, cleanup_status NOT set to 'failed'!
+      const caseB = await seedIngestedFailedCleanupJob('m01-shutdown-before-t2.7z', true);
+      db.prepare("UPDATE upstream_unpack_jobs SET cleanup_status = 'pending', cleanup_error = NULL WHERE id = ?").run(caseB.job.id);
+      const controllerB = new AbortController();
+      const recycleSpyB = vi.fn(async () => {
+        controllerB.abort(new ServiceShuttingDownError('Graceful shutdown during cleanup'));
+      });
+      const unpackerB = createUnpacker({ recycler: { recycle: recycleSpyB } });
+      await expect(
+        unpackerB.recycleCompletedJobSource(caseB.job.id, { signal: controllerB.signal })
+      ).rejects.toBeInstanceOf(ServiceShuttingDownError);
+      // Only Target 1 ran; Target 2 was blocked by throwIfAborted and rethrown!
+      expect(recycleSpyB).toHaveBeenCalledTimes(1);
+      const rowB = db
+        .prepare('SELECT cleanup_status, cleanup_error FROM upstream_unpack_jobs WHERE id = ?')
+        .get(caseB.job.id) as { cleanup_status: string; cleanup_error: string | null };
+      expect(rowB.cleanup_status).toBe('pending');
+      expect(rowB.cleanup_error).toContain('[cleanup_targets:source=recycled,processing=pending]');
+    });
+  });
+
+  describe('Post-PR71 E02 + M-05(cancel): UNPACK_PUBLISH_NEEDS_REVIEW convergence & anti-bypass guards', () => {
+    it('blocks scanInbox manual demotion, manual unpack bypass, and cancelTasks/cancelBatch evidence wipe; converges cleanly once waiting volume returns online', async () => {
+      const now = new Date().toISOString();
+      const batchId = 'batch-e02-20261217';
+      const batchDir = path.join(unpackInboxRoot, batchId, 'ecytt__Stage1Creator');
+      await fs.mkdir(batchDir, { recursive: true });
+      const archivePath = path.join(batchDir, '001.7z');
+      await fs.writeFile(archivePath, Buffer.concat([VALID_7Z_MAGIC, Buffer.from('e02-archive-payload')]));
+      const entryId = insertEntry('E02Review');
+
+      db.prepare(
+        `INSERT INTO upstream_staging_batches (id, cloud_root_path, topology_mode, local_unpack_inbox_root, max_creators, status, created_at, updated_at)
+         VALUES (?, '/cos', 'batch_flat_source', ?, 50, 'downloaded', ?, ?)`
+      ).run(batchId, unpackInboxRoot, now, now);
+      const taskId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_staging_tasks (
+               batch_id, subscription_id, entry_id, creator_id, source, source_collection_id, source_order,
+               expected_remote_filename, cloud_target_relative_dir, status, claimed_by, claimed_at, intent_token, intent_at, staged_at, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', 'post:9101', 1, '001.7z', 'ecytt__Stage1Creator', 'downloaded', 'worker-e02', ?, 'intent-e02', ?, ?, ?, ?)`
+          )
+          .run(batchId, subscriptionId, entryId, creatorId, now, now, now, now, now).lastInsertRowid
+      );
+
+      // Run a real staging unpack first to obtain exact real provenance & target dir, then simulate offline waiting volume crash.
+      const unpacker = createUnpacker();
+      const job = await unpacker.unpackItem({ mode: 'staging', stagingTaskId: taskId, archivePath });
+      const prov = readUpstreamUnpackProvenance(db, job.id)!;
+      const targetDir = path.join(waitingRoot, job.waitingParentName!, job.waitingWorkDirName!);
+      const targetStat = await fs.lstat(targetDir, { bigint: true });
+      const publishIntent = {
+        version: 1 as const,
+        unpackJobId: job.id,
+        creatorId,
+        targetVolumeId: prov.targetVolumeId,
+        waitingRoot,
+        waitingRootKey: prov.waitingRootKey,
+        waitingParentName: job.waitingParentName!,
+        waitingWorkDirName: job.waitingWorkDirName!,
+        sourceDirDev: prov.dirDev,
+        sourceDirIno: prov.dirIno,
+        sourceDirMtimeNs: String(targetStat.mtimeNs),
+        fileCount: prov.fileCount,
+        totalBytes: prov.totalBytes,
+        manifestDigest: prov.manifestDigest,
+        preparedAt: now
+      };
+
+      // Simulate waiting volume offline during Boot #1 recovery (move waitingRoot aside temporarily)
+      const offlineWaitingRoot = `${waitingRoot}-offline-sim`;
+      await fs.rename(waitingRoot, offlineWaitingRoot);
+      try {
+        db.prepare('DELETE FROM app_settings WHERE key = ?').run(`upstream_unpack.provenance.v1:${job.id}`);
+        db.prepare(
+          "UPDATE upstream_unpack_jobs SET status = 'unpacking', waiting_parent_name = NULL, waiting_work_dir_name = NULL WHERE id = ?"
+        ).run(job.id);
+        db.prepare("UPDATE upstream_staging_tasks SET status = 'unpacking' WHERE id = ?").run(taskId);
+        writeUpstreamUnpackRuntimeProof(db, {
+          version: 1,
+          unpackJobId: job.id,
+          workdirProof: null,
+          publishIntent
+        });
+
+        const boot1 = await unpacker.recoverInterruptedJobs();
+        expect(boot1.needsReviewJobIds).toEqual([job.id]);
+        expect(readUpstreamUnpackRuntimeProof(db, job.id)?.publishIntent).toBeTruthy();
+
+        // Repeated recovery while still offline is an idempotent no-op
+        const boot1Repeat = await unpacker.recoverInterruptedJobs();
+        expect(boot1Repeat.recoveredJobCount).toBe(0);
+        expect(readUpstreamUnpackRuntimeProof(db, job.id)?.publishIntent).toBeTruthy();
+
+        // E02 anti-bypass 1: scanInbox MUST NOT demote archive into manualItems or stagingItems!
+        const scanned = await unpacker.scanInbox();
+        expect(scanned.stagingItems).toEqual([]);
+        expect(scanned.manualItems).toEqual([]);
+        expect(scanned.ignoredItems).toContainEqual(
+          expect.objectContaining({ reason: 'publish_needs_review' })
+        );
+
+        // E02 anti-bypass 2: executeUnpackItem(manual) MUST reject with 409 UNPACK_PUBLISH_NEEDS_REVIEW!
+        // Restore waitingRoot momentarily only isn't needed — executeUnpackItem fails before waitRoot? wait: check order!
+        // Actually validateUnpackPaths runs before tx, so test manual bypass once waitingRoot is back online with conflict below,
+        // and test M-05 cancelTasks + cancelBatch right now!
+        const staging = new UpstreamStagingService(db);
+        expect(() => staging.cancelTasks({ taskIds: [taskId] })).toThrow(/UNPACK_PUBLISH_NEEDS_REVIEW/);
+        const batchCancel = staging.cancelBatch(batchId);
+        expect(batchCancel.cancelledTaskCount).toBe(0);
+        expect(batchCancel.skippedNeedsReviewTaskIds).toEqual([taskId]);
+        expect(batchCancel.batch.status).not.toBe('cancelled');
+        const preservedTask = db
+          .prepare('SELECT status, claimed_by, intent_token, staged_at FROM upstream_staging_tasks WHERE id = ?')
+          .get(taskId) as { status: string; claimed_by: string | null; intent_token: string | null; staged_at: string | null };
+        expect(preservedTask).toEqual({
+          status: 'failed',
+          claimed_by: 'worker-e02',
+          intent_token: 'intent-e02',
+          staged_at: now
+        });
+      } finally {
+        await fs.rename(offlineWaitingRoot, waitingRoot);
+      }
+
+      // Now waiting volume is online: first verify manual unpack bypass is STILL blocked while job is UNPACK_PUBLISH_NEEDS_REVIEW!
+      await expect(
+        unpacker.unpackItem({ mode: 'manual', archivePath, source: 'ecytt', creatorId, entryId })
+      ).rejects.toMatchObject({ status: 409, code: 'UNPACK_PUBLISH_NEEDS_REVIEW' });
+
+      // Boot #2 with volume online & intact target -> automatically converges to unpacked + restores provenance & staging task!
+      const boot2 = await unpacker.recoverInterruptedJobs();
+      expect(boot2.recoveredJobIds).toEqual([job.id]);
+      expect(boot2.resumedPublishedJobIds).toEqual([job.id]);
+      expect(readUpstreamUnpackProvenance(db, job.id)).toBeTruthy();
+      expect(readUpstreamUnpackRuntimeProof(db, job.id)?.publishIntent ?? null).toBeNull();
+      expect(db.prepare('SELECT status, error_code FROM upstream_unpack_jobs WHERE id = ?').get(job.id)).toEqual({
+        status: 'unpacked',
+        error_code: null
+      });
+      expect(db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(taskId)).toEqual({
+        status: 'unpacked'
+      });
+
+      // Boot #3 scenario: waiting volume returns online and target is DEFINITELY absent (not_moved) ->
+      // safely converges to UNPACK_INTERRUPTED & reverts staging task to 'downloaded' (retryable).
+      await fs.rm(targetDir, { recursive: true, force: true });
+      db.prepare(
+        "UPDATE upstream_unpack_jobs SET status = 'failed', error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW', waiting_parent_name = NULL, waiting_work_dir_name = NULL WHERE id = ?"
+      ).run(job.id);
+      db.prepare("UPDATE upstream_staging_tasks SET status = 'failed' WHERE id = ?").run(taskId);
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: job.id,
+        workdirProof: null,
+        publishIntent
+      });
+      const boot3 = await unpacker.recoverInterruptedJobs();
+      expect(boot3.recoveredJobIds).toEqual([job.id]);
+      expect(boot3.revertedTaskCount).toBe(1);
+      expect(readUpstreamUnpackRuntimeProof(db, job.id)?.publishIntent ?? null).toBeNull();
+      expect(db.prepare('SELECT status, error_code FROM upstream_unpack_jobs WHERE id = ?').get(job.id)).toEqual({
+        status: 'failed',
+        error_code: 'UNPACK_INTERRUPTED'
+      });
+      expect(db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(taskId)).toEqual({
+        status: 'downloaded'
+      });
+    });
+
+    it('P2-2: recoverInterruptedJobs skips staging task write-back when batch is cancelled or entry_id is already active in a newer batch (no SQLITE_CONSTRAINT_UNIQUE rollback or resurrection)', async () => {
+      const now = new Date().toISOString();
+      const unpacker = createUnpacker();
+
+      // Case A: Cancelled batch with UNPACK_PUBLISH_NEEDS_REVIEW job whose target is not_moved ->
+      // converges unpack job to UNPACK_INTERRUPTED + clears publishIntent, but NEVER resurrects task inside cancelled batch!
+      const entryCancelled = insertEntry('E02CancelledBatch');
+      const cancelledBatchId = 'batch-e02-cancelled';
+      db.prepare(
+        `INSERT INTO upstream_staging_batches (id, cloud_root_path, topology_mode, local_unpack_inbox_root, max_creators, status, created_at, updated_at)
+         VALUES (?, '/cos', 'batch_flat_source', ?, 50, 'cancelled', ?, ?)`
+      ).run(cancelledBatchId, unpackInboxRoot, now, now);
+      const cancelledTaskId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_staging_tasks (
+               batch_id, subscription_id, entry_id, creator_id, source, source_collection_id, source_order,
+               expected_remote_filename, cloud_target_relative_dir, status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', 'post:9201', 1, '001.7z', 'ecytt__Stage1Creator', 'failed', ?, ?)`
+          )
+          .run(cancelledBatchId, subscriptionId, entryCancelled, creatorId, now, now).lastInsertRowid
+      );
+      const cancelledJobId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_unpack_jobs (
+               staging_task_id, subscription_id, entry_id, creator_id, source,
+               source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+               status, cleanup_status, error_code, error_detail, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', ?, '001.7z', 64, 1700000000000, 'sha-e02-cancel', 'failed', 'not_ready', 'UNPACK_PUBLISH_NEEDS_REVIEW', 'offline', ?, ?)`
+          )
+          .run(cancelledTaskId, subscriptionId, entryCancelled, creatorId, path.join(unpackInboxRoot, 'cancel-001.7z'), now, now)
+          .lastInsertRowid
+      );
+      const canonicalWait = await fs.realpath(waitingRoot);
+      const waitParent = path.join(waitingRoot, 'Stage1Creator');
+      await fs.mkdir(waitParent, { recursive: true });
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: cancelledJobId,
+        workdirProof: null,
+        publishIntent: {
+          version: 1,
+          unpackJobId: cancelledJobId,
+          creatorId,
+          targetVolumeId: 1,
+          waitingRoot: canonicalWait,
+          waitingRootKey: computeWaitingRootKey(canonicalWait),
+          waitingParentName: 'Stage1Creator',
+          waitingWorkDirName: 'NO.9201 Absent',
+          sourceDirDev: '1',
+          sourceDirIno: '2',
+          sourceDirMtimeNs: '3',
+          fileCount: 1,
+          totalBytes: 64,
+          manifestDigest: 'c'.repeat(64),
+          preparedAt: now
+        }
+      });
+
+      // Case B: Active entry_id conflict with idx_upstream_staging_active_entry ->
+      // entryRequeued has old failed task in batch-old AND a new active 'pending' task in batch-new.
+      const entryRequeued = insertEntry('E02RequeuedEntry');
+      const oldBatchId = 'batch-e02-old';
+      const newBatchId = 'batch-e02-new';
+      db.prepare(
+        `INSERT INTO upstream_staging_batches (id, cloud_root_path, topology_mode, local_unpack_inbox_root, max_creators, status, created_at, updated_at)
+         VALUES (?, '/cos', 'batch_flat_source', ?, 50, 'downloaded', ?, ?),
+                (?, '/cos', 'batch_flat_source', ?, 50, 'open', ?, ?)`
+      ).run(oldBatchId, unpackInboxRoot, now, now, newBatchId, unpackInboxRoot, now, now);
+      const oldTaskId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_staging_tasks (
+               batch_id, subscription_id, entry_id, creator_id, source, source_collection_id, source_order,
+               expected_remote_filename, cloud_target_relative_dir, status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', 'post:9202', 2, '002.7z', 'ecytt__Stage1Creator', 'failed', ?, ?)`
+          )
+          .run(oldBatchId, subscriptionId, entryRequeued, creatorId, now, now).lastInsertRowid
+      );
+      const newTaskId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_staging_tasks (
+               batch_id, subscription_id, entry_id, creator_id, source, source_collection_id, source_order,
+               expected_remote_filename, cloud_target_relative_dir, status, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', 'post:9202', 2, '002.7z', 'ecytt__Stage1Creator', 'pending', ?, ?)`
+          )
+          .run(newBatchId, subscriptionId, entryRequeued, creatorId, now, now).lastInsertRowid
+      );
+      const conflictJobId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_unpack_jobs (
+               staging_task_id, subscription_id, entry_id, creator_id, source,
+               source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+               status, cleanup_status, error_code, error_detail, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'ecytt', ?, '002.7z', 64, 1700000000000, 'sha-e02-conflict', 'failed', 'not_ready', 'UNPACK_PUBLISH_NEEDS_REVIEW', 'offline', ?, ?)`
+          )
+          .run(oldTaskId, subscriptionId, entryRequeued, creatorId, path.join(unpackInboxRoot, 'conflict-002.7z'), now, now)
+          .lastInsertRowid
+      );
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: conflictJobId,
+        workdirProof: null,
+        publishIntent: {
+          version: 1,
+          unpackJobId: conflictJobId,
+          creatorId,
+          targetVolumeId: 1,
+          waitingRoot: canonicalWait,
+          waitingRootKey: computeWaitingRootKey(canonicalWait),
+          waitingParentName: 'Stage1Creator',
+          waitingWorkDirName: 'NO.9202 Absent',
+          sourceDirDev: '1',
+          sourceDirIno: '2',
+          sourceDirMtimeNs: '3',
+          fileCount: 1,
+          totalBytes: 64,
+          manifestDigest: 'd'.repeat(64),
+          preparedAt: now
+        }
+      });
+
+      // Recovery MUST commit cleanly with ZERO SQLITE_CONSTRAINT_UNIQUE errors!
+      const summary = await unpacker.recoverInterruptedJobs();
+      expect(summary.recoveredJobIds).toEqual(expect.arrayContaining([cancelledJobId, conflictJobId]));
+      expect(summary.revertedTaskCount).toBe(0);
+
+      // Both unpack jobs converged and cleared publishIntent
+      expect(db.prepare('SELECT status, error_code FROM upstream_unpack_jobs WHERE id = ?').get(cancelledJobId)).toEqual({
+        status: 'failed',
+        error_code: 'UNPACK_INTERRUPTED'
+      });
+      expect(db.prepare('SELECT status, error_code FROM upstream_unpack_jobs WHERE id = ?').get(conflictJobId)).toEqual({
+        status: 'failed',
+        error_code: 'UNPACK_INTERRUPTED'
+      });
+      expect(readUpstreamUnpackRuntimeProof(db, cancelledJobId)?.publishIntent ?? null).toBeNull();
+      expect(readUpstreamUnpackRuntimeProof(db, conflictJobId)?.publishIntent ?? null).toBeNull();
+
+      // Cancelled batch task stayed 'failed' (NOT resurrected to 'downloaded') and new active task stayed 'pending'
+      expect(db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(cancelledTaskId)).toEqual({ status: 'failed' });
+      expect(db.prepare('SELECT status FROM upstream_staging_batches WHERE id = ?').get(cancelledBatchId)).toEqual({ status: 'cancelled' });
+      expect(db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(oldTaskId)).toEqual({ status: 'failed' });
+      expect(db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(newTaskId)).toEqual({ status: 'pending' });
+    });
+
+    it('P2-3: scanInbox and unpackItem only isolate/block when the latest unpack job is UNPACK_PUBLISH_NEEDS_REVIEW (or an older row still holds unconverged publishIntent)', async () => {
+      const now = new Date().toISOString();
+      const unpacker = createUnpacker();
+      const entryId = insertEntry('E02Superseded');
+      const archivePath = await writeArchive('p23-superseded.7z');
+
+      // Seed a superseded historical UNPACK_PUBLISH_NEEDS_REVIEW row (NO publishIntent) followed by a newer 'unpacked' row
+      const historicalJobId = Number(
+        db
+          .prepare(
+            `INSERT INTO upstream_unpack_jobs (
+               staging_task_id, subscription_id, entry_id, creator_id, source,
+               source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+               status, cleanup_status, error_code, error_detail, created_at, updated_at
+             ) VALUES (NULL, ?, ?, ?, 'ecytt', ?, 'p23-superseded.7z', 64, 1700000000000, 'sha-hist-1', 'failed', 'not_ready', 'UNPACK_PUBLISH_NEEDS_REVIEW', 'old-history', ?, ?)`
+          )
+          .run(subscriptionId, entryId, creatorId, archivePath, now, now).lastInsertRowid
+      );
+      db.prepare(
+        `INSERT INTO upstream_unpack_jobs (
+           staging_task_id, subscription_id, entry_id, creator_id, source,
+           source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+           waiting_parent_name, waiting_work_dir_name, status, cleanup_status, created_at, updated_at
+         ) VALUES (NULL, ?, ?, ?, 'ecytt', ?, 'p23-superseded.7z', 64, 1700000000000, 'sha-hist-2', 'Stage1Creator', 'SupersededWork', 'ingested', 'recycled', ?, ?)`
+      ).run(subscriptionId, entryId, creatorId, archivePath, now, now);
+
+      // 1. Historical row without publishIntent MUST NOT poison scanInbox as publish_needs_review
+      const scannedSuperseded = await unpacker.scanInbox();
+      expect(
+        scannedSuperseded.ignoredItems.some(
+          (item) => item.relativePath.endsWith('p23-superseded.7z') && item.reason === 'publish_needs_review'
+        )
+      ).toBe(false);
+      expect(scannedSuperseded.manualItems.some((item) => item.archiveName === 'p23-superseded.7z')).toBe(true);
+
+      // 2. And unpacking a fresh archive targeting the same entry_id MUST NOT be 409-blocked by the superseded historical row!
+      const freshArchive = await writeArchive('p23-fresh-retry.7z');
+      const retryJob = await unpacker.unpackItem({ mode: 'manual', archivePath: freshArchive, source: 'ecytt', creatorId, entryId });
+      expect(retryJob.status).toBe('unpacked');
+
+      // 3. Conversely, if an older UNPACK_PUBLISH_NEEDS_REVIEW row STILL carries an unconverged publishIntent,
+      // BOTH scanInbox and unpackItem MUST still guard it!
+      const canonicalWait = await fs.realpath(waitingRoot);
+      writeUpstreamUnpackRuntimeProof(db, {
+        version: 1,
+        unpackJobId: historicalJobId,
+        workdirProof: null,
+        publishIntent: {
+          version: 1,
+          unpackJobId: historicalJobId,
+          creatorId,
+          targetVolumeId: 1,
+          waitingRoot: canonicalWait,
+          waitingRootKey: computeWaitingRootKey(canonicalWait),
+          waitingParentName: 'Stage1Creator',
+          waitingWorkDirName: 'StillUnconverged',
+          sourceDirDev: '1',
+          sourceDirIno: '2',
+          sourceDirMtimeNs: '3',
+          fileCount: 1,
+          totalBytes: 64,
+          manifestDigest: 'e'.repeat(64),
+          preparedAt: now
+        }
+      });
+      const scannedWithLiveIntent = await unpacker.scanInbox();
+      expect(scannedWithLiveIntent.ignoredItems).toContainEqual(
+        expect.objectContaining({ relativePath: 'manual/p23-superseded.7z', reason: 'publish_needs_review' })
+      );
+      await expect(
+        unpacker.unpackItem({ mode: 'manual', archivePath, source: 'ecytt', creatorId, entryId })
+      ).rejects.toMatchObject({ status: 409, code: 'UNPACK_PUBLISH_NEEDS_REVIEW' });
     });
   });
 });

@@ -586,4 +586,152 @@ describe('upstream-network: SSRF hardening, bounded streaming, zero-cookie, and 
     // Cursor still advances to the site-wide max modified_gmt observed in Stage A
     expect(result.maxModifiedGmt).toBe('2026-12-09T11:00:00');
   });
+
+  it('P2-01 + P2-02: isolates incremental cursor strictly to Stage A and probes pre-Stage-B site watermark on full sync', async () => {
+    const adapter = new EcyttUpstreamAdapter();
+    const publicDns = async () => [{ address: '93.184.216.34', family: 4 }];
+    const baseConfig = {
+      source: 'ecytt',
+      adapterKind: 'wordpress-zibll',
+      displayName: 'ecytt',
+      enabled: true,
+      mirrorDomains: ['upstream-wp.example'],
+      activeDomain: 'upstream-wp.example',
+      categorySlugs: ['cosplay-gallery', 'foreign-photos'],
+      excludedCategoryIds: [10],
+      syncIntervalMinutes: 720,
+      cursorModifiedGmt: '2026-12-08T10:00:00'
+    };
+
+    // 1. Incremental P2-01: Stage A sees max T_A = 11:00, but Stage B returns a post edited later at T_B = 11:05
+    //    (plus an includePostIds post edited at 11:08) -> maxModifiedGmt MUST stay at Stage A T_A = 11:00!
+    const incRes = await adapter.fetchModifiedPosts(
+      {
+        config: baseConfig,
+        dnsLookupImpl: publicDns,
+        fetchImpl: (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('modified_after=')) {
+            return new Response(
+              JSON.stringify([{ id: 7001, modified_gmt: '2026-12-09T11:00:00', categories: [2] }]),
+              { status: 200, headers: { 'x-wp-totalpages': '1' } }
+            );
+          }
+          if (url.includes('include=')) {
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 7001,
+                  modified_gmt: '2026-12-09T11:05:00',
+                  categories: [2],
+                  title: { rendered: 'CreatorA 合集' },
+                  content: { rendered: '<p>NO.001 A [10P 10MB]</p>' }
+                },
+                {
+                  id: 7002,
+                  modified_gmt: '2026-12-09T11:08:00',
+                  categories: [2],
+                  title: { rendered: 'CreatorB 合集' },
+                  content: { rendered: '<p>NO.001 B [10P 10MB]</p>' }
+                }
+              ]),
+              { status: 200, headers: { 'x-wp-totalpages': '1' } }
+            );
+          }
+          return new Response('[]', { status: 200 });
+        }) as unknown as typeof fetch
+      },
+      {
+        cursorModifiedGmt: '2026-12-08T10:00:00',
+        includePostIds: [7002],
+        subscribedPostModifiedMap: new Map([
+          [7001, '2026-12-08T10:00:00'],
+          [7002, null]
+        ])
+      }
+    );
+    expect(incRes.maxModifiedGmt).toBe('2026-12-09T11:00:00');
+    expect(incRes.posts.find((p) => p.wpPostId === 7001)?.modifiedGmt).toBe('2026-12-09T11:05:00');
+
+    // 2. Incremental P2-01 with empty Stage A + non-empty includePostIds -> maxModifiedGmt MUST be null!
+    const emptyStageARes = await adapter.fetchModifiedPosts(
+      {
+        config: baseConfig,
+        dnsLookupImpl: publicDns,
+        fetchImpl: (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('modified_after=')) {
+            return new Response('[]', { status: 200, headers: { 'x-wp-totalpages': '1' } });
+          }
+          return new Response(
+            JSON.stringify([
+              {
+                id: 7002,
+                modified_gmt: '2026-12-09T12:00:00',
+                categories: [2],
+                title: { rendered: 'CreatorB 合集' },
+                content: { rendered: '<p>NO.001 B [10P 10MB]</p>' }
+              }
+            ]),
+            { status: 200, headers: { 'x-wp-totalpages': '1' } }
+          );
+        }) as unknown as typeof fetch
+      },
+      {
+        cursorModifiedGmt: '2026-12-08T10:00:00',
+        includePostIds: [7002]
+      }
+    );
+    expect(emptyStageARes.maxModifiedGmt).toBeNull();
+
+    // 3. Full sync P2-02: captureSiteWatermark probes per_page=1 BEFORE Stage B include= and uses W
+    //    even when subscribed posts are older (< W) OR edited later during Stage B (> W).
+    const fullCallOrder: string[] = [];
+    const fullRes = await adapter.fetchModifiedPosts(
+      {
+        config: { ...baseConfig, cursorModifiedGmt: null },
+        dnsLookupImpl: publicDns,
+        fetchImpl: (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('per_page=1') && url.includes('orderby=modified')) {
+            fullCallOrder.push('watermark');
+            return new Response(
+              JSON.stringify([{ id: 99999, modified_gmt: '2026-12-10T15:00:00' }]),
+              { status: 200, headers: { 'x-wp-totalpages': '1' } }
+            );
+          }
+          if (url.includes('include=')) {
+            fullCallOrder.push('stageB');
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 7001,
+                  modified_gmt: '2026-12-08T09:00:00',
+                  categories: [2],
+                  title: { rendered: 'CreatorA 合集' },
+                  content: { rendered: '<p>NO.001 A [10P 10MB]</p>' }
+                },
+                {
+                  id: 7002,
+                  modified_gmt: '2026-12-10T15:02:00',
+                  categories: [2],
+                  title: { rendered: 'CreatorB 合集' },
+                  content: { rendered: '<p>NO.001 B [10P 10MB]</p>' }
+                }
+              ]),
+              { status: 200, headers: { 'x-wp-totalpages': '1' } }
+            );
+          }
+          return new Response('[]', { status: 200 });
+        }) as unknown as typeof fetch
+      },
+      {
+        cursorModifiedGmt: null,
+        includePostIds: [7001, 7002],
+        captureSiteWatermark: true
+      }
+    );
+    expect(fullCallOrder).toEqual(['watermark', 'stageB']);
+    expect(fullRes.maxModifiedGmt).toBe('2026-12-10T15:00:00');
+  });
 });

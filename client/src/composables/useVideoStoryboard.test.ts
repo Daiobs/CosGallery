@@ -429,4 +429,92 @@ describe('useVideoStoryboard', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(wrapper.vm.storyboard?.url).toContain('?v=rev-3');
   });
+
+  it('Post-PR71 E05: ignores in-flight storyboard responses resolved after clearVideoStoryboardCache()', async () => {
+    let resolveInFlight!: (res: Response) => void;
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveInFlight = resolve; }))
+      .mockResolvedValueOnce(
+        jsonResponse(makePayload(77, { version: 'fresh-v2', sheetUrl: '/api/gallery/media/77/storyboard-sheet?v=fresh-v2' }), 200)
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const Harness = defineComponent({
+      setup() {
+        return useVideoStoryboard({
+          scope: 'gallery',
+          mediaId: () => 77,
+          mediaVersion: () => 'v1',
+          enabled: () => true,
+          playbackStable: () => false
+        });
+      },
+      template: '<div />'
+    });
+
+    const wrapper = mount(Harness, { global: { plugins: [pinia] } });
+    wrapper.vm.triggerNow();
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Clear cache (e.g. scan completed or protected state reset) while fetch #1 is still in flight
+    clearVideoStoryboardCache();
+
+    // Resolving stale fetch #1 MUST NOT write into storyboardCache or update storyboard ref!
+    resolveInFlight(
+      jsonResponse(makePayload(77, { version: 'stale-v1', sheetUrl: '/api/gallery/media/77/storyboard-sheet?v=stale-v1' }), 200)
+    );
+    await flushPromises();
+    expect(wrapper.vm.storyboard).toBeNull();
+
+    // Next trigger fetches fresh manifest instead of hitting stale cache
+    wrapper.vm.triggerNow();
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(wrapper.vm.storyboard?.url).toContain('?v=fresh-v2');
+  });
+
+  it('Post-PR71 P3-1: triggerNow() after clearVideoStoryboardCache() supersedes an unsettled old-epoch in-flight request instead of deduplicating onto it', async () => {
+    let resolveStale!: (res: Response) => void;
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce((_url: string, init?: RequestInit) => new Promise<Response>((resolve, reject) => {
+        resolveStale = resolve;
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      }))
+      .mockResolvedValueOnce(
+        jsonResponse(makePayload(88, { version: 'fresh-epoch', sheetUrl: '/api/gallery/media/88/storyboard-sheet?v=fresh-epoch' }), 200)
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const Harness = defineComponent({
+      setup() {
+        return useVideoStoryboard({
+          scope: 'gallery',
+          mediaId: () => 88,
+          mediaVersion: () => 'v1',
+          enabled: () => true,
+          playbackStable: () => false
+        });
+      },
+      template: '<div />'
+    });
+
+    const wrapper = mount(Harness, { global: { plugins: [pinia] } });
+    wrapper.vm.triggerNow();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Cache cleared BEFORE old-epoch fetch #1 settles -> immediate triggerNow() must issue fetch #2 right away!
+    clearVideoStoryboardCache();
+    wrapper.vm.triggerNow();
+    await flushPromises();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(wrapper.vm.storyboard?.url).toContain('?v=fresh-epoch');
+    void resolveStale;
+  });
 });

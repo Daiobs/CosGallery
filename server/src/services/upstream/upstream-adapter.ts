@@ -82,6 +82,11 @@ export interface UpstreamSourceAdapter {
       includePostIds?: readonly number[];
       /** Optional map of subscribed wpPostId -> lastKnownModifiedGmt for two-stage modified_after header filtering. */
       subscribedPostModifiedMap?: ReadonlyMap<number, string | null>;
+      /**
+       * True on non-targeted full/bootstrap syncs (`cursorModifiedGmt === null`) to probe a single
+       * pre-Stage-B site-wide latest modified timestamp so full sync can advance past >500 unsubscribed edits.
+       */
+      captureSiteWatermark?: boolean;
     }
   ): Promise<UpstreamFetchPostsResult>;
 

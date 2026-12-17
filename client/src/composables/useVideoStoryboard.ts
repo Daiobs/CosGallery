@@ -31,8 +31,10 @@ const MAX_TRANSIENT_COOLDOWN_ENTRIES = 256;
 const storyboardCache = new Map<string, ThumbnailStoryboard>();
 const unavailableCache = new Map<string, UnavailableCacheEntry>();
 const transientCooldownCache = new Map<string, number>();
+let cacheEpoch = 0;
 
 export function clearVideoStoryboardCache(): void {
+  cacheEpoch += 1;
   storyboardCache.clear();
   unavailableCache.clear();
   transientCooldownCache.clear();
@@ -219,6 +221,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
 
   let controller: AbortController | null = null;
   let inFlightKey: string | null = null;
+  let inFlightEpoch: number | null = null;
   let currentLoadedKey: string | null = null;
   let prewarmTimer: ReturnType<typeof setTimeout> | null = null;
   let scheduledKey: string | null = null;
@@ -238,6 +241,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
       controller = null;
     }
     inFlightKey = null;
+    inFlightEpoch = null;
   }
 
   function cancelPending(): void {
@@ -251,12 +255,14 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
 
   async function fetchStoryboard(mediaId: number, key: string, fromWarmHint: boolean): Promise<void> {
     if (disposed) return;
-    if (inFlightKey === key && controller) return;
+    if (inFlightKey === key && inFlightEpoch === cacheEpoch && controller) return;
 
     cancelPending();
+    const requestEpoch = cacheEpoch;
     const activeController = new AbortController();
     controller = activeController;
     inFlightKey = key;
+    inFlightEpoch = requestEpoch;
 
     const endpoint =
       options.scope === 'reels'
@@ -272,6 +278,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
       });
       if (
         disposed ||
+        requestEpoch !== cacheEpoch ||
         controller !== activeController ||
         !options.enabled() ||
         normalizeMediaId(options.mediaId()) !== mediaId ||
@@ -291,6 +298,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
       const payload: unknown = await response.json();
       if (
         disposed ||
+        requestEpoch !== cacheEpoch ||
         controller !== activeController ||
         !options.enabled() ||
         normalizeMediaId(options.mediaId()) !== mediaId ||
@@ -313,13 +321,14 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
       const isAborted =
         activeController.signal.aborted ||
         (error instanceof Error && error.name === 'AbortError');
-      if (!isAborted && !disposed) {
+      if (!isAborted && !disposed && requestEpoch === cacheEpoch) {
         markTransientCooldown(key);
       }
     } finally {
       if (controller === activeController) {
         controller = null;
         inFlightKey = null;
+        inFlightEpoch = null;
       }
     }
   }
@@ -339,7 +348,7 @@ export function useVideoStoryboard(options: UseVideoStoryboardOptions) {
     }
     const isWarmReady = Boolean(options.storyboardReady?.());
     if (isBlockedByUnavailableCache(key, isWarmReady) || isInTransientCooldown(key)) return;
-    if (inFlightKey === key && controller) return;
+    if (inFlightKey === key && inFlightEpoch === cacheEpoch && controller) return;
 
     clearPrewarmTimer();
     void fetchStoryboard(mediaId, key, isWarmReady);

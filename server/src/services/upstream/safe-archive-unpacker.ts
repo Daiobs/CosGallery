@@ -200,7 +200,7 @@ export interface ScannedManualArchiveItem {
 
 export interface ScannedIgnoredItem {
   relativePath: string;
-  reason: 'temporary_download' | 'non_archive' | 'unreadable' | 'symlink';
+  reason: 'temporary_download' | 'non_archive' | 'unreadable' | 'symlink' | 'publish_needs_review';
 }
 
 export interface UpstreamUnpackScanResult {
@@ -1238,11 +1238,14 @@ function truncatedMtimeMsFromBigIntStat(stat: BigIntStats): number {
   return Math.trunc(Number(sec) * 1000 + Number(nsec) / 1_000_000);
 }
 
-async function sha256FileFromHandle(fileHandle: fs.FileHandle): Promise<string> {
+async function sha256FileFromHandle(fileHandle: fs.FileHandle, signal?: AbortSignal): Promise<string> {
+  throwIfAborted(signal, 'upstream unpack cleanup');
   const hash = createHash('sha256');
   const buffer = Buffer.allocUnsafe(1024 * 1024);
   for (;;) {
+    throwIfAborted(signal, 'upstream unpack cleanup');
     const { bytesRead } = await fileHandle.read(buffer, 0, buffer.length, null);
+    throwIfAborted(signal, 'upstream unpack cleanup');
     if (bytesRead === 0) break;
     hash.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
   }
@@ -1949,16 +1952,46 @@ export class SafeArchiveUnpacker {
     const registeredSources = this.listRegisteredSources();
     const creatorLookup = this.buildCreatorLookup();
 
-    // Index existing unpack jobs by canonical path so already unpacked/ingested files are clearly marked.
-    const existingJobsByPath = new Map<string, { id: number; status: UpstreamUnpackJobStatus }>();
+    // Index existing unpack jobs by canonical path so already unpacked/ingested files are clearly marked,
+    // and track unresolved UNPACK_PUBLISH_NEEDS_REVIEW jobs (latest job per path/task, or any row still
+    // carrying unconverged runtime_proof.publishIntent) so scanInbox never demotes them into manualItems
+    // while superseded historical rows without publishIntent never permanently poison newer runs.
+    const existingJobsByPath = new Map<string, { id: number; status: UpstreamUnpackJobStatus; errorCode: string | null }>();
+    const seenLatestByStagingTaskId = new Set<number>();
+    const needsReviewPaths = new Set<string>();
+    const needsReviewStagingTaskIds = new Set<number>();
     if (tableExists(this.db, 'upstream_unpack_jobs')) {
       const jobs = this.db
-        .prepare('SELECT id, source_archive_path, status FROM upstream_unpack_jobs ORDER BY id DESC')
-        .all() as Array<{ id: number; source_archive_path: string; status: UpstreamUnpackJobStatus }>;
+        .prepare('SELECT id, source_archive_path, status, error_code, staging_task_id FROM upstream_unpack_jobs ORDER BY id DESC')
+        .all() as Array<{
+        id: number;
+        source_archive_path: string;
+        status: UpstreamUnpackJobStatus;
+        error_code: string | null;
+        staging_task_id: number | null;
+      }>;
       for (const job of jobs) {
         const key = this.foldPath(job.source_archive_path);
-        if (!existingJobsByPath.has(key)) {
-          existingJobsByPath.set(key, { id: Number(job.id), status: job.status });
+        const isLatestForPath = !existingJobsByPath.has(key);
+        if (isLatestForPath) {
+          existingJobsByPath.set(key, { id: Number(job.id), status: job.status, errorCode: job.error_code ?? null });
+        }
+        const taskId = job.staging_task_id === null ? null : Number(job.staging_task_id);
+        const isLatestForTask = taskId !== null && !seenLatestByStagingTaskId.has(taskId);
+        if (isLatestForTask) {
+          seenLatestByStagingTaskId.add(taskId);
+        }
+        if (job.status === 'failed' && job.error_code === 'UNPACK_PUBLISH_NEEDS_REVIEW') {
+          const hasUnconvergedIntent =
+            (!isLatestForPath || (taskId !== null && !isLatestForTask))
+              ? Boolean(readUpstreamUnpackRuntimeProof(this.db, Number(job.id))?.publishIntent)
+              : false;
+          if (isLatestForPath || hasUnconvergedIntent) {
+            needsReviewPaths.add(key);
+          }
+          if (taskId !== null && (isLatestForTask || hasUnconvergedIntent)) {
+            needsReviewStagingTaskIds.add(taskId);
+          }
         }
       }
     }
@@ -2042,10 +2075,12 @@ export class SafeArchiveUnpacker {
         return;
       }
 
-      const existingJob = existingJobsByPath.get(this.foldPath(fullPath)) ?? null;
+      const foldedFullPath = this.foldPath(fullPath);
+      const existingJob = existingJobsByPath.get(foldedFullPath) ?? null;
       const alreadyProcessed = Boolean(existingJob && (existingJob.status === 'unpacked' || existingJob.status === 'ingested'));
 
       let ambiguousMatch: TaskMatchRow[] | null = null;
+      let matchedTaskHasNeedsReview = false;
       if (batchContext?.creator) {
         const key = buildStagingBatchFilenameKey(
           batchContext.batchId,
@@ -2054,6 +2089,11 @@ export class SafeArchiveUnpacker {
           filename
         );
         const matchedTasks = taskLookup.get(key) ?? [];
+        matchedTaskHasNeedsReview = matchedTasks.some((t) => needsReviewStagingTaskIds.has(Number(t.id)));
+        if (needsReviewPaths.has(foldedFullPath) || matchedTaskHasNeedsReview) {
+          ignoredItems.push({ relativePath, reason: 'publish_needs_review' });
+          return;
+        }
         if (matchedTasks.length > 1) {
           ambiguousMatch = matchedTasks;
         } else if (matchedTasks.length === 1 && matchedTasks[0]!.status !== 'failed') {
@@ -2083,6 +2123,11 @@ export class SafeArchiveUnpacker {
           });
           return;
         }
+      }
+
+      if (needsReviewPaths.has(foldedFullPath)) {
+        ignoredItems.push({ relativePath, reason: 'publish_needs_review' });
+        return;
       }
 
       const hint = batchContext ?? manualHint;
@@ -2711,6 +2756,65 @@ export class SafeArchiveUnpacker {
         .get(resolvedArchive) as { id: number } | undefined;
       if (activeSamePath) {
         throw new SafeArchiveUnpackError('该压缩包正在解包中，请勿重复提交。', 'UNPACK_ALREADY_RUNNING', 409);
+      }
+
+      const recentJobsForReviewGuard = this.db
+        .prepare(
+          `SELECT id, source_archive_path, staging_task_id, entry_id, status, error_code
+           FROM upstream_unpack_jobs
+           ORDER BY id DESC`
+        )
+        .all() as Array<{
+        id: number;
+        source_archive_path: string;
+        staging_task_id: number | null;
+        entry_id: number | null;
+        status: UpstreamUnpackJobStatus;
+        error_code: string | null;
+      }>;
+      const foldedResolvedArchive = this.foldPath(resolvedArchive);
+      const seenPaths = new Set<string>();
+      const seenTaskIds = new Set<number>();
+      const seenEntryIds = new Set<number>();
+      let blockedReviewJob: { id: number } | undefined;
+      for (const r of recentJobsForReviewGuard) {
+        const foldedRowPath = this.foldPath(r.source_archive_path);
+        const isLatestPath = !seenPaths.has(foldedRowPath);
+        if (isLatestPath) seenPaths.add(foldedRowPath);
+        const rowTaskId = r.staging_task_id === null ? null : Number(r.staging_task_id);
+        const isLatestTask = rowTaskId !== null && !seenTaskIds.has(rowTaskId);
+        if (isLatestTask) seenTaskIds.add(rowTaskId);
+        const rowEntryId = r.entry_id === null ? null : Number(r.entry_id);
+        const isLatestEntry = rowEntryId !== null && !seenEntryIds.has(rowEntryId);
+        if (isLatestEntry) seenEntryIds.add(rowEntryId);
+
+        if (r.status !== 'failed' || r.error_code !== 'UNPACK_PUBLISH_NEEDS_REVIEW') {
+          continue;
+        }
+        const matchesPath = foldedRowPath === foldedResolvedArchive;
+        const matchesTask = stagingTaskId !== null && rowTaskId !== null && rowTaskId === stagingTaskId;
+        const matchesEntry = entryId !== null && rowEntryId !== null && rowEntryId === entryId;
+        if (!matchesPath && !matchesTask && !matchesEntry) {
+          continue;
+        }
+        const isLatestForMatchedDimension =
+          (matchesPath && isLatestPath) ||
+          (matchesTask && isLatestTask) ||
+          (matchesEntry && isLatestEntry);
+        if (
+          isLatestForMatchedDimension ||
+          Boolean(readUpstreamUnpackRuntimeProof(this.db, Number(r.id))?.publishIntent)
+        ) {
+          blockedReviewJob = { id: Number(r.id) };
+          break;
+        }
+      }
+      if (blockedReviewJob) {
+        throw new SafeArchiveUnpackError(
+          `解包记录 #${blockedReviewJob.id} 存在尚未复核收敛的等待区发布异常（UNPACK_PUBLISH_NEEDS_REVIEW），禁止直接重新解包或手工绕过；请先确认等待区卷在线并执行中断恢复复验。`,
+          'UNPACK_PUBLISH_NEEDS_REVIEW',
+          409
+        );
       }
 
       if (stagingTaskId !== null) {
@@ -3427,8 +3531,10 @@ export class SafeArchiveUnpacker {
   private async verifySourceArchiveMatchesStoredIdentity(
     targetArchive: string,
     stat: BigIntStats,
-    expected: ValidatedSourceArchiveIdentity
+    expected: ValidatedSourceArchiveIdentity,
+    signal?: AbortSignal
   ): Promise<void> {
+    throwIfAborted(signal, 'upstream unpack cleanup');
     if (stat.size !== BigInt(expected.sizeBytes)) {
       throw new SafeArchiveUnpackError(
         `SOURCE_ARCHIVE_IDENTITY_MISMATCH: 原压缩包大小与解包记录不一致（记录 ${expected.sizeBytes} 字节，当前 ${stat.size.toString()} 字节），疑似已被替换，已拒绝回收并保留当前文件。`,
@@ -3466,7 +3572,7 @@ export class SafeArchiveUnpacker {
         );
       }
 
-      actualSha256 = await sha256FileFromHandle(fileHandle);
+      actualSha256 = await sha256FileFromHandle(fileHandle, signal);
 
       const postFhStat = await fileHandle.stat({ bigint: true });
       if (
@@ -3493,6 +3599,7 @@ export class SafeArchiveUnpacker {
       );
     }
 
+    throwIfAborted(signal, 'upstream unpack cleanup');
     // Re-lstat immediately after closing FD (checking dev/ino/size/mtimeNs) right before recycle.
     const postStat = await fs.lstat(targetArchive, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
       if (err.code === 'ENOENT') {
@@ -3531,6 +3638,7 @@ export class SafeArchiveUnpacker {
     jobId: number,
     execOptions?: SafeArchiveUnpackExecutionOptions
   ): Promise<UpstreamUnpackJobView> {
+    throwIfAborted(combineAbortSignals(shutdownCoordinator.signal, execOptions?.signal), 'upstream unpack cleanup');
     let dbMap = SafeArchiveUnpacker.inFlightCleanups.get(this.db);
     if (!dbMap) {
       dbMap = new Map<number, Promise<UpstreamUnpackJobView>>();
@@ -3551,6 +3659,13 @@ export class SafeArchiveUnpacker {
     );
     dbMap.set(jobId, runPromise);
     return runPromise;
+  }
+
+  private isCleanupStillEligibleForRecycle(jobId: number): boolean {
+    const live = this.db
+      .prepare('SELECT status, cleanup_status FROM upstream_unpack_jobs WHERE id = ?')
+      .get(jobId) as { status: UpstreamUnpackJobStatus; cleanup_status: UpstreamUnpackCleanupStatus } | undefined;
+    return Boolean(live && live.status === 'ingested' && live.cleanup_status !== 'recycled');
   }
 
   private assertAdmissionCompletedForRecycle(jobId: number): void {
@@ -3654,12 +3769,24 @@ export class SafeArchiveUnpacker {
           sourceCompletedInThisRun = true;
         } else {
           const expectedIdentity = validateStoredSourceArchiveIdentity(row);
-          await this.verifySourceArchiveMatchesStoredIdentity(inspected.targetArchive, inspected.stat, expectedIdentity);
+          await this.verifySourceArchiveMatchesStoredIdentity(
+            inspected.targetArchive,
+            inspected.stat,
+            expectedIdentity,
+            effectiveSignal
+          );
+          throwIfAborted(effectiveSignal, 'upstream unpack cleanup');
+          if (!this.isCleanupStillEligibleForRecycle(jobId)) {
+            return this.getJob(jobId)!;
+          }
           await this.recycler.recycle(inspected.targetArchive);
           sourceState = 'recycled';
           sourceCompletedInThisRun = true;
         }
       } catch (error) {
+        if (error instanceof ServiceShuttingDownError || error instanceof ProcessAbortedError) {
+          throw error;
+        }
         sourceState = 'failed';
         if (error instanceof SafeArchiveUnpackError && error.code === 'UNPACK_INBOX_ROOT_UNAVAILABLE') {
           sourceInboxUnavailable = true;
@@ -3699,6 +3826,10 @@ export class SafeArchiveUnpacker {
     if (processingState !== 'recycled' && processingState !== 'already_absent') {
       try {
         throwIfAborted(effectiveSignal, 'upstream unpack cleanup');
+        if (!this.isCleanupStillEligibleForRecycle(jobId)) {
+          return this.getJob(jobId)!;
+        }
+        const liveWorkdirProof = readUpstreamUnpackRuntimeProof(this.db, jobId)?.workdirProof ?? null;
         const checkVolumeOnline = async (rootToCheck: string): Promise<boolean> => {
           const procVolumeRoot = path.parse(path.resolve(rootToCheck)).root;
           if (!procVolumeRoot) return false;
@@ -3710,8 +3841,8 @@ export class SafeArchiveUnpacker {
           }
         };
 
-        if (workdirProof) {
-          const verified = await verifyOwnedWorkDirIdentity(jobId, workdirProof);
+        if (liveWorkdirProof) {
+          const verified = await verifyOwnedWorkDirIdentity(jobId, liveWorkdirProof);
           if (verified.status === 'root_missing') {
             const volumeRootOnline = await checkVolumeOnline(verified.processingRoot);
             if (sourceInboxUnavailable || !volumeRootOnline) {
@@ -3733,6 +3864,13 @@ export class SafeArchiveUnpacker {
                 'RECYCLE_PATH_OUTSIDE_ALLOWED_ROOT',
                 409
               );
+            }
+            throwIfAborted(effectiveSignal, 'upstream unpack cleanup');
+            if (
+              !this.isCleanupStillEligibleForRecycle(jobId) ||
+              !readUpstreamUnpackRuntimeProof(this.db, jobId)?.workdirProof
+            ) {
+              return this.getJob(jobId)!;
             }
             await this.recycler.recycle(verified.workDir);
             processingState = 'recycled';
@@ -3794,6 +3932,9 @@ export class SafeArchiveUnpacker {
           }
         }
       } catch (error) {
+        if (error instanceof ServiceShuttingDownError || error instanceof ProcessAbortedError) {
+          throw error;
+        }
         processingState = 'failed';
         const rawMsg = error instanceof Error ? error.message : String(error);
         processingError = sanitizeCleanupDetailText(rawMsg, knownRoots) || '残留解包工作目录清理失败';
@@ -4087,6 +4228,14 @@ export class SafeArchiveUnpacker {
    * Never touches disk; marks cleanup acknowledged so the persistent red alert clears cleanly.
    */
   acknowledgeCleanupFailure(jobId: number, options?: { reason?: string }): UpstreamUnpackJobView {
+    if (SafeArchiveUnpacker.inFlightCleanups.get(this.db)?.has(jobId)) {
+      throw new SafeArchiveUnpackError(
+        `解包任务 #${jobId} 的原包回收流程正在执行中，请等待其结束后再执行人工确认。`,
+        'CLEANUP_IN_FLIGHT',
+        409
+      );
+    }
+
     const reasonText = (
       options?.reason?.trim() || '管理员已确认保留现文件或手工清理原压缩包，关闭回收失败告警。'
     ).slice(0, 300);
@@ -4143,14 +4292,21 @@ export class SafeArchiveUnpacker {
     const interruptedJobs = this.db
       .prepare("SELECT id, staging_task_id FROM upstream_unpack_jobs WHERE status = 'unpacking' ORDER BY id ASC")
       .all() as Array<{ id: number; staging_task_id: number | null }>;
+    const pendingReviewJobs = this.db
+      .prepare(
+        "SELECT id, staging_task_id FROM upstream_unpack_jobs WHERE status = 'failed' AND error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW' ORDER BY id ASC"
+      )
+      .all() as Array<{ id: number; staging_task_id: number | null }>;
 
     type PlannedJobRecovery = {
       jobId: number;
       stagingTaskId: number | null;
+      originStatus: 'unpacking' | 'needs_review';
       workdirProof: UpstreamUnpackWorkdirProof | null;
       publishIntent: UpstreamUnpackPublishIntent | null;
       disposition:
         | { kind: 'interrupted' }
+        | { kind: 'converged_not_moved' }
         | { kind: 'resumed_published'; intent: UpstreamUnpackPublishIntent; provenance: UpstreamUnpackWaitingProvenance }
         | { kind: 'needs_review'; reason: string };
     };
@@ -4169,6 +4325,7 @@ export class SafeArchiveUnpacker {
           plannedRecoveries.push({
             jobId,
             stagingTaskId,
+            originStatus: 'unpacking',
             workdirProof,
             publishIntent: intent,
             disposition: { kind: 'resumed_published', intent, provenance: reconciled.provenance }
@@ -4179,6 +4336,7 @@ export class SafeArchiveUnpacker {
           plannedRecoveries.push({
             jobId,
             stagingTaskId,
+            originStatus: 'unpacking',
             workdirProof,
             publishIntent: intent,
             disposition: { kind: 'needs_review', reason: reconciled.reason }
@@ -4189,10 +4347,46 @@ export class SafeArchiveUnpacker {
       plannedRecoveries.push({
         jobId,
         stagingTaskId,
+        originStatus: 'unpacking',
         workdirProof,
         publishIntent: intent,
         disposition: { kind: 'interrupted' }
       });
+    }
+
+    // E02: Idempotently re-verify UNPACK_PUBLISH_NEEDS_REVIEW jobs carrying preserved publishIntent
+    // (e.g. after an offline waiting volume comes back online). Confirmed published -> unpacked + provenance;
+    // definite not_moved on verified online waiting root -> converged back to retryable UNPACK_INTERRUPTED;
+    // ongoing offline/conflict -> untouched, preserving publishIntent and error details.
+    for (const row of pendingReviewJobs) {
+      const jobId = Number(row.id);
+      const stagingTaskId = row.staging_task_id === null ? null : Number(row.staging_task_id);
+      const runtimeProof = readUpstreamUnpackRuntimeProof(this.db, jobId);
+      const workdirProof = runtimeProof?.workdirProof ?? null;
+      const intent = runtimeProof?.publishIntent ?? null;
+      if (!intent) {
+        continue;
+      }
+      const reconciled = await this.inspectPublishIntentOnDisk(intent);
+      if (reconciled.outcome === 'verified_published') {
+        plannedRecoveries.push({
+          jobId,
+          stagingTaskId,
+          originStatus: 'needs_review',
+          workdirProof,
+          publishIntent: intent,
+          disposition: { kind: 'resumed_published', intent, provenance: reconciled.provenance }
+        });
+      } else if (reconciled.outcome === 'not_moved') {
+        plannedRecoveries.push({
+          jobId,
+          stagingTaskId,
+          originStatus: 'needs_review',
+          workdirProof,
+          publishIntent: intent,
+          disposition: { kind: 'converged_not_moved' }
+        });
+      }
     }
 
     const txSummary = runInWriteTransaction(this.db, 'upstream_unpack_recover_interrupted', () => {
@@ -4201,6 +4395,7 @@ export class SafeArchiveUnpacker {
       const needsReviewJobIds: number[] = [];
       const handledStagingTaskIds = new Set<number>();
       const touchedBatchIds = new Set<string>();
+      let revertedTaskCount = 0;
 
       const updateFailedJob = this.db.prepare(
         `UPDATE upstream_unpack_jobs
@@ -4221,8 +4416,143 @@ export class SafeArchiveUnpacker {
              updated_at = ?
          WHERE id = ? AND status = 'unpacking'`
       );
+      const updateNeedsReviewResumedJob = this.db.prepare(
+        `UPDATE upstream_unpack_jobs
+         SET status = 'unpacked',
+             cleanup_status = 'not_ready',
+             waiting_parent_name = ?,
+             waiting_work_dir_name = ?,
+             error_code = NULL,
+             error_detail = NULL,
+             updated_at = ?
+         WHERE id = ? AND status = 'failed' AND error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW'`
+      );
+      const updateNeedsReviewNotMovedJob = this.db.prepare(
+        `UPDATE upstream_unpack_jobs
+         SET status = 'failed',
+             error_code = 'UNPACK_INTERRUPTED',
+             error_detail = ?,
+             updated_at = ?
+         WHERE id = ? AND status = 'failed' AND error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW'`
+      );
+      const hasNewerJobForTaskStmt = this.db.prepare(
+        'SELECT 1 FROM upstream_unpack_jobs WHERE staging_task_id = ? AND id > ? LIMIT 1'
+      );
+      const selectStagingTaskWithBatchStmt = hasStagingTables
+        ? this.db.prepare(
+            `SELECT t.id, t.batch_id, t.entry_id, t.status AS task_status, b.status AS batch_status
+             FROM upstream_staging_tasks t
+             JOIN upstream_staging_batches b ON b.id = t.batch_id
+             WHERE t.id = ?`
+          )
+        : null;
+      const hasConflictingActiveEntryTaskStmt = hasStagingTables
+        ? this.db.prepare(
+            `SELECT id FROM upstream_staging_tasks
+             WHERE entry_id = ? AND id <> ?
+               AND status IN ('pending', 'claimed', 'staged', 'downloaded', 'unpacking', 'unpacked')
+             LIMIT 1`
+          )
+        : null;
 
       for (const plan of plannedRecoveries) {
+        if (plan.originStatus === 'needs_review') {
+          if (plan.disposition.kind === 'resumed_published') {
+            const res = updateNeedsReviewResumedJob.run(
+              plan.disposition.intent.waitingParentName,
+              plan.disposition.intent.waitingWorkDirName,
+              now,
+              plan.jobId
+            );
+            if (Number(res.changes) === 1) {
+              recoveredJobIds.push(plan.jobId);
+              resumedPublishedJobIds.push(plan.jobId);
+              writeUpstreamUnpackProvenance(this.db, plan.disposition.provenance);
+              writeUpstreamUnpackRuntimeProof(this.db, {
+                version: 1,
+                unpackJobId: plan.jobId,
+                workdirProof: plan.workdirProof,
+                publishIntent: null
+              });
+              if (
+                plan.stagingTaskId !== null &&
+                hasStagingTables &&
+                !hasNewerJobForTaskStmt.get(plan.stagingTaskId, plan.jobId)
+              ) {
+                const taskRow = selectStagingTaskWithBatchStmt?.get(plan.stagingTaskId) as
+                  | {
+                      id: number;
+                      batch_id: string;
+                      entry_id: number;
+                      task_status: string;
+                      batch_status: string;
+                    }
+                  | undefined;
+                if (
+                  taskRow &&
+                  taskRow.batch_status !== 'cancelled' &&
+                  taskRow.task_status === 'failed' &&
+                  !hasConflictingActiveEntryTaskStmt?.get(Number(taskRow.entry_id), Number(taskRow.id))
+                ) {
+                  this.db
+                    .prepare(
+                      "UPDATE upstream_staging_tasks SET status = 'unpacked', last_error = NULL, updated_at = ? WHERE id = ? AND status = 'failed'"
+                    )
+                    .run(now, Number(taskRow.id));
+                  handledStagingTaskIds.add(Number(taskRow.id));
+                  touchedBatchIds.add(taskRow.batch_id);
+                }
+              }
+            }
+          } else if (plan.disposition.kind === 'converged_not_moved') {
+            const res = updateNeedsReviewNotMovedJob.run(
+              '等待区卷恢复在线后复核确认目标目录未移入等待区，已安全收敛为可重新解包状态',
+              now,
+              plan.jobId
+            );
+            if (Number(res.changes) === 1) {
+              recoveredJobIds.push(plan.jobId);
+              writeUpstreamUnpackRuntimeProof(this.db, {
+                version: 1,
+                unpackJobId: plan.jobId,
+                workdirProof: plan.workdirProof,
+                publishIntent: null
+              });
+              if (
+                plan.stagingTaskId !== null &&
+                hasStagingTables &&
+                !hasNewerJobForTaskStmt.get(plan.stagingTaskId, plan.jobId)
+              ) {
+                const taskRow = selectStagingTaskWithBatchStmt?.get(plan.stagingTaskId) as
+                  | {
+                      id: number;
+                      batch_id: string;
+                      entry_id: number;
+                      task_status: string;
+                      batch_status: string;
+                    }
+                  | undefined;
+                if (
+                  taskRow &&
+                  taskRow.batch_status !== 'cancelled' &&
+                  taskRow.task_status === 'failed' &&
+                  !hasConflictingActiveEntryTaskStmt?.get(Number(taskRow.entry_id), Number(taskRow.id))
+                ) {
+                  const taskRes = this.db
+                    .prepare(
+                      "UPDATE upstream_staging_tasks SET status = 'downloaded', last_error = '等待区卷恢复在线后复核确认目标目录未移入等待区，可重新扫描并解包', updated_at = ? WHERE id = ? AND status = 'failed'"
+                    )
+                    .run(now, Number(taskRow.id));
+                  revertedTaskCount += Number(taskRes.changes);
+                  handledStagingTaskIds.add(Number(taskRow.id));
+                  touchedBatchIds.add(taskRow.batch_id);
+                }
+              }
+            }
+          }
+          continue;
+        }
+
         recoveredJobIds.push(plan.jobId);
         if (plan.disposition.kind === 'resumed_published') {
           const res = updateResumedJob.run(
@@ -4301,7 +4631,6 @@ export class SafeArchiveUnpacker {
         }
       }
 
-      let revertedTaskCount = 0;
       if (hasStagingTables) {
         const stuckTasks = this.db
           .prepare("SELECT id, batch_id FROM upstream_staging_tasks WHERE status = 'unpacking' ORDER BY id ASC")

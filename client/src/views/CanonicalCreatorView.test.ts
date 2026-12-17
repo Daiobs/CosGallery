@@ -7,6 +7,7 @@ import CreatorFolderActions from '../components/CreatorFolderActions.vue';
 import { i18n } from '../locales';
 import { useAuthStore } from '../stores/auth';
 import { useCreatorReadingStore } from '../stores/creator-reading';
+import { useFoldersStore } from '../stores/folders';
 import { useLikesStore } from '../stores/likes';
 
 import { fetchCanonicalCreatorWorks, fetchLikes, likeImage, unlikeImage } from '../api/gallery';
@@ -339,5 +340,41 @@ describe('CanonicalCreatorView', () => {
 
     expect(wrapper.find('button[aria-label="Likes"], button[aria-label="Favorites"]').exists()).toBe(false);
     expect(router.currentRoute.value.query.tab).toBeUndefined();
+  });
+
+  it('Post-PR71 P2-04: caption updates patch mounted creator works and cached reading pages in place without invalidating pagination or library cache', async () => {
+    const readingStore = useCreatorReadingStore();
+    const foldersStore = useFoldersStore();
+    readingStore.libraryPages['all'] = { items: [creator()], total: 1, scrollY: 480 };
+    readingStore.save('other-creator', {
+      creator: creator(),
+      items: [work(101, 1, 'lunananya')],
+      total: 1,
+      nextPage: 2,
+      hasMore: false,
+      scrollY: 320
+    });
+    const initialGeneration = readingStore.generation;
+
+    const router = galleryTestRouter();
+    await router.push('/library/166');
+    const wrapper = mount(CanonicalCreatorView, { props: { creatorId: '166' }, global: { plugins: [router] } });
+    await flushPromises();
+    expect(fetchWorks).toHaveBeenCalledTimes(1);
+
+    foldersStore.updateImageCaption(101, 'Updated in-place caption');
+    readingStore.updateImageCaption(101, 'Updated in-place caption');
+    await flushPromises();
+
+    // Must not bump generation, clear libraryPages/pages, or trigger a refetch
+    expect(readingStore.generation).toBe(initialGeneration);
+    expect(fetchWorks).toHaveBeenCalledTimes(1);
+    expect(readingStore.libraryPages['all']?.scrollY).toBe(480);
+    expect(readingStore.pages['other-creator']?.scrollY).toBe(320);
+    expect(readingStore.pages['other-creator']?.items[0]?.caption).toBe('Updated in-place caption');
+
+    // Mounted view reflects the updated caption in place
+    const gridProps = wrapper.findComponent({ name: 'FolderGrid' }).props('items') as CanonicalWorkSummary[];
+    expect(gridProps.find((item) => item.id === 101)?.caption).toBe('Updated in-place caption');
   });
 });

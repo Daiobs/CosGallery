@@ -1,15 +1,22 @@
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fetchFeed, fetchFeedSearch, fetchFolders } from '../api/gallery';
+import { fetchFeed, fetchFeedSearch, fetchFolders, updateImageCaption } from '../api/gallery';
+import { useImageCaptionEditor } from '../composables/useImageCaptionEditor';
 import { i18n } from '../locales';
 import { useAppStore } from '../stores/app';
 import { useCreatorReadingStore } from '../stores/creator-reading';
 import { useExploreStore } from '../stores/explore';
+import { useWorkTagsStore } from '../stores/work-tags';
 import type { AppStatus, FeedItem, FolderSummary } from '../types/api';
 import ExploreView from './ExploreView.vue';
 
-vi.mock('../api/gallery', () => ({ fetchFeed: vi.fn(), fetchFeedSearch: vi.fn(), fetchFolders: vi.fn() }));
+vi.mock('../api/gallery', () => ({
+  fetchFeed: vi.fn(),
+  fetchFeedSearch: vi.fn(),
+  fetchFolders: vi.fn(),
+  updateImageCaption: vi.fn()
+}));
 const routerState = vi.hoisted(() => ({
   route: {
     name: 'explore' as string | undefined,
@@ -1007,6 +1014,99 @@ describe('explore matched-member deep link and background Esc isolation (§6.2)'
       routerState.route.name = 'explore';
       routerState.route.query = {};
       searchWrapper.unmount();
+    }
+  });
+
+  it('Post-PR71 P2-04 + M-03: editing a caption in modal updates Explore & creatorReadingStore in-place without resetting 90-item random feed, and background tag changes do not reset default Explore', async () => {
+    vi.useRealTimers();
+    const { useAuthStore } = await import('../stores/auth');
+    const authStore = useAuthStore();
+    authStore.$patch({
+      enabled: true,
+      accessMode: 'public',
+      authenticated: true,
+      role: 'admin',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+
+    const ids90 = Array.from({ length: 90 }, (_, idx) => idx + 1);
+    vi.mocked(fetchFeed).mockResolvedValue({
+      ...page(ids90, true),
+      page: 3,
+      total: 300
+    });
+    vi.mocked(updateImageCaption).mockResolvedValue({
+      id: 42,
+      caption: 'Updated In-Place Caption'
+    } as never);
+
+    const exploreStore = useExploreStore();
+    const creatorReadingStore = useCreatorReadingStore();
+    const workTagsStore = useWorkTagsStore();
+
+    // Pre-populate creatorReadingStore cache (both pages & libraryPages)
+    creatorReadingStore.save('creator-1', {
+      creator: { id: 1, name: 'SynthCreator' } as never,
+      items: [{ id: 42, caption: 'Old Caption' } as never],
+      total: 1,
+      nextPage: 2,
+      hasMore: false,
+      scrollY: 640
+    });
+    creatorReadingStore.libraryPages['all'] = { items: [{ id: 1, name: 'SynthCreator' } as never], total: 1, scrollY: 120 };
+    const initialGeneration = creatorReadingStore.generation;
+
+    routerState.route.name = 'explore';
+    routerState.route.query = {};
+    const wrapper = mountView();
+    try {
+      await flushPromises();
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+      expect(exploreStore.items).toHaveLength(90);
+      const originalSeed = exploreStore.randomSeed;
+
+      // 1. Open PostView modal over /explore, save caption -> in-place update across exploreStore & creatorReadingStore,
+      //    ZERO generation bump, libraryPages & scrollY intact, returning to /explore makes ZERO extra fetchFeed calls!
+      routerState.route.name = 'image';
+      await flushPromises();
+      const editor = useImageCaptionEditor();
+      await editor.saveCaption({ id: 42, filename: '42.jpg' }, 'Updated In-Place Caption');
+      await flushPromises();
+
+      expect(creatorReadingStore.generation).toBe(initialGeneration);
+      expect(creatorReadingStore.pages['creator-1']?.items[0]?.caption).toBe('Updated In-Place Caption');
+      expect(creatorReadingStore.pages['creator-1']?.scrollY).toBe(640);
+      expect(creatorReadingStore.libraryPages['all']?.items).toHaveLength(1);
+      expect(exploreStore.items.find((item) => item.id === 42)?.caption).toBe('Updated In-Place Caption');
+
+      routerState.route.name = 'explore';
+      await flushPromises();
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+      expect(exploreStore.items).toHaveLength(90);
+      expect(exploreStore.randomSeed).toBe(originalSeed);
+
+      // 2. M-03: Background workTagsStore.generation change while in PostView modal does NOT reset default random /explore
+      routerState.route.name = 'image';
+      await flushPromises();
+      workTagsStore.generation += 1;
+      await flushPromises();
+      routerState.route.name = 'explore';
+      await flushPromises();
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+      expect(exploreStore.items).toHaveLength(90);
+      expect(exploreStore.randomSeed).toBe(originalSeed);
+    } finally {
+      routerState.route.name = 'explore';
+      routerState.route.query = {};
+      wrapper.unmount();
     }
   });
 });

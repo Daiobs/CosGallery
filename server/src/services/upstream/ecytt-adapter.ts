@@ -67,6 +67,11 @@ function compareGmtStrings(a: string, b: string): number {
   return a.localeCompare(b);
 }
 
+function isValidGmtTimestamp(value: string): boolean {
+  if (!value) return false;
+  return Number.isFinite(Date.parse(value.endsWith('Z') ? value : `${value}Z`));
+}
+
 /**
  * WordPress + Zibll collection adapter for `ecytt` (and compatible WP/Zibll sites).
  * Strictly read-only, zero-cookie, bounded HTTPS with mirror failover.
@@ -197,6 +202,7 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
       cursorModifiedGmt: string | null;
       includePostIds?: readonly number[];
       subscribedPostModifiedMap?: ReadonlyMap<number, string | null>;
+      captureSiteWatermark?: boolean;
     }
   ): Promise<UpstreamFetchPostsResult> {
     const excludedCatSet = new Set(ctx.config.excludedCategoryIds);
@@ -206,21 +212,36 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
       ctx.config.activeDomain,
       async (candidateDomain) => {
         const postsById = new Map<number, UpstreamFullPost>();
-        let maxModifiedGmt: string | null = null;
+        let stageAMaxModifiedGmt: string | null = null;
+        let siteWatermarkModifiedGmt: string | null = null;
         let pagesFetched = 0;
 
-        const updateMaxModified = (modifiedGmt: string) => {
-          if (modifiedGmt && (!maxModifiedGmt || compareGmtStrings(modifiedGmt, maxModifiedGmt) > 0)) {
-            maxModifiedGmt = modifiedGmt;
+        const updateStageAMaxModified = (modifiedGmt: string) => {
+          if (
+            isValidGmtTimestamp(modifiedGmt) &&
+            (!stageAMaxModifiedGmt || compareGmtStrings(modifiedGmt, stageAMaxModifiedGmt) > 0)
+          ) {
+            stageAMaxModifiedGmt = modifiedGmt;
           }
         };
 
+        const updateSiteWatermark = (modifiedGmt: string) => {
+          if (
+            isValidGmtTimestamp(modifiedGmt) &&
+            (!siteWatermarkModifiedGmt || compareGmtStrings(modifiedGmt, siteWatermarkModifiedGmt) > 0)
+          ) {
+            siteWatermarkModifiedGmt = modifiedGmt;
+          }
+        };
+
+        // Stage B records full post snapshots ONLY; it must NEVER advance the site-level cursor
+        // watermark (P2-01), otherwise a post edited after Stage A or pulled via includePostIds
+        // could leapfrog other subscribed posts edited in the same window.
         const recordPost = (raw: WpPostListItem) => {
           if (!Number.isSafeInteger(raw.id) || raw.id <= 0) return;
           const cats = Array.isArray(raw.categories) ? raw.categories.filter((n) => Number.isInteger(n)) : [];
           if (cats.some((c) => excludedCatSet.has(c))) return;
           const modifiedGmt = normalizeGmtTimestamp(raw.modified_gmt ?? '');
-          updateMaxModified(modifiedGmt);
           postsById.set(raw.id, {
             wpPostId: raw.id,
             sourceCollectionId: formatCanonicalPostCollectionId(raw.id),
@@ -265,10 +286,10 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
             pagesFetched += 1;
             for (const raw of res.items) {
               if (!Number.isSafeInteger(raw.id) || raw.id <= 0) continue;
+              const modifiedGmt = normalizeGmtTimestamp(raw.modified_gmt ?? '');
+              updateStageAMaxModified(modifiedGmt);
               const cats = Array.isArray(raw.categories) ? raw.categories.filter((n) => Number.isInteger(n)) : [];
               if (cats.some((c) => excludedCatSet.has(c))) continue;
-              const modifiedGmt = normalizeGmtTimestamp(raw.modified_gmt ?? '');
-              updateMaxModified(modifiedGmt);
 
               if (options.subscribedPostModifiedMap) {
                 if (!options.subscribedPostModifiedMap.has(raw.id)) {
@@ -302,6 +323,23 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
               }
             }
           }
+        } else if (options.captureSiteWatermark) {
+          // P2-02 + M-02: Non-targeted full/bootstrap sync anchors a single pre-Stage-B site-wide
+          // watermark BEFORE batched Stage B content fetches begin. This advances the cursor past
+          // >500 newer unsubscribed edits (breaking the incremental truncation loop) while guaranteeing
+          // any subscribed post edited DURING Stage B will still be picked up on the next poll.
+          const headRes = await this.fetchWpJson<WpPostListItem>(
+            ctx,
+            candidateDomain,
+            '/wp-json/wp/v2/posts?per_page=1&orderby=modified&order=desc&_fields=id,modified_gmt',
+            256 * 1024,
+            'latest-modified-watermark'
+          );
+          pagesFetched += 1;
+          for (const raw of headRes.items) {
+            if (!Number.isSafeInteger(raw.id) || raw.id <= 0) continue;
+            updateSiteWatermark(normalizeGmtTimestamp(raw.modified_gmt ?? ''));
+          }
         }
 
         // 2. Bounded batched full-content fetch (INCLUDE_BATCH_SIZE = 20) for targeted + changed subscribed posts
@@ -322,6 +360,11 @@ export class EcyttUpstreamAdapter implements UpstreamSourceAdapter {
         const missingFullPostIds = fullFetchIds.filter((id) => !postsById.has(id));
         const discoveredPostIds = [...discoveredPostIdSet];
         const isComplete = !incrementalTruncated && missingFullPostIds.length === 0;
+        const maxModifiedGmt = options.cursorModifiedGmt
+          ? stageAMaxModifiedGmt
+          : options.captureSiteWatermark
+            ? siteWatermarkModifiedGmt
+            : null;
 
         return {
           posts: [...postsById.values()],

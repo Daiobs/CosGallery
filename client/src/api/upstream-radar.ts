@@ -666,11 +666,13 @@ export interface CancelUpstreamStagingBatchResult {
   skippedUnresolvedIntentCount?: number;
   skippedUnpackedCount?: number;
   skippedIngestedCount?: number;
+  skippedNeedsReviewCount?: number;
   skippedTaskIds?: number[];
   skippedClaimedTaskIds?: number[];
   skippedUnresolvedIntentTaskIds?: number[];
   skippedUnpackedTaskIds?: number[];
   skippedIngestedTaskIds?: number[];
+  skippedNeedsReviewTaskIds?: number[];
 }
 
 export type UnresolvedIntentResolution = 'mark_staged' | 'confirm_not_saved_requeue' | 'confirm_cancel';

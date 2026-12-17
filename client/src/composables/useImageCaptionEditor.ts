@@ -3,6 +3,7 @@ import { ref } from 'vue';
 import { updateImageCaption as updateImageCaptionRequest } from '../api/gallery';
 import { i18n } from '../locales';
 import { useCollectionsStore } from '../stores/collections';
+import { useCreatorReadingStore } from '../stores/creator-reading';
 import { useExploreStore } from '../stores/explore';
 import { useFeedStore } from '../stores/feed';
 import { useFolderStoriesStore } from '../stores/folder-stories';
@@ -31,10 +32,12 @@ export function useImageCaptionEditor() {
   const trashStore = useTrashStore();
   const folderStoriesStore = useFolderStoriesStore();
   const exploreStore = useExploreStore();
+  const creatorReadingStore = useCreatorReadingStore();
 
   function applyCaption(id: number, caption: string | null) {
     feedStore.updateImageCaption(id, caption);
     foldersStore.updateImageCaption(id, caption);
+    creatorReadingStore.updateImageCaption(id, caption);
     viewerStore.updateCaption(id, caption);
     likesStore.updateImageCaption(id, caption);
     collectionsStore.updateImageCaption(id, caption);

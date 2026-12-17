@@ -208,11 +208,13 @@ export interface CancelStagingBatchResult {
   skippedUnresolvedIntentCount: number;
   skippedUnpackedCount: number;
   skippedIngestedCount: number;
+  skippedNeedsReviewCount?: number;
   skippedTaskIds: number[];
   skippedClaimedTaskIds: number[];
   skippedUnresolvedIntentTaskIds: number[];
   skippedUnpackedTaskIds: number[];
   skippedIngestedTaskIds: number[];
+  skippedNeedsReviewTaskIds?: number[];
 }
 
 export type AmbiguousStagingTargetReason = 'duplicate_in_request' | 'conflicts_with_existing_batch_task';
@@ -2133,6 +2135,18 @@ export class UpstreamStagingService {
       const skippedUnresolvedIntentTaskIds: number[] = [];
       const skippedUnpackedTaskIds: number[] = [];
       const skippedIngestedTaskIds: number[] = [];
+      const skippedNeedsReviewTaskIds: number[] = [];
+      const hasUnpackJobsTable = tableExists(this.db, 'upstream_unpack_jobs');
+      const checkUnpackNeedsReviewStmt = hasUnpackJobsTable
+        ? this.db.prepare(
+            `SELECT 1 FROM upstream_unpack_jobs j
+             WHERE j.staging_task_id = ?
+               AND j.status = 'failed'
+               AND j.error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW'
+               AND j.id = (SELECT MAX(j2.id) FROM upstream_unpack_jobs j2 WHERE j2.staging_task_id = ?)
+             LIMIT 1`
+          )
+        : null;
 
       const cancelNotStagedStmt = this.db.prepare(
         `UPDATE upstream_staging_tasks
@@ -2177,10 +2191,17 @@ export class UpstreamStagingService {
           skippedClaimedTaskIds.push(taskId);
           continue;
         }
-        if (row.status === 'pending' || row.status === 'failed') {
+        // E02 + M-05: Never cancel tasks linked to an unresolved UNPACK_PUBLISH_NEEDS_REVIEW unpack job
+        // or wipe their claimed_by/intent_token/staged_at transfer audit evidence.
+        if (row.status === 'failed' && Boolean(checkUnpackNeedsReviewStmt?.get(taskId, taskId))) {
+          skippedNeedsReviewTaskIds.push(taskId);
+          continue;
+        }
+        const alreadyStaged = typeof row.staged_at === 'string' && row.staged_at.trim().length > 0;
+        if (row.status === 'pending' || (row.status === 'failed' && !alreadyStaged)) {
           cancelNotStagedStmt.run(now, now, taskId);
           cancelledTaskIds.push(taskId);
-        } else if (row.status === 'staged' || row.status === 'downloaded') {
+        } else if (row.status === 'staged' || row.status === 'downloaded' || (row.status === 'failed' && alreadyStaged)) {
           // Preserve claimed_by/claimed_at/intent_token/intent_at/staged_at audit columns on already-staged/downloaded items.
           cancelStagedOrDownloadedStmt.run(now, now, taskId);
           cancelledTaskIds.push(taskId);
@@ -2188,12 +2209,13 @@ export class UpstreamStagingService {
       }
 
       // Recompute batch status accurately so batches with remaining claimed,
-      // unresolved-intent, unpacked, or ingested tasks are NEVER falsely marked 'cancelled'.
+      // unresolved-intent, needs-review, unpacked, or ingested tasks are NEVER falsely marked 'cancelled'.
       this.refreshBatchStatusInTx(batchId, now);
 
       const skippedTaskIds = [
         ...skippedUnresolvedIntentTaskIds,
         ...skippedClaimedTaskIds,
+        ...skippedNeedsReviewTaskIds,
         ...skippedUnpackedTaskIds,
         ...skippedIngestedTaskIds
       ];
@@ -2201,6 +2223,7 @@ export class UpstreamStagingService {
         cancelledTaskIds,
         skippedClaimedTaskIds,
         skippedUnresolvedIntentTaskIds,
+        skippedNeedsReviewTaskIds,
         skippedUnpackedTaskIds,
         skippedIngestedTaskIds,
         skippedTaskIds
@@ -2219,6 +2242,12 @@ export class UpstreamStagingService {
       skippedUnresolvedIntentCount: txSummary.skippedUnresolvedIntentTaskIds.length,
       skippedUnpackedCount: txSummary.skippedUnpackedTaskIds.length,
       skippedIngestedCount: txSummary.skippedIngestedTaskIds.length,
+      ...(txSummary.skippedNeedsReviewTaskIds.length > 0
+        ? {
+            skippedNeedsReviewCount: txSummary.skippedNeedsReviewTaskIds.length,
+            skippedNeedsReviewTaskIds: txSummary.skippedNeedsReviewTaskIds
+          }
+        : {}),
       skippedTaskIds: txSummary.skippedTaskIds,
       skippedClaimedTaskIds: txSummary.skippedClaimedTaskIds,
       skippedUnresolvedIntentTaskIds: txSummary.skippedUnresolvedIntentTaskIds,
@@ -2451,6 +2480,18 @@ export class UpstreamStagingService {
         throw new UpstreamStagingError('指定的暂存任务不存在。', 'TASK_NOT_FOUND', 404);
       }
 
+      const hasUnpackJobsTable = tableExists(this.db, 'upstream_unpack_jobs');
+      const checkUnpackNeedsReviewStmt = hasUnpackJobsTable
+        ? this.db.prepare(
+            `SELECT 1 FROM upstream_unpack_jobs j
+             WHERE j.staging_task_id = ?
+               AND j.status = 'failed'
+               AND j.error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW'
+               AND j.id = (SELECT MAX(j2.id) FROM upstream_unpack_jobs j2 WHERE j2.staging_task_id = ?)
+             LIMIT 1`
+          )
+        : null;
+
       for (const row of rows) {
         if (row.status === 'unpacking' || row.status === 'unpacked' || row.status === 'ingested') {
           throw new UpstreamStagingError(
@@ -2470,6 +2511,13 @@ export class UpstreamStagingService {
           throw new UpstreamStagingError(
             `任务 #${row.id} 正在被浏览器插件领取转存中（claimed），请等待插件完成本组回执，或待租约过期后再释放卡住任务。`,
             'TASK_NOT_CANCELLABLE',
+            409
+          );
+        }
+        if (row.status === 'failed' && Boolean(checkUnpackNeedsReviewStmt?.get(row.id, row.id))) {
+          throw new UpstreamStagingError(
+            `任务 #${row.id} 关联尚未复核收敛的等待区发布异常（UNPACK_PUBLISH_NEEDS_REVIEW），不能直接移出或清除转存审计证据；请先确认等待区卷在线并执行中断恢复复验。`,
+            'UNPACK_PUBLISH_NEEDS_REVIEW',
             409
           );
         }
@@ -2496,11 +2544,12 @@ export class UpstreamStagingService {
 
       let count = 0;
       for (const row of rows) {
-        if (row.status === 'pending' || row.status === 'failed') {
+        const alreadyStaged = typeof row.staged_at === 'string' && row.staged_at.trim().length > 0;
+        if (row.status === 'pending' || (row.status === 'failed' && !alreadyStaged)) {
           cancelNotStagedStmt.run(now, now, row.id);
           touchedBatchIds.add(row.batch_id);
           count += 1;
-        } else if (row.status === 'staged' || row.status === 'downloaded') {
+        } else if (row.status === 'staged' || row.status === 'downloaded' || (row.status === 'failed' && alreadyStaged)) {
           // Preserve external transfer audit metadata (claimed_by/claimed_at/intent_token/intent_at/staged_at).
           cancelStagedOrDownloadedStmt.run(now, now, row.id);
           touchedBatchIds.add(row.batch_id);

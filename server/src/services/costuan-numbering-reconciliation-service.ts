@@ -505,6 +505,16 @@ export class CostuanNumberingReconciliationService {
               sourceWorkId,
               reason: 'explicit-source-binding-exists-for-new-source-work'
             });
+          } else if (
+            reviewReuseSourceKeys.has(candidate.stableId) ||
+            reviewReuseNumberingKeys.has(`${collection.collection_id}:${candidate.numberingKey}`)
+          ) {
+            writeGuardIssues.push({
+              creatorName: collection.creator_name,
+              kind: 'source_work_add',
+              sourceWorkId,
+              reason: 'source-under-review-blocks-source-add'
+            });
           } else {
             sourceWorksToAdd.push({
               creatorName: collection.creator_name,

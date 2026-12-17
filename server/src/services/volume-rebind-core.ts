@@ -58,6 +58,7 @@ export type VolumeRebindBlockerCode =
   | 'ACTIVE_LOCAL_INGEST_JOBS'
   | 'ACTIVE_ADMISSION_RUNNING'
   | 'ACTIVE_REVIEW_SESSIONS'
+  | 'ACTIVE_UPSTREAM_UNPACK_JOBS'
   | 'TARGET_MEDIA_MISMATCH'
   | 'BATCH_DUPLICATE_VOLUME'
   | 'BATCH_DUPLICATE_TARGET_ROOT';
@@ -1477,12 +1478,12 @@ function collectActiveDbBlockersForVolume(
           ? database
               .prepare(
                 `SELECT COUNT(*) AS cnt FROM local_admission_web_batches
-                 WHERE state = 'running' AND COALESCE(target_volume_id, ?) = ?`
+                 WHERE state IN ('queued', 'running') AND COALESCE(target_volume_id, ?) = ?`
               )
               .get(PRIMARY_VOLUME_ID, volumeId)
           : volumeId === PRIMARY_VOLUME_ID
             ? database
-                .prepare("SELECT COUNT(*) AS cnt FROM local_admission_web_batches WHERE state = 'running'")
+                .prepare("SELECT COUNT(*) AS cnt FROM local_admission_web_batches WHERE state IN ('queued', 'running')")
                 .get()
             : { cnt: 0 }) as { cnt: number } | undefined
       )?.cnt ?? 0
@@ -1500,7 +1501,7 @@ function collectActiveDbBlockersForVolume(
     const activeReviews = Number(
       (
         database
-          .prepare("SELECT COUNT(*) AS cnt FROM local_review_web_sessions WHERE status IN ('running', 'submitted')")
+          .prepare("SELECT COUNT(*) AS cnt FROM local_review_web_sessions WHERE status IN ('preparing', 'submitted', 'running')")
           .get() as { cnt: number } | undefined
       )?.cnt ?? 0
     );
@@ -1509,6 +1510,65 @@ function collectActiveDbBlockersForVolume(
         code: 'ACTIVE_REVIEW_SESSIONS',
         message: `存在 ${activeReviews} 个执行中的本地审核会话，请等待完成后再重绑。`,
         count: activeReviews
+      });
+    }
+  }
+
+  // E04: Block volume rebind while upstream unpack jobs are actively running so waitingRoot/processingRoot
+  // cannot be rewritten mid-unpack (checked both in preflight and inside the commit TOCTOU transaction).
+  if (tableExists(database, 'upstream_unpack_jobs')) {
+    const hasCreatorFolders =
+      tableExists(database, 'archive_catalog_local_creator_folders') &&
+      tableHasColumn(database, 'archive_catalog_local_creator_folders', 'volume_id');
+    const activeUnpacks = Number(
+      (
+        (volumeId === PRIMARY_VOLUME_ID
+          ? database
+              .prepare("SELECT COUNT(*) AS cnt FROM upstream_unpack_jobs WHERE status IN ('queued', 'unpacking')")
+              .get()
+          : hasCreatorFolders
+            ? database
+                .prepare(
+                  `SELECT COUNT(*) AS cnt FROM upstream_unpack_jobs j
+                   WHERE j.status IN ('queued', 'unpacking')
+                     AND EXISTS (
+                       SELECT 1 FROM archive_catalog_local_creator_folders lf
+                       WHERE lf.creator_id = j.creator_id AND lf.is_active = 1 AND lf.volume_id = ?
+                     )`
+                )
+                .get(volumeId)
+            : { cnt: 0 }) as { cnt: number } | undefined
+      )?.cnt ?? 0
+    );
+    let activeStagingUnpacks = 0;
+    if (activeUnpacks === 0 && tableExists(database, 'upstream_staging_tasks')) {
+      activeStagingUnpacks = Number(
+        (
+          (volumeId === PRIMARY_VOLUME_ID
+            ? database
+                .prepare("SELECT COUNT(*) AS cnt FROM upstream_staging_tasks WHERE status = 'unpacking'")
+                .get()
+            : hasCreatorFolders
+              ? database
+                  .prepare(
+                    `SELECT COUNT(*) AS cnt FROM upstream_staging_tasks t
+                     WHERE t.status = 'unpacking'
+                       AND EXISTS (
+                         SELECT 1 FROM archive_catalog_local_creator_folders lf
+                         WHERE lf.creator_id = t.creator_id AND lf.is_active = 1 AND lf.volume_id = ?
+                       )`
+                  )
+                  .get(volumeId)
+              : { cnt: 0 }) as { cnt: number } | undefined
+        )?.cnt ?? 0
+      );
+    }
+    const activeUnpackTotal = activeUnpacks + activeStagingUnpacks;
+    if (activeUnpackTotal > 0) {
+      blockers.push({
+        code: 'ACTIVE_UPSTREAM_UNPACK_JOBS',
+        message: `该存储卷存在 ${activeUnpackTotal} 项进行中的上游安全解包任务，请等待解包完成后再重绑路径。`,
+        count: activeUnpackTotal
       });
     }
   }
