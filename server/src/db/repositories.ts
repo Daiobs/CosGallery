@@ -6174,7 +6174,11 @@ export const scanRunRepository = {
 
   pruneOldRuns(options: { maxRetained?: number; db?: DatabaseSync } = {}): number {
     const conn = options.db ?? databaseManager.connection;
-    const maxRetained = Math.max(1, Math.trunc(options.maxRetained ?? SCAN_RUNS_DEFAULT_RETENTION_LIMIT));
+    const rawMax = options.maxRetained;
+    const maxRetained = Math.max(
+      1,
+      Math.trunc(typeof rawMax === 'number' && Number.isFinite(rawMax) ? rawMax : SCAN_RUNS_DEFAULT_RETENTION_LIMIT)
+    );
     // O(log N) PK-index short-circuit: avoid write transactions when row count is already within budget.
     const overflowProbe = conn
       .prepare('SELECT id FROM scan_runs ORDER BY id DESC LIMIT 1 OFFSET ?')
@@ -6220,13 +6224,13 @@ export const scanRunRepository = {
         conn
           .prepare(
             `DELETE FROM app_settings
-             WHERE key LIKE ?
+             WHERE substr(key, 1, length(?)) = ?
                AND NOT EXISTS (
                  SELECT 1 FROM scan_runs
                  WHERE (? || scan_runs.id) = app_settings.key
                )`
           )
-          .run(`${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}%`, SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX);
+          .run(SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX, SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX, SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX);
       }
     };
     if (conn.isTransaction) {

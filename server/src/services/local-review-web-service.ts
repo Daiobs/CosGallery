@@ -1027,7 +1027,14 @@ export class LocalReviewWebService {
       result_json: encoded({ completed: true, message: target.kind === 'admission' ? '本审核图集已完成；其余项目请查看原计划的执行状态。' : '原任务已完成；可恢复附件和原件按确认范围保留。', summary,
         ...(target.kind === 'stage3' ? { jobId: target.jobId } : { planId: target.planId }) }) });
     if (target.kind === 'admission') {
-      this.reconcileCompletedAdmissionBatchState(target.planId);
+      try {
+        this.reconcileCompletedAdmissionBatchState(target.planId);
+      } catch (error) {
+        console.error(
+          '[local-review-web] failed to converge completed admission batch state; review remains completed:',
+          error instanceof Error ? error.message : String(error)
+        );
+      }
     }
   }
 

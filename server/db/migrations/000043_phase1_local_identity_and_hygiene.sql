@@ -359,7 +359,7 @@ WHERE finished_at IS NOT NULL
   );
 
 DELETE FROM app_settings
-WHERE key LIKE 'scanner.acknowledged_scan.%'
+WHERE substr(key, 1, length('scanner.acknowledged_scan.')) = 'scanner.acknowledged_scan.'
   AND NOT EXISTS (
     SELECT 1 FROM scan_runs
     WHERE 'scanner.acknowledged_scan.' || scan_runs.id = app_settings.key

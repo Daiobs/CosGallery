@@ -557,8 +557,8 @@ function parseIsoTimestampMs(value: string | null | undefined): number | null {
   if (!value || typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!trimmed) return null;
-  // SQLite CURRENT_TIMESTAMP produces 'YYYY-MM-DD HH:MM:SS' in UTC; normalize to ISO-8601 UTC.
-  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
+  // SQLite CURRENT_TIMESTAMP produces 'YYYY-MM-DD HH:MM:SS' (optionally fractional) in UTC; normalize to ISO-8601 UTC.
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(trimmed)
     ? `${trimmed.replace(' ', 'T')}Z`
     : trimmed;
   const ms = Date.parse(normalized);
@@ -570,7 +570,7 @@ function parseIsoTimestampMs(value: string | null | undefined): number | null {
  * Fail-closed guarantees:
  *  - Never deletes non-terminal (`queued`/`unpacking`/`unpacked`/`failed`/`cancelled`) or unrecycled (`cleanup_status <> 'recycled'`) jobs.
  *  - Never deletes jobs whose admission item (`fulfilledByPlanKey`) is not `completed` or that are protected by any unfinished admission plan.
- *  - Always retains the newest `maxRetainedCompleted` completed+recycled records AND everything inside the `minAgeDays` replay window.
+ *  - Always retains the newest `maxRetainedCompleted` genuinely completed+recycled records (never allowing protected/in-flight jobs to consume that budget) AND everything inside the `minAgeDays` replay window.
  */
 export function pruneCompletedUpstreamUnpackProvenance(
   db: DatabaseSync,
@@ -583,23 +583,32 @@ export function pruneCompletedUpstreamUnpackProvenance(
   if (!tableExists(db, 'app_settings') || !tableExists(db, 'upstream_unpack_jobs')) {
     return 0;
   }
+  const rawMax = options.maxRetainedCompleted;
   const maxRetainedCompleted = Math.max(
     0,
-    Math.trunc(options.maxRetainedCompleted ?? UPSTREAM_UNPACK_PROVENANCE_MAX_RETAINED_COMPLETED)
+    Math.trunc(typeof rawMax === 'number' && Number.isFinite(rawMax) ? rawMax : UPSTREAM_UNPACK_PROVENANCE_MAX_RETAINED_COMPLETED)
   );
-  const minAgeDays = Math.max(0, options.minAgeDays ?? UPSTREAM_UNPACK_PROVENANCE_MIN_AGE_DAYS);
-  const nowMs = options.nowMs ?? Date.now();
+  const rawMinAge = options.minAgeDays;
+  const minAgeDays = Math.max(
+    0,
+    typeof rawMinAge === 'number' && Number.isFinite(rawMinAge) ? rawMinAge : UPSTREAM_UNPACK_PROVENANCE_MIN_AGE_DAYS
+  );
+  const nowMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
   const minAgeCutoffMs = nowMs - minAgeDays * 86_400_000;
 
   const rows = db
-    .prepare(`SELECT key, value FROM app_settings WHERE key LIKE ?`)
-    .all(`${UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX}%`) as Array<{ key: string; value: string }>;
+    .prepare(`SELECT key, value FROM app_settings WHERE substr(key, 1, length(?)) = ?`)
+    .all(UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX, UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX) as Array<{
+    key: string;
+    value: string;
+  }>;
   if (rows.length <= maxRetainedCompleted) {
     return 0;
   }
 
   const parsedEntries: Array<{ key: string; jobId: number; provenance: UpstreamUnpackWaitingProvenance }> = [];
   for (const row of rows) {
+    if (!row.key.startsWith(UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX)) continue;
     const idStr = row.key.slice(UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX.length);
     if (!/^\d+$/.test(idStr)) continue;
     const jobId = Number(idStr);
@@ -648,42 +657,31 @@ export function pruneCompletedUpstreamUnpackProvenance(
     if (!job || job.status !== 'ingested' || job.cleanup_status !== 'recycled') {
       continue;
     }
-    const recencyMs =
-      parseIsoTimestampMs(job.updated_at) ??
-      parseIsoTimestampMs(job.completed_at) ??
-      parseIsoTimestampMs(entry.provenance.publishedAt);
+    const timestamps = [
+      parseIsoTimestampMs(job.updated_at),
+      parseIsoTimestampMs(job.completed_at),
+      parseIsoTimestampMs(entry.provenance.publishedAt)
+    ].filter((ms): ms is number => ms !== null);
+    const recencyMs = timestamps.length > 0 ? Math.max(...timestamps) : null;
     completedRecycled.push({ ...entry, recencyMs });
   }
   if (completedRecycled.length <= maxRetainedCompleted) {
     return 0;
   }
 
-  // Newest first (unknown timestamp treated as newest so fail-closed keeps it).
-  completedRecycled.sort((a, b) => {
-    const aMs = a.recencyMs ?? Number.MAX_SAFE_INTEGER;
-    const bMs = b.recencyMs ?? Number.MAX_SAFE_INTEGER;
-    if (bMs !== aMs) return bMs - aMs;
-    return b.jobId - a.jobId;
-  });
-
-  const overflow = completedRecycled.slice(maxRetainedCompleted).filter(
-    (entry) => entry.recencyMs !== null && entry.recencyMs <= minAgeCutoffMs
-  );
-  if (overflow.length === 0) {
-    return 0;
-  }
-
+  // Filter out protected/unfinished admission items BEFORE applying maxRetainedCompleted so
+  // non-completed or protected jobs never consume the completed retention budget.
   const protectedPending = findProtectedPendingAdmissionUnpackJobs(
     db,
-    new Set(overflow.map((entry) => entry.jobId))
+    new Set(completedRecycled.map((entry) => entry.jobId))
   );
   const hasAdmissionItems = tableExists(db, 'archive_local_admission_items');
   const itemStateStmt = hasAdmissionItems
     ? db.prepare('SELECT state FROM archive_local_admission_items WHERE plan_id = ? AND item_key = ?')
     : null;
 
-  const keysToDelete: string[] = [];
-  for (const entry of overflow) {
+  const eligibleCompleted: typeof completedRecycled = [];
+  for (const entry of completedRecycled) {
     if (protectedPending.has(entry.jobId)) {
       continue;
     }
@@ -698,8 +696,24 @@ export function pruneCompletedUpstreamUnpackProvenance(
         continue;
       }
     }
-    keysToDelete.push(entry.key);
+    eligibleCompleted.push(entry);
   }
+  if (eligibleCompleted.length <= maxRetainedCompleted) {
+    return 0;
+  }
+
+  // Newest first (unknown timestamp treated as newest so fail-closed keeps it).
+  eligibleCompleted.sort((a, b) => {
+    const aMs = a.recencyMs ?? Number.MAX_SAFE_INTEGER;
+    const bMs = b.recencyMs ?? Number.MAX_SAFE_INTEGER;
+    if (bMs !== aMs) return bMs - aMs;
+    return b.jobId - a.jobId;
+  });
+
+  const keysToDelete = eligibleCompleted
+    .slice(maxRetainedCompleted)
+    .filter((entry) => entry.recencyMs !== null && entry.recencyMs <= minAgeCutoffMs)
+    .map((entry) => entry.key);
   if (keysToDelete.length === 0) {
     return 0;
   }

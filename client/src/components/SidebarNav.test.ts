@@ -11,6 +11,7 @@ import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import type { FolderSummary } from '../types/api';
 import { i18n } from '../locales';
+import * as galleryApi from '../api/gallery';
 import { readSidebarInteraction, saveSidebarPreference, SIDEBAR_INTERACTION_KEY, SIDEBAR_CLICK_EXPANDED_KEY } from '../utils/sidebar-preferences';
 
 enableAutoUnmount(afterEach);
@@ -530,6 +531,85 @@ describe('gallery statistics placement', () => {
     // Once placesStore actually loads an empty list (e.g. after rebuild cleared places), hide nav cleanly.
     placesStore.$patch({ hasLoadedList: true, items: [], listError: null });
     await nextTick();
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(false);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(false);
+
+    // 0 -> 1 live transition: after user previously visited /places (hasLoadedList=true, items=[]),
+    // when appStore.fetchStats() receives hasPlaces: true, nav reappears AND placesStore invalidates
+    // hasLoadedList so the next /places visit fetches the newly indexed places.
+    fetchSpy.mockRestore();
+    const baseStats = {
+      folders: 1,
+      indexedImages: 1,
+      indexedPosts: 1,
+      indexedMediaAssets: 1,
+      indexedCarousels: 0,
+      indexedVideos: 0,
+      hasPlaces: true,
+      scan: {
+        isScanning: false,
+        phase: 'idle' as const,
+        processed: 0,
+        total: 0,
+        currentFolder: null,
+        currentFile: null,
+        lastCompletedScan: null
+      },
+      storage: { available: true, reason: null },
+      libraryIndex: { rebuildRequired: false, reason: null, ignoredRootMediaCount: 0 },
+      preferences: {
+        accentColor: 'purple' as const,
+        defaultLocale: 'zh' as const,
+        defaultHomeFeedMode: 'random' as const,
+        defaultReelsFeedMode: 'random' as const,
+        defaultFolderImageOrder: 'newest' as const,
+        nestedFolderTitleFormat: 'folder' as const,
+        treatStoriesAsFolders: false,
+        treatCarouselsAsFolders: false
+      }
+    };
+    const fetchStatsSpy = vi.spyOn(galleryApi, 'fetchStats').mockResolvedValue(baseStats);
+    const apiFetchPlacesSpy = vi.spyOn(galleryApi, 'fetchPlaces').mockResolvedValue({
+      items: [
+        {
+          id: 1,
+          slug: 'tokyo',
+          name: 'Tokyo',
+          kind: 'city',
+          source: 'geonames',
+          isApproximate: false,
+          latitude: 35.6762,
+          longitude: 139.6503,
+          cityName: 'Tokyo',
+          admin1Name: 'Tokyo',
+          countryName: 'Japan',
+          countryCode: 'JP',
+          postCount: 2,
+          coverImageUrl: null
+        }
+      ]
+    });
+
+    await appStore.fetchStats({ lightweight: true });
+    await nextTick();
+    expect(placesStore.hasLoadedList).toBe(false);
+    expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(true);
+    expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(true);
+    // Still zero eager /api/places request until /places actually asks for the list.
+    expect(apiFetchPlacesSpy).not.toHaveBeenCalled();
+
+    // Navigating to /places now fetches the newly indexed place instead of short-circuiting on stale cache.
+    await placesStore.fetchPlaces();
+    expect(apiFetchPlacesSpy).toHaveBeenCalledTimes(1);
+    expect(placesStore.hasLoadedList).toBe(true);
+    expect(placesStore.items).toHaveLength(1);
+
+    // 1 -> 0 live transition: when stats refresh reports hasPlaces: false, stale cached places clear and nav hides.
+    fetchStatsSpy.mockResolvedValue({ ...baseStats, hasPlaces: false });
+    await appStore.fetchStats({ lightweight: true });
+    await nextTick();
+    expect(placesStore.hasLoadedList).toBe(false);
+    expect(placesStore.items).toEqual([]);
     expect(sidebarWrapper.find('a[href="/places"]').exists()).toBe(false);
     expect(topNavWrapper.find('a[href="/places"]').exists()).toBe(false);
 

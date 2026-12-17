@@ -33,6 +33,7 @@ import {
 } from '../types/api';
 import { clearCachedGalleryStatistics, clearCachedModeCovers } from '../utils/home-feed-cache';
 import { useAuthStore } from './auth';
+import { usePlacesStore } from './places';
 
 interface AppState {
   stats: AppStatus | null;
@@ -707,6 +708,7 @@ export const useAppStore = defineStore('app', {
         this.discardSupersededScanCompletion(scan.lastCompletedScan);
         this.stats = { ...stats, scan };
         this.statsContext = accessContextKey();
+        usePlacesStore().syncAvailabilityFromStats(this.stats.hasPlaces);
         this.syncLocaleFromStats(this.stats);
         this.syncAccentFromStats(this.stats);
         if (options.background && this.error) this.error = null;

@@ -154,6 +154,18 @@ export const usePlacesStore = defineStore('places', {
       }
     },
 
+    syncAvailabilityFromStats(hasPlaces: boolean | undefined) {
+      if (typeof hasPlaces !== 'boolean') {
+        return;
+      }
+      if (this.hasLoadedList && (this.items.length > 0) !== hasPlaces) {
+        this.hasLoadedList = false;
+        if (!hasPlaces) {
+          this.items = [];
+        }
+      }
+    },
+
     updateImageCaption(id: number, caption: string | null) {
       this.currentImages = updateCaptionInItems(this.currentImages, id, caption);
     }

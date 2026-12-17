@@ -2667,6 +2667,46 @@ export class LocalIngestService {
         summaryJson: JSON.stringify({ ...summary, warnings, retainedOriginalCount: files.length, retainedOriginalDirectory: directory,
           retainedOriginals: { directory, count: files.length, files, verifiedAt: this.timestamp(), previousWarnings, note: input.note.trim() } })
       });
+      if (tableHasColumn(this.database, 'archive_catalog_local_works', 'retained_original_count')) {
+        const preferredLocalId =
+          typeof summary.localWorkId === 'number' && Number.isSafeInteger(summary.localWorkId) && summary.localWorkId > 0
+            ? summary.localWorkId
+            : null;
+        let updatedLocal = false;
+        if (preferredLocalId !== null) {
+          const res = this.database
+            .prepare('UPDATE archive_catalog_local_works SET retained_original_count = ? WHERE id = ? AND work_id = ?')
+            .run(files.length, preferredLocalId, mapping.work_id);
+          updatedLocal = Number(res.changes ?? 0) === 1;
+        }
+        if (!updatedLocal && job.target_path) {
+          const matchedLocals = this.database
+            .prepare(
+              `SELECT l.id
+               FROM archive_catalog_local_works l
+               JOIN archive_catalog_local_creator_folders f ON f.id = l.local_creator_folder_id
+               WHERE l.work_id = ?
+                 AND (
+                   lower(rtrim(replace(?, char(92), '/'), '/')) = lower(rtrim(replace(l.absolute_path, char(92), '/'), '/'))
+                   OR (
+                     trim(replace(f.relative_path, char(92), '/'), '/') <> ''
+                     AND trim(replace(l.relative_path, char(92), '/'), '/') <> ''
+                     AND length(rtrim(replace(?, char(92), '/'), '/')) >= length('/' || trim(replace(f.relative_path, char(92), '/'), '/') || '/' || trim(replace(l.relative_path, char(92), '/'), '/'))
+                     AND lower(substr(
+                       rtrim(replace(?, char(92), '/'), '/'),
+                       length(rtrim(replace(?, char(92), '/'), '/')) - length('/' || trim(replace(f.relative_path, char(92), '/'), '/') || '/' || trim(replace(l.relative_path, char(92), '/'), '/')) + 1
+                     )) = lower('/' || trim(replace(f.relative_path, char(92), '/'), '/') || '/' || trim(replace(l.relative_path, char(92), '/'), '/'))
+                   )
+                 )`
+            )
+            .all(mapping.work_id, job.target_path, job.target_path, job.target_path, job.target_path) as Array<{ id: number }>;
+          if (matchedLocals.length === 1) {
+            this.database
+              .prepare('UPDATE archive_catalog_local_works SET retained_original_count = ? WHERE id = ?')
+              .run(files.length, Number(matchedLocals[0]!.id));
+          }
+        }
+      }
       return this.getJob(job.id);
     });
     if (result.ownership !== 'acquired') fail('Job claim unavailable');

@@ -11,6 +11,15 @@ function normalizeRelativeSlashPath(value: string): string {
   return value.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
 }
 
+function joinFolderAndWorkRelativePath(folderNorm: string, workNorm: string): string {
+  if (!folderNorm || !workNorm) return '';
+  if (workNorm.toLowerCase().startsWith(`${folderNorm.toLowerCase()}/`)) {
+    const child = workNorm.slice(folderNorm.length + 1);
+    return child ? `${folderNorm}/${child}` : '';
+  }
+  return `${folderNorm}/${workNorm}`;
+}
+
 export type LocalIdentityInput = {
   creatorId: number; rootPath: string; creatorFolderName: string; absolutePath: string;
   relativePath: string; title: string; workId?: number; sourceWorkId?: number;
@@ -250,12 +259,7 @@ export class WorkIdentityService {
       const absRelNorm = normalizeRelativeSlashPath(path.relative(canonicalRoot, canonicalAbs));
       const folderRelNorm = normalizeRelativeSlashPath(canonicalFolderRel);
       const workRelNorm = normalizeRelativeSlashPath(local.work_relative_path);
-      const joinedRelNorm =
-        folderRelNorm && workRelNorm
-          ? workRelNorm.startsWith(`${folderRelNorm}/`)
-            ? workRelNorm
-            : `${folderRelNorm}/${workRelNorm}`
-          : '';
+      const joinedRelNorm = joinFolderAndWorkRelativePath(folderRelNorm, workRelNorm);
       if (!postNorm || absRelNorm !== postNorm || (joinedRelNorm && joinedRelNorm !== postNorm)) {
         throw new Error('Post path does not match the explicit local copy');
       }
@@ -331,6 +335,7 @@ export class WorkIdentityService {
         `SELECT lw.id AS local_work_id,
                 lw.work_id,
                 lw.post_id,
+                lw.local_creator_folder_id,
                 lw.is_active AS local_active,
                 lw.match_status AS local_match_status,
                 lw.relative_path AS work_rel,
@@ -338,10 +343,12 @@ export class WorkIdentityService {
                 lf.is_active AS folder_active,
                 lf.match_status AS folder_match_status,
                 lf.root_path AS folder_root_path,
-                lf.relative_path AS folder_rel
+                lf.relative_path AS folder_rel,
+                w.primary_local_work_id
                 ${hasVolumeId ? ', lf.volume_id AS local_volume_id' : ''}
          FROM archive_catalog_local_works lw
          JOIN archive_catalog_local_creator_folders lf ON lf.id = lw.local_creator_folder_id
+         JOIN archive_catalog_works w ON w.id = lw.work_id
          WHERE lw.id = ?`
       )
       .get(localWorkId) as
@@ -349,6 +356,7 @@ export class WorkIdentityService {
           local_work_id: number;
           work_id: number | null;
           post_id: number | null;
+          local_creator_folder_id: number;
           local_active: number;
           local_match_status: string;
           work_rel: string;
@@ -357,6 +365,7 @@ export class WorkIdentityService {
           folder_match_status: string;
           folder_root_path: string;
           folder_rel: string;
+          primary_local_work_id: number | null;
           local_volume_id?: number;
         }
       | undefined;
@@ -368,10 +377,21 @@ export class WorkIdentityService {
       row.local_match_status !== 'matched' ||
       row.folder_active !== 1 ||
       row.folder_match_status !== 'matched' ||
-      row.gallery_folder_id === null
+      row.gallery_folder_id === null ||
+      (row.primary_local_work_id !== null && Number(row.primary_local_work_id) !== localWorkId)
     ) {
       return false;
     }
+
+    // Fail-closed parity with migration 000043: never auto-promote multi-active-copy Works.
+    const activeCopyCount = Number(
+      (
+        this.database
+          .prepare('SELECT COUNT(*) AS cnt FROM archive_catalog_local_works WHERE work_id = ? AND is_active = 1')
+          .get(row.work_id) as { cnt: number }
+      ).cnt
+    );
+    if (activeCopyCount !== 1) return false;
 
     let canonicalFolderRel = row.folder_rel;
     try {
@@ -384,7 +404,9 @@ export class WorkIdentityService {
     const folderNorm = normalizeRelativeSlashPath(canonicalFolderRel);
     const workNorm = normalizeRelativeSlashPath(row.work_rel);
     if (!folderNorm || !workNorm) return false;
-    const canonicalSourcePath = workNorm.startsWith(`${folderNorm}/`) ? workNorm : `${folderNorm}/${workNorm}`;
+    const canonicalSourcePath = joinFolderAndWorkRelativePath(folderNorm, workNorm);
+    if (!canonicalSourcePath) return false;
+    const foldedSourcePath = canonicalSourcePath.toLowerCase();
     const slashVariants = [
       canonicalSourcePath,
       `${canonicalSourcePath}/`,
@@ -409,17 +431,7 @@ export class WorkIdentityService {
     if (posts.length !== 1) return false;
 
     const postId = Number(posts[0]!.id);
-    const foldVariants = [
-      ...new Set([
-        ...slashVariants,
-        canonicalSourcePath.toLowerCase(),
-        `${canonicalSourcePath.toLowerCase()}/`,
-        canonicalSourcePath.toLowerCase().replaceAll('/', '\\'),
-        canonicalSourcePath.toUpperCase(),
-        canonicalSourcePath.toUpperCase().replaceAll('/', '\\')
-      ])
-    ];
-    const foldPlaceholders = foldVariants.map(() => '?').join(', ');
+    // Reject any case-folded competing visible Post on the same volume (including mixed-case variants).
     const competingPost = this.database
       .prepare(
         `SELECT p.id
@@ -430,11 +442,29 @@ export class WorkIdentityService {
            AND p.is_deleted = 0
            AND p.deleted_at IS NULL
            AND p.is_trashed = 0
-           AND p.source_path IN (${foldPlaceholders})
+           AND lower(trim(replace(p.source_path, char(92), '/'), '/')) = ?
          LIMIT 1`
       )
-      .get(...(hasVolumeId ? [postId, volumeId, ...foldVariants] : [postId, ...foldVariants]));
+      .get(...(hasVolumeId ? [postId, volumeId, foldedSourcePath] : [postId, foldedSourcePath]));
     if (competingPost) return false;
+
+    // Reject if another active local work in the same creator folder folds to the same expected path.
+    const siblingLocals = this.database
+      .prepare(
+        `SELECT id, relative_path
+         FROM archive_catalog_local_works
+         WHERE local_creator_folder_id = ?
+           AND is_active = 1
+           AND id <> ?`
+      )
+      .all(row.local_creator_folder_id, localWorkId) as Array<{ id: number; relative_path: string }>;
+    for (const sib of siblingLocals) {
+      const sibWorkNorm = normalizeRelativeSlashPath(sib.relative_path);
+      const sibCanonical = joinFolderAndWorkRelativePath(folderNorm, sibWorkNorm);
+      if (sibCanonical && sibCanonical.toLowerCase() === foldedSourcePath) {
+        return false;
+      }
+    }
 
     const occupied = this.database
       .prepare('SELECT id FROM archive_catalog_local_works WHERE post_id = ? AND id <> ? LIMIT 1')

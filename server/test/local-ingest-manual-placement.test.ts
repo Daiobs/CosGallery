@@ -287,6 +287,12 @@ describe.sequential('LocalIngestService manual placement adoption', () => {
     expect(result).toMatchObject({ status: 'ingested', phase: 'done', validationStatus: 'warning', cleanupStatus: 'not_ready', attemptCount: 1 });
     expect(result.summary).toMatchObject({ imageCount: 1, retainedOriginalCount: 1,
       retainedOriginals: { count: 1, files: [{ relativePath: 'nested/original.heic', size: 23 }] } });
+    // Phase 1 Target 2: retainOriginals() must also persist retained_original_count on archive_catalog_local_works
+    // so the count survives Stage B removal of local_ingest_jobs.
+    const persistedRetained = fixture!.database
+      .prepare('SELECT retained_original_count FROM archive_catalog_local_works WHERE is_active = 1')
+      .all() as Array<{ retained_original_count: number | null }>;
+    expect(persistedRetained).toEqual([{ retained_original_count: 1 }]);
     expect(await fs.readFile(destination)).toEqual(await fs.readFile(source));
     expect((result.summary?.warnings as string[]).join('\n')).toContain('原件已完整保留');
     expect((result.summary?.warnings as string[]).join('\n')).not.toContain('Declared 2 images');

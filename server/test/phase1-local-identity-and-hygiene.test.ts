@@ -755,6 +755,73 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
         identity_policy: 'manual',
         match_status: 'matched'
       });
+
+      // 4. Red-team parity checks for WorkIdentityService.tryAttachUniqueUsablePost():
+      const identity = new WorkIdentityService(db);
+      const localFolder = db
+        .prepare('SELECT id, root_path FROM archive_catalog_local_creator_folders WHERE creator_id = 1')
+        .get() as { id: number; root_path: string };
+      const localFolderId = Number(localFolder.id);
+      const storedRoot = localFolder.root_path;
+
+      // 4a: Multi-active-copy Work MUST fail closed (never auto-promoted on reconcile or direct tryAttachUniqueUsablePost).
+      db.prepare("INSERT INTO archive_catalog_works (id, creator_id, display_title, title_policy) VALUES (901, 1, 'Multi Copy Runtime', 'auto')").run();
+      seedPostWithImage(db, 9001, 10, 'Alpha/MultiA', 90001);
+      seedPostWithImage(db, 9002, 10, 'Alpha/MultiB', 90002);
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works (id, local_creator_folder_id, work_id, identity_policy, post_id, relative_path, absolute_path, folder_name, image_count, total_bytes, match_status, is_active, scanned_at)
+         VALUES
+           (9101, ?, 901, 'auto', NULL, 'MultiA', ?, 'MultiA', 1, 100, 'matched', 1, ?),
+           (9102, ?, 901, 'auto', NULL, 'MultiB', ?, 'MultiB', 1, 100, 'matched', 1, ?)`
+      ).run(localFolderId, path.join(storedRoot, 'Alpha', 'MultiA'), NOW, localFolderId, path.join(storedRoot, 'Alpha', 'MultiB'), NOW);
+      expect(identity.tryAttachUniqueUsablePost(9101)).toBe(false);
+      expect(identity.tryAttachUniqueUsablePost(9102)).toBe(false);
+      expect(db.prepare('SELECT post_id, identity_policy FROM archive_catalog_local_works WHERE id IN (9101, 9102) ORDER BY id').all()).toEqual([
+        { post_id: null, identity_policy: 'auto' },
+        { post_id: null, identity_policy: 'auto' }
+      ]);
+
+      // 4b: Mixed-case competing Post on same volume ('Alpha/MixedCase' vs 'Alpha/Mixedcase') MUST fail closed!
+      db.prepare("INSERT INTO archive_catalog_works (id, creator_id, display_title, title_policy) VALUES (902, 1, 'Mixed Case', 'auto')").run();
+      seedPostWithImage(db, 9003, 10, 'Alpha/MixedCase', 90003);
+      seedPostWithImage(db, 9004, 10, 'Alpha/Mixedcase', 90004);
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works (id, local_creator_folder_id, work_id, identity_policy, post_id, relative_path, absolute_path, folder_name, image_count, total_bytes, match_status, is_active, scanned_at)
+         VALUES (9103, ?, 902, 'auto', NULL, 'MixedCase', ?, 'MixedCase', 1, 100, 'matched', 1, ?)`
+      ).run(localFolderId, path.join(storedRoot, 'Alpha', 'MixedCase'), NOW);
+      expect(identity.tryAttachUniqueUsablePost(9103)).toBe(false);
+      expect(db.prepare('SELECT post_id, identity_policy FROM archive_catalog_local_works WHERE id = 9103').get()).toEqual({
+        post_id: null,
+        identity_policy: 'auto'
+      });
+
+      // 4c: Active sibling local work in same creator folder resolving to same case-folded path MUST fail closed!
+      db.prepare("INSERT INTO archive_catalog_works (id, creator_id, display_title, title_policy) VALUES (903, 1, 'Sib Collision', 'auto')").run();
+      seedPostWithImage(db, 9005, 10, 'Alpha/SibWork', 90005);
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works (id, local_creator_folder_id, work_id, identity_policy, post_id, relative_path, absolute_path, folder_name, image_count, total_bytes, match_status, is_active, scanned_at)
+         VALUES
+           (9104, ?, 903, 'auto', NULL, 'SibWork', ?, 'SibWork', 1, 100, 'matched', 1, ?),
+           (9105, ?, NULL, 'auto', NULL, 'Alpha/SibWork', ?, 'SibWork', 1, 100, 'unmatched', 1, ?)`
+      ).run(localFolderId, path.join(storedRoot, 'Alpha', 'SibWork'), NOW, localFolderId, path.join(storedRoot, 'Alpha', 'SibWork'), NOW);
+      expect(identity.tryAttachUniqueUsablePost(9104)).toBe(false);
+      expect(db.prepare('SELECT post_id, identity_policy FROM archive_catalog_local_works WHERE id = 9104').get()).toEqual({
+        post_id: null,
+        identity_policy: 'auto'
+      });
+
+      // 4d: Case-insensitive creator-folder prefix ('alpha/PrefixedCase' on folder 'Alpha') resolves cleanly without duplicating prefix!
+      db.prepare("INSERT INTO archive_catalog_works (id, creator_id, display_title, title_policy) VALUES (904, 1, 'Prefixed Case', 'auto')").run();
+      seedPostWithImage(db, 9006, 10, 'Alpha/PrefixedCase', 90006);
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works (id, local_creator_folder_id, work_id, identity_policy, post_id, relative_path, absolute_path, folder_name, image_count, total_bytes, match_status, is_active, scanned_at)
+         VALUES (9106, ?, 904, 'auto', NULL, 'alpha/PrefixedCase', ?, 'PrefixedCase', 1, 100, 'matched', 1, ?)`
+      ).run(localFolderId, path.join(storedRoot, 'Alpha', 'PrefixedCase'), NOW);
+      expect(identity.tryAttachUniqueUsablePost(9106)).toBe(true);
+      expect(db.prepare('SELECT post_id, identity_policy FROM archive_catalog_local_works WHERE id = 9106').get()).toEqual({
+        post_id: 9006,
+        identity_policy: 'manual'
+      });
     } finally {
       db.close();
     }
@@ -896,6 +963,55 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
       state: 'completed',
       error: null
     });
+
+    // Part C: A failure during post-completion batch-state convergence MUST NOT downgrade the
+    // already-completed review session back to 'failed'.
+    await makeWorkDir('NO.004 ReviewFailSafe', { 'broken2.jpg': Buffer.alloc(0) });
+    const draftC = await web.preview({ creatorId, parent, directories: ['NO.004 ReviewFailSafe'] });
+    const keyC = draftC.items[0]!.key;
+    await web.execute(draftC.id, {
+      requestKey: randomUUID(),
+      confirmed: true,
+      acceptExistingVersion: true,
+      actions: [{ key: keyC, action: 'new', approvedAds: [], acceptSourceIds: [] }]
+    });
+    await web.waitForIdle();
+    expect(db.prepare('SELECT state FROM local_admission_web_batches WHERE id = ?').get(draftC.id)).toEqual({ state: 'needs_review' });
+
+    const preparedC = reviewService.create({
+      creatorId,
+      target: { kind: 'admission', planId: draftC.id, itemKey: keyC },
+      requestKey: randomUUID()
+    });
+    await reviewService.wait(preparedC.sessionId);
+    expect(reviewService.get(preparedC.sessionId).status).toBe('ready');
+
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    db.exec(`
+      CREATE TEMP TRIGGER fail_batch_converge
+      BEFORE UPDATE ON local_admission_web_batches
+      WHEN NEW.id = '${draftC.id}' AND NEW.state = 'completed'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated transient convergence failure');
+      END;
+    `);
+    try {
+      reviewService.execute(preparedC.sessionId, {
+        requestKey: randomUUID(),
+        confirmed: true,
+        quarantineConfirmed: true,
+        note: 'quarantine broken file 2',
+        choices: [{ relativePath: 'broken2.jpg', action: 'quarantine', reason: 'damaged' }]
+      });
+      await reviewService.wait(preparedC.sessionId);
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS temp.fail_batch_converge');
+    }
+    expect(reviewService.get(preparedC.sessionId).status).toBe('completed');
+    expect(errSpy).toHaveBeenCalled();
+    expect(db.prepare('SELECT manifest_json FROM archive_local_admission_items WHERE plan_id = ? AND item_key = ?').get(draftC.id, keyC)).toEqual({
+      manifest_json: '[]'
+    });
   }, 30_000);
 
   it('Target 4: scanRunRepository.pruneOldRuns and placeRepository.hasVisiblePlaces enforce all safety boundaries', async () => {
@@ -946,17 +1062,22 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
            VALUES (?, ?, ?, ?, 1, 0, 0, 0, 1)`
         ).run(id, NOW, id === 25 ? null : NOW, id === 25 ? 'running' : id === 3 ? 'failed' : 'completed');
       }
-      db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?), (?, ?)').run(
+      db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?), (?, ?), (?, ?)').run(
         `${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}3`,
         `${NOW}/${NOW}`,
         `${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}4`,
-        `${NOW}/${NOW}`
+        `${NOW}/${NOW}`,
+        'scanner.acknowledgedXscan.4',
+        'keep-unrelated'
       );
       db.exec('COMMIT');
     } catch (err) {
       if (db.isTransaction) db.exec('ROLLBACK');
       throw err;
     }
+
+    // NaN maxRetained falls back cleanly to default limit (200) instead of binding NULL/throwing.
+    expect(scanRunRepository.pruneOldRuns({ maxRetained: Number.NaN, db })).toBe(0);
 
     const pruned = scanRunRepository.pruneOldRuns({ maxRetained: 5, db });
     expect(pruned).toBeGreaterThan(10);
@@ -969,6 +1090,8 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
     expect(scanRunRepository.latestCompleted()?.id).toBe(24);
     expect(db.prepare('SELECT value FROM app_settings WHERE key = ?').get(`${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}3`)).toBeTruthy();
     expect(db.prepare('SELECT value FROM app_settings WHERE key = ?').get(`${SCAN_ACKNOWLEDGEMENT_SETTING_PREFIX}4`)).toBeUndefined();
+    // Unrelated key matching LIKE '_' wildcard MUST NEVER be deleted!
+    expect(db.prepare("SELECT value FROM app_settings WHERE key = 'scanner.acknowledgedXscan.4'").get()).toEqual({ value: 'keep-unrelated' });
   });
 
   it('Target 4C: pruneCompletedUpstreamUnpackProvenance strictly guards in-flight/unrecycled/pending-admission/replay-window records and prunes only aged overflow', () => {
@@ -1019,12 +1142,19 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
          VALUES ('plan-p', 'k-done', 'completed', '[]'), ('plan-p', 'k-indexed', 'indexed', '[]')`
       ).run();
 
-      // Protected jobs (ALL old = 90 days ago, MUST NEVER BE PRUNED):
+      // Protected jobs (MUST NEVER BE PRUNED, and MUST NOT consume maxRetainedCompleted budget):
       seedJob(1, 'unpacked', 'not_ready', oldDay(90));
       seedJob(2, 'failed', 'not_ready', oldDay(90));
       seedJob(3, 'ingested', 'pending', oldDay(90), 'plan-p:k-done');
-      seedJob(4, 'ingested', 'recycled', oldDay(90), 'plan-p:k-indexed'); // admission item NOT completed!
+      // Make protected job 4 NEWER (5d) than all genuinely completed jobs so we verify it does NOT steal a maxRetainedCompleted slot!
+      seedJob(4, 'ingested', 'recycled', oldDay(5), 'plan-p:k-indexed'); // admission item NOT completed!
       seedJob(5, 'ingested', 'recycled', oldDay(10), 'plan-p:k-done'); // inside 30-day replay window!
+
+      // Unrelated key matching LIKE '_' wildcard MUST NEVER be touched!
+      db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?)').run(
+        'upstreamXunpack.provenance.v1:999',
+        JSON.stringify(makeProvenance(999, { publishedAt: oldDay(100) }))
+      );
 
       // Eligible completed+recycled+admission-completed jobs older than 30 days (ids 10..14, 14 newest):
       seedJob(10, 'ingested', 'recycled', oldDay(80), 'plan-p:k-done');
@@ -1033,9 +1163,12 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
       seedJob(13, 'ingested', 'recycled', oldDay(50), 'plan-p:k-done');
       seedJob(14, 'ingested', 'recycled', oldDay(40), 'plan-p:k-done');
 
-      // maxRetainedCompleted = 2 (keeps newest 2 of completed+recycled: job 5 (10d) and job 14 (40d),
-      // plus protects job 4 (non-completed admission item), plus jobs 1/2/3 (non-terminal/unrecycled)).
-      // Eligible overflow older than 30d = jobs 10, 11, 12, 13 -> exact 4 pruned!
+      // NaN maxRetainedCompleted falls back safely to default (200) -> deletes 0.
+      expect(pruneCompletedUpstreamUnpackProvenance(db, { maxRetainedCompleted: Number.NaN, minAgeDays: 30, nowMs })).toBe(0);
+
+      // maxRetainedCompleted = 2 (keeps newest 2 genuinely completed+recycled: job 5 (10d) and job 14 (40d),
+      // while protected recent job 4 (5d, admission item still 'indexed') does NOT consume a slot,
+      // plus protects jobs 1/2/3). Eligible overflow older than 30d = jobs 10, 11, 12, 13 -> exact 4 pruned!
       const deleted = pruneCompletedUpstreamUnpackProvenance(db, {
         maxRetainedCompleted: 2,
         minAgeDays: 30,
@@ -1049,10 +1182,11 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
       for (const prunedId of [10, 11, 12, 13]) {
         expect(readUpstreamUnpackProvenance(db, prunedId), `job ${prunedId} must be pruned`).toBeNull();
       }
-      // Verify unrelated app_settings untouched and remaining key count exact
+      // Verify unrelated app_settings untouched and remaining exact-prefix key count exact
+      expect(db.prepare("SELECT value FROM app_settings WHERE key = 'upstreamXunpack.provenance.v1:999'").get()).toBeTruthy();
       const remainingKeys = db
-        .prepare('SELECT key FROM app_settings WHERE key LIKE ?')
-        .all(`${UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX}%`);
+        .prepare('SELECT key FROM app_settings WHERE substr(key, 1, length(?)) = ?')
+        .all(UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX, UPSTREAM_UNPACK_PROVENANCE_SETTING_PREFIX);
       expect(remainingKeys).toHaveLength(6);
     } finally {
       db.close();
