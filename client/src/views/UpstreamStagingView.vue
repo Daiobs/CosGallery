@@ -624,6 +624,7 @@ function formatRetryResultNotice(res: RetryUpstreamStagingTasksResult, releaseSt
   const skippedClaimed = res.skippedClaimedCount ?? 0;
   const skippedIntent = res.skippedUnresolvedIntentCount ?? 0;
   const skippedConflict = res.skippedConflictCount ?? 0;
+  const skippedPostStaging = res.skippedPostStagingCount ?? 0;
   const cancelledStale = res.cancelledStaleCount ?? 0;
 
   const skippedParts: string[] = [];
@@ -639,6 +640,9 @@ function formatRetryResultNotice(res: RetryUpstreamStagingTasksResult, releaseSt
   }
   if (skippedIntent > 0) {
     skippedParts.push(`保留 ${skippedIntent} 条含未决云端转存意图任务（未清除租约与外部转存证据）`);
+  }
+  if (skippedPostStaging > 0) {
+    skippedParts.push(`保留 ${skippedPostStaging} 条已转存或待人工复核任务（受保护未重置）`);
   }
   if (skippedConflict > 0) {
     skippedParts.push(`跳过 ${skippedConflict} 条已有活跃任务的冲突项`);

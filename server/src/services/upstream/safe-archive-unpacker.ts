@@ -61,8 +61,8 @@ import { UpstreamPasswordVault } from './upstream-password-vault.js';
 import { invalidateUpstreamRadarCache } from './upstream-radar-service.js';
 import {
   extractBoundedStagingArchiveOrder,
+  findManualUnpackBlockingStagingTask,
   hasValidStageableSourceOrder,
-  loadOccupiedStagingTasksByEntryId,
   loadOccupiedUnpackJobsByEntryId,
   matchBoundedStagingArchiveFilename
 } from './upstream-staging-occupancy.js';
@@ -2162,17 +2162,20 @@ export class SafeArchiveUnpacker {
     // while superseded historical rows without publishIntent never permanently poison newer runs.
     const existingJobsByPath = new Map<string, { id: number; status: UpstreamUnpackJobStatus; errorCode: string | null }>();
     const seenLatestByStagingTaskId = new Set<number>();
+    const seenLatestByEntryId = new Set<number>();
     const needsReviewPaths = new Set<string>();
     const needsReviewStagingTaskIds = new Set<number>();
+    const needsReviewEntryIds = new Set<number>();
     if (tableExists(this.db, 'upstream_unpack_jobs')) {
       const jobs = this.db
-        .prepare('SELECT id, source_archive_path, status, error_code, staging_task_id FROM upstream_unpack_jobs ORDER BY id DESC')
+        .prepare('SELECT id, source_archive_path, status, error_code, staging_task_id, entry_id FROM upstream_unpack_jobs ORDER BY id DESC')
         .all() as Array<{
         id: number;
         source_archive_path: string;
         status: UpstreamUnpackJobStatus;
         error_code: string | null;
         staging_task_id: number | null;
+        entry_id: number | null;
       }>;
       for (const job of jobs) {
         const key = this.foldPath(job.source_archive_path);
@@ -2185,16 +2188,27 @@ export class SafeArchiveUnpacker {
         if (isLatestForTask) {
           seenLatestByStagingTaskId.add(taskId);
         }
+        const rowEntryId = job.entry_id === null ? null : Number(job.entry_id);
+        const isLatestForEntry = rowEntryId !== null && !seenLatestByEntryId.has(rowEntryId);
+        if (isLatestForEntry) {
+          seenLatestByEntryId.add(rowEntryId);
+        }
         if (job.status === 'failed' && job.error_code === 'UNPACK_PUBLISH_NEEDS_REVIEW') {
-          const hasUnconvergedIntent =
-            (!isLatestForPath || (taskId !== null && !isLatestForTask))
-              ? Boolean(readUpstreamUnpackRuntimeProof(this.db, Number(job.id))?.publishIntent)
-              : false;
+          const needsIntentCheck =
+            !isLatestForPath ||
+            (taskId !== null && !isLatestForTask) ||
+            (rowEntryId !== null && !isLatestForEntry);
+          const hasUnconvergedIntent = needsIntentCheck
+            ? Boolean(readUpstreamUnpackRuntimeProof(this.db, Number(job.id))?.publishIntent)
+            : false;
           if (isLatestForPath || hasUnconvergedIntent) {
             needsReviewPaths.add(key);
           }
           if (taskId !== null && (isLatestForTask || hasUnconvergedIntent)) {
             needsReviewStagingTaskIds.add(taskId);
+          }
+          if (rowEntryId !== null && (isLatestForEntry || hasUnconvergedIntent)) {
+            needsReviewEntryIds.add(rowEntryId);
           }
         }
       }
@@ -2398,7 +2412,9 @@ export class SafeArchiveUnpacker {
         const alreadyProcessed = Boolean(
           existingJob && (existingJob.status === 'unpacked' || existingJob.status === 'ingested')
         );
-        const matchedTaskHasNeedsReview = item.matchedTasks.some((t) => needsReviewStagingTaskIds.has(Number(t.id)));
+        const matchedTaskHasNeedsReview = item.matchedTasks.some(
+          (t) => needsReviewStagingTaskIds.has(Number(t.id)) || needsReviewEntryIds.has(Number(t.entry_id))
+        );
         if (needsReviewPaths.has(item.foldedFullPath) || matchedTaskHasNeedsReview) {
           ignoredItems.push({ relativePath: item.relativePath, reason: 'publish_needs_review' });
           continue;
@@ -3011,12 +3027,13 @@ export class SafeArchiveUnpacker {
 
       // R78-05 defense-in-depth outside write tx: if this archive matches the task's exact expected filename
       // OR bounded symmetric fallback order, reject if sibling real archive files in the same directory
-      // also match the same task/order (e.g. both 007.7z and 7.zip coexist).
+      // also match the same task/order (e.g. both 007.7z and 7.zip coexist, or case-insensitive collisions).
       const normalizedExpected = taskRow.expected_remote_filename.trim().toLowerCase();
+      const validSourceOrder = hasValidStageableSourceOrder(sourceOrder) ? sourceOrder : null;
       const archiveMatchesTask =
         archiveName.trim().toLowerCase() === normalizedExpected ||
-        (hasValidStageableSourceOrder(sourceOrder) && matchBoundedStagingArchiveFilename(source, sourceOrder, archiveName));
-      if (archiveMatchesTask && hasValidStageableSourceOrder(sourceOrder)) {
+        (validSourceOrder !== null && matchBoundedStagingArchiveFilename(source, validSourceOrder, archiveName));
+      if (archiveMatchesTask) {
         const parentDir = path.dirname(resolvedArchive);
         const dirEntries = await fs.readdir(parentDir, { withFileTypes: true }).catch(() => []);
         const competingNames: string[] = [];
@@ -3025,7 +3042,7 @@ export class SafeArchiveUnpacker {
           const candidateName = dirEntry.name;
           const matchesCandidate =
             candidateName.trim().toLowerCase() === normalizedExpected ||
-            matchBoundedStagingArchiveFilename(source, sourceOrder, candidateName);
+            (validSourceOrder !== null && matchBoundedStagingArchiveFilename(source, validSourceOrder, candidateName));
           if (!matchesCandidate) continue;
           const candidatePath = path.join(parentDir, candidateName);
           const candidateStat = await fs.lstat(candidatePath).catch(() => null);
@@ -3303,11 +3320,19 @@ export class SafeArchiveUnpacker {
         }
       } else if (entryId !== null) {
         // R78-08 reverse guard (runs strictly AFTER UNPACK_PUBLISH_NEEDS_REVIEW check above):
-        // prevent manual unpack bound to an entryId from racing with an occupying staging task or active unpack job.
-        const occupiedStaging = loadOccupiedStagingTasksByEntryId(this.db, { entryIds: [entryId] }).get(entryId);
-        if (occupiedStaging) {
+        // Block manual unpack bound to entryId if there is an active staging task in a non-cancelled batch,
+        // or a failed task with unresolved external save intent / staged cloud evidence;
+        // ordinary clean converged `failed` staging tasks remain ALLOWED for manual fallback recovery.
+        const blockingStaging = findManualUnpackBlockingStagingTask(this.db, entryId);
+        if (blockingStaging) {
+          const reasonHint =
+            blockingStaging.reason === 'unresolved_save_intent'
+              ? `存在未决云端转存意图（批次 ${blockingStaging.batchId} · 状态 ${blockingStaging.status}）`
+              : blockingStaging.reason === 'already_staged'
+                ? `已存在云端转存完成记录（批次 ${blockingStaging.batchId} · 状态 ${blockingStaging.status}）`
+                : `已存在活跃暂存任务（批次 ${blockingStaging.batchId} · 状态 ${blockingStaging.status}）`;
           throw new SafeArchiveUnpackError(
-            `该上游条目已存在活跃暂存任务（批次 ${occupiedStaging.batchId} · 状态 ${occupiedStaging.status}），禁止通过手工解包重复绑定核销；请直接在批次队列解包，或先移出该暂存任务。`,
+            `该上游条目${reasonHint}，禁止通过手工解包重复绑定核销；请直接在批次队列处理，或先核对并移出该暂存任务。`,
             'ENTRY_ALREADY_IN_STAGING',
             409
           );

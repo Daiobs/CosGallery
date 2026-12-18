@@ -92,7 +92,7 @@
       <button
         type="button"
         class="btn-ghost px-2 py-0.5 text-xs font-semibold"
-        :disabled="busy || loading"
+        :disabled="loading"
         data-test="feed-refresh-retry-btn"
         @click="$emit('refresh')"
       >
@@ -115,7 +115,7 @@
       <button
         type="button"
         class="btn-primary text-xs"
-        :disabled="busy || loading"
+        :disabled="loading"
         data-test="feed-retry-btn"
         @click="$emit('refresh')"
       >
@@ -353,26 +353,31 @@
                     上游缺档占位
                   </span>
                   <span
-                    v-else-if="entry.stagingStatus"
+                    v-if="entry.stagingStatus"
                     class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-sky-700 dark:text-sky-300"
                   >
                     在途：{{ stagingStatusText(entry.stagingStatus) }}
                   </span>
                   <span
-                    v-else-if="isEntryUnpackOccupied(entry)"
-                    class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-emerald-700 dark:text-emerald-300"
+                    v-if="isEntryUnpackOccupied(entry)"
+                    class="rounded px-1.5 py-0.5 text-[0.68rem] font-semibold"
+                    :class="
+                      entry.unpackStatus === 'publish_needs_review'
+                        ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                        : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    "
                     :data-test="`feed-entry-unpack-badge-${entry.entryId}`"
                   >
                     {{ unpackStatusText(entry.unpackStatus!) }}
                   </span>
                   <span
-                    v-else-if="group.reliableHighWaterMark != null && entry.isHistorical"
+                    v-if="!isEntryPlaceholder(entry) && !entry.stagingStatus && !isEntryUnpackOccupied(entry) && group.reliableHighWaterMark != null && entry.isHistorical"
                     class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.68rem] text-amber-700 dark:text-amber-300"
                   >
                     历史旧账
                   </span>
                   <span
-                    v-else-if="group.reliableHighWaterMark != null"
+                    v-else-if="!isEntryPlaceholder(entry) && !entry.stagingStatus && !isEntryUnpackOccupied(entry) && group.reliableHighWaterMark != null"
                     class="rounded bg-red-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-red-700 dark:text-red-300"
                   >
                     真新更

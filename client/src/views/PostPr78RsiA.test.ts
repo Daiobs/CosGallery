@@ -928,4 +928,221 @@ describe('Post-PR78 RSI-A Client Hardening', () => {
     expect(wrapper.get('[data-test="entry-peer-match-badge-902"]').text()).toContain('ecytt');
     expect(wrapper.get('[data-test="entry-peer-match-badge-902"]').text()).not.toContain('已在  排批');
   });
+
+  it('[Round 2 · P1-1, P2-1, P2-2, P2-3, P2-6] isolates creators view under sourceMismatch, recovers ecytt->costuan(fail)->ecytt, allows same-creator detail refresh retry, prevents initial-load-failure no-domain false empty, keeps NO.000 selectable, and surfaces skippedPostStagingCount', async () => {
+    // --- 1. P2-2: Initial mount failure (hasLoadedOnce === false) MUST NOT show "尚未配置上游镜像域名" ---
+    apiMocks.fetchUpstreamSources.mockRejectedValueOnce(new Error('Initial API 503'));
+    apiMocks.fetchUpstreamOverview.mockRejectedValueOnce(new Error('Initial API 503'));
+    apiMocks.fetchUpstreamPendingFeed.mockRejectedValueOnce(new Error('Initial API 503'));
+    const { wrapper: initWrapper } = await mountRadar();
+    expect(initWrapper.find('[data-test="feed-error-state"]').exists()).toBe(true);
+    expect(initWrapper.find('[data-test="feed-empty-no-domain"]').exists()).toBe(false);
+    expect(initWrapper.find('[data-test="radar-error-retry-btn"]').exists()).toBe(true);
+
+    // Switching to creators view under initial mount failure MUST show creators-initial-error-state, NEVER empty-no-domain-card
+    await initWrapper.get('[data-test="radar-view-mode-creators"]').trigger('click');
+    await flushPromises();
+    expect(initWrapper.find('[data-test="creators-initial-error-state"]').exists()).toBe(true);
+    expect(initWrapper.find('[data-test="empty-no-domain-card"]').exists()).toBe(false);
+    expect(apiMocks.fetchCreatorReconciliation).not.toHaveBeenCalled();
+
+    // --- 2. P1-1: sourceMismatch isolates feed->creators switch, preserves error/retry across openConfigModal, and recovers ecytt->costuan(503)->ecytt ---
+    const srcEcytt = makeSource({ source: 'ecytt' });
+    const srcCostuan = makeSource({
+      source: 'costuan',
+      adapterKind: 'wordpress-b2',
+      displayName: 'Synth Costuan',
+      mirrorDomains: ['synth-costuan.example'],
+      activeDomain: 'synth-costuan.example'
+    });
+    const feedEcyttWithZero: UpstreamPendingFeedResult = {
+      creators: [
+        {
+          subscriptionId: 101,
+          creatorId: 1,
+          creatorName: 'SynthZeroOrder',
+          source: 'ecytt',
+          localWorkCount: 5,
+          lastModifiedGmt: '2026-12-19T00:00:00.000Z',
+          lastUpdateNote: null,
+          reliableHighWaterMark: null,
+          isUnbaselined: false,
+          totalNetMissing: 2,
+          unscheduledNetMissing: 2,
+          newNetMissingCount: 2,
+          historicalNetMissingCount: 0,
+          entries: [
+            {
+              entryId: 9100,
+              sourceOrder: 0,
+              sourceOrderLabel: 'NO.000',
+              cleanTitle: 'Prologue Zero Set',
+              mediaSummary: '10P',
+              declaredImages: 10,
+              declaredVideos: 0,
+              declaredBytes: 2048,
+              firstSeenAt: '2026-12-19T00:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            },
+            {
+              entryId: 9101,
+              sourceOrder: null,
+              sourceOrderLabel: null,
+              cleanTitle: 'Unnumbered Extra',
+              mediaSummary: '5P',
+              declaredImages: 5,
+              declaredVideos: 0,
+              declaredBytes: 1024,
+              firstSeenAt: '2026-12-19T00:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            }
+          ]
+        }
+      ],
+      totalCreators: 1,
+      totalEntries: 2,
+      totalNewEntries: 2,
+      totalPlaceholderEntries: 0
+    };
+
+    localStorage.removeItem('cosgallery:radar-view-mode');
+    apiMocks.fetchUpstreamSources.mockResolvedValue({ sources: [srcEcytt, srcCostuan] });
+    apiMocks.fetchUpstreamOverview.mockImplementation(async (src?: string) => {
+      if (src === 'costuan') throw new Error('Costuan 503 Switch Fail');
+      return { items: [makeOverviewItem({ subscriptionId: 101, source: 'ecytt', creatorId: 1, creatorName: 'SynthZeroOrder' })] };
+    });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue(feedEcyttWithZero);
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue(
+      makeRec({ creatorId: 1, creatorName: 'SynthZeroOrder', subscriptionId: 101 })
+    );
+    apiMocks.createOrAppendUpstreamStagingBatch.mockResolvedValue({
+      batch: { id: '2026-12-19-z0', maxCreators: 50 },
+      createdCount: 1,
+      creatorCount: 1,
+      skippedActiveCount: 0
+    });
+
+    const { wrapper } = await mountRadar();
+    // R78-06 NO.000 check: entry 9100 (sourceOrder === 0) MUST stay enabled & selectable while 9101 (null) is disabled!
+    const zeroCheck = wrapper.get('[data-test="feed-entry-check-9100"]').element as HTMLInputElement;
+    expect(zeroCheck.disabled).toBe(false);
+    expect((wrapper.get('[data-test="feed-entry-check-9101"]').element as HTMLInputElement).disabled).toBe(true);
+    await wrapper.get('[data-test="feed-entry-check-9100"]').setValue(true);
+    await wrapper.get('[data-test="cart-submit-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenCalledWith(
+      expect.objectContaining({ entryIds: [9100], source: 'ecytt' })
+    );
+
+    // Filter to ecytt first, then switch to costuan (503) -> sourceMismatch = true
+    await wrapper.get('[data-test="radar-source-filter-ecytt"]').trigger('click');
+    await flushPromises();
+    apiMocks.fetchCreatorReconciliation.mockClear();
+    await wrapper.get('[data-test="radar-source-filter-costuan"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="radar-error"]').text()).toContain('Costuan 503 Switch Fail');
+    expect(wrapper.find('[data-test="radar-error-retry-btn"]').exists()).toBe(true);
+
+    // P1-1: Switch feed -> creators while sourceMismatch is true:
+    // MUST NOT call fetchCreatorReconciliation, MUST NOT clear radar-error / retry button, MUST hide stale sidebar/detail!
+    await wrapper.get('[data-test="radar-view-mode-creators"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.fetchCreatorReconciliation).not.toHaveBeenCalled();
+    expect(wrapper.find('[data-test="radar-error"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="radar-error-retry-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="creators-stale-source-state"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="creators-stale-retry-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="subscribed-creator-list"]').exists()).toBe(false);
+
+    // P1-1: Opening config modal under sourceMismatch MUST NOT wipe radar-error / retry button!
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="toggle-config-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="radar-error"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="radar-error-retry-btn"]').exists()).toBe(true);
+
+    // Recover by switching back to ecytt (ecytt -> costuan fail -> ecytt)!
+    await wrapper.get('[data-test="radar-source-filter-ecytt"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="creators-stale-source-state"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="radar-error"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="subscribed-creator-list"]').exists()).toBe(true);
+    expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledTimes(1);
+
+    // --- 3. P2-1: Same-creator detail refresh failure shows inline banner + enabled retry while locking actions ---
+    apiMocks.fetchCreatorReconciliation.mockRejectedValueOnce(new Error('Same-creator refresh 502'));
+    await wrapper.get('[data-test="creator-row-1"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="detail-refresh-error-banner"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="detail-refresh-error-banner"]').text()).toContain('Same-creator refresh 502');
+    expect((wrapper.get('[data-test="sync-current-creator-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+    const detailRefreshRetryBtn = wrapper.get('[data-test="detail-refresh-retry-btn"]').element as HTMLButtonElement;
+    expect(detailRefreshRetryBtn.disabled).toBe(false);
+
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce(
+      makeRec({ creatorId: 1, creatorName: 'SynthZeroOrder', subscriptionId: 101 })
+    );
+    await wrapper.get('[data-test="detail-refresh-retry-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="detail-refresh-error-banner"]').exists()).toBe(false);
+    expect((wrapper.get('[data-test="sync-current-creator-btn"]').element as HTMLButtonElement).disabled).toBe(false);
+
+    // --- 4. P2-3: UpstreamStagingView surfaces skippedPostStagingCount in retry notice ---
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
+      batches: [
+        {
+          id: '2026-12-19-ps',
+          cloudRootPath: '我的网盘/cos待入库总汇',
+          topologyMode: 'batch_flat_source',
+          localUnpackInboxRoot: 'R:/inbox',
+          maxCreators: 50,
+          status: 'staging',
+          creatorCount: 1,
+          creators: [
+            {
+              creatorId: 1,
+              creatorName: 'SynthZeroOrder',
+              source: 'ecytt',
+              cloudTargetRelativeDir: '2026-12-19-ps/ecytt__SynthZeroOrder',
+              totalTasks: 1,
+              stagedOrBeyond: 0,
+              failedTasks: 1
+            }
+          ],
+          counts: {
+            total: 1,
+            pending: 0,
+            claimed: 0,
+            staged: 0,
+            downloaded: 0,
+            unpacking: 0,
+            unpacked: 0,
+            ingested: 0,
+            failed: 1,
+            cancelled: 0,
+            retryableFailed: 1
+          },
+          createdAt: '2026-12-19T00:00:00.000Z',
+          updatedAt: '2026-12-19T00:00:00.000Z'
+        }
+      ]
+    });
+    apiMocks.retryUpstreamStagingTasks.mockResolvedValue({
+      retriedCount: 0,
+      skippedPostStagingCount: 2,
+      skippedPostStagingTaskIds: [951, 952]
+    });
+    const { wrapper: stagingWrapper } = await mountStaging();
+    await stagingWrapper.get('[data-test="retry-batch-2026-12-19-ps"]').trigger('click');
+    await flushPromises();
+    expect(stagingWrapper.get('[data-test="staging-drawer-notice"]').text()).toContain(
+      '保留 2 条已转存或待人工复核任务'
+    );
+  });
 });

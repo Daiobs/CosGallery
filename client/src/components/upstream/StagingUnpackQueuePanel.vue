@@ -371,6 +371,7 @@ import {
   formatArchiveBytes,
   formatJobFailureReason,
   formatManualEntryOption,
+  isEntryUnpackOccupied,
   type LiveManualArchiveItem,
   type LiveStagingArchiveItem
 } from '../../utils/upstream-radar-formatters';
@@ -580,7 +581,7 @@ async function loadManualCandidatesAndAutoSelect(item: ScannedManualArchiveItem)
   if (
     !candidate ||
     candidate.stagingStatus ||
-    (candidate.unpackStatus && candidate.unpackStatus !== 'ingested') ||
+    isEntryUnpackOccupied(candidate) ||
     candidate.orderCollision
   ) {
     return;

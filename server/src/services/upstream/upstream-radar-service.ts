@@ -1894,13 +1894,16 @@ export class UpstreamRadarService {
     return { boundCount: subscriptionIds.length, subscriptionIds };
   }
 
-  private deleteSubscriptionInTx(existing: {
-    id: number;
-    creator_id: number;
-    source: string;
-    source_collection_id: string;
-    wp_post_id: number;
-  }): boolean {
+  private deleteSubscriptionInTx(
+    existing: {
+      id: number;
+      creator_id: number;
+      source: string;
+      source_collection_id: string;
+      wp_post_id: number;
+    },
+    options: { deferBatchRefreshTo?: Set<string> } = {}
+  ): boolean {
     const affectedBatchIds = new Set<string>();
     const now = new Date().toISOString();
     if (tableExists(this.db, 'upstream_staging_tasks')) {
@@ -1978,8 +1981,14 @@ export class UpstreamRadarService {
     let cleanedEmptyCollection = false;
     this.db.prepare('DELETE FROM upstream_subscriptions WHERE id=?').run(existing.id);
 
-    for (const batchId of affectedBatchIds) {
-      refreshUpstreamStagingBatchStatusInTx(this.db, batchId, now);
+    if (options.deferBatchRefreshTo) {
+      for (const batchId of affectedBatchIds) {
+        options.deferBatchRefreshTo.add(batchId);
+      }
+    } else {
+      for (const batchId of affectedBatchIds) {
+        refreshUpstreamStagingBatchStatusInTx(this.db, batchId, now);
+      }
     }
 
     // P1 Red-Team Fix: If this subscription had never materialized any authoritative
@@ -2078,10 +2087,17 @@ export class UpstreamRadarService {
         }
       }
 
+      const deferredBatchIds = new Set<string>();
       for (const row of matchedRows) {
-        const cleaned = this.deleteSubscriptionInTx(row);
+        const cleaned = this.deleteSubscriptionInTx(row, { deferBatchRefreshTo: deferredBatchIds });
         deletedCount += 1;
         if (cleaned) cleanedEmptyCollectionCount += 1;
+      }
+      if (deferredBatchIds.size > 0) {
+        const batchRefreshNow = new Date().toISOString();
+        for (const batchId of deferredBatchIds) {
+          refreshUpstreamStagingBatchStatusInTx(this.db, batchId, batchRefreshNow);
+        }
       }
     });
 

@@ -23,6 +23,7 @@ import {
 } from './upstream-radar-service.js';
 import {
   hasSaveIntentMetadata,
+  hasUnresolvedPublishNeedsReviewForStagingTask,
   hasUnresolvedSaveIntent,
   hasValidStageableSourceOrder,
   loadOccupiedStagingTasksByEntryId,
@@ -819,7 +820,10 @@ export class UpstreamStagingService {
    *  (c) entry lacks a valid stageable numeric source_order (legacy unnumbered task), or
    *  (d) entry is already authoritatively fulfilled in archive_catalog_source_works.
    */
-  private findStaleTaskReasonsInTx(taskIds: readonly number[]): Map<number, string> {
+  private findStaleTaskReasonsInTx(
+    taskIds: readonly number[],
+    options: { includeOccupiedUnpack?: boolean } = {}
+  ): Map<number, string> {
     const reasons = new Map<number, string>();
     const uniqueTaskIds = [...new Set(taskIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
     if (uniqueTaskIds.length === 0) return reasons;
@@ -883,6 +887,14 @@ export class UpstreamStagingService {
         creator_active: number | null;
       }>;
 
+      const occupiedUnpackByEntry = options.includeOccupiedUnpack
+        ? loadOccupiedUnpackJobsByEntryId(this.db, {
+            entryIds: rows
+              .map((r) => (r.found_entry_id == null ? null : Number(r.found_entry_id)))
+              .filter((id): id is number => id !== null)
+          })
+        : null;
+
       for (const row of rows) {
         const taskId = Number(row.task_id);
         if (
@@ -922,7 +934,15 @@ export class UpstreamStagingService {
           const isFulfilled = Boolean(fulfilledStmt.get(checkSource, checkCollectionId, row.entry_key));
           if (isFulfilled) {
             reasons.set(taskId, 'STALE_ENTRY_FULFILLED: 条目已有权威本地满足记录，自动取消待转存任务');
+            continue;
           }
+        }
+
+        if (occupiedUnpackByEntry?.has(Number(row.found_entry_id))) {
+          reasons.set(
+            taskId,
+            'STALE_ENTRY_LOCAL_UNPACK_OCCUPIED: 条目已存在进行中、待入库或待人工复核的本地解包任务，自动取消重复待转存任务'
+          );
         }
       }
     }
@@ -1121,7 +1141,10 @@ export class UpstreamStagingService {
 
         if (taskRows.length === 0) return null;
 
-        const staleReasons = this.findStaleTaskReasonsInTx(taskRows.map((row) => Number(row.id)));
+        const staleReasons = this.findStaleTaskReasonsInTx(
+          taskRows.map((row) => Number(row.id)),
+          { includeOccupiedUnpack: true }
+        );
         const healthyRows: typeof taskRows = [];
         let cancelledInIteration = 0;
 
@@ -2553,17 +2576,6 @@ export class UpstreamStagingService {
       const skippedUnpackedTaskIds: number[] = [];
       const skippedIngestedTaskIds: number[] = [];
       const skippedNeedsReviewTaskIds: number[] = [];
-      const hasUnpackJobsTable = tableExists(this.db, 'upstream_unpack_jobs');
-      const checkUnpackNeedsReviewStmt = hasUnpackJobsTable
-        ? this.db.prepare(
-            `SELECT 1 FROM upstream_unpack_jobs j
-             WHERE j.staging_task_id = ?
-               AND j.status = 'failed'
-               AND j.error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW'
-               AND j.id = (SELECT MAX(j2.id) FROM upstream_unpack_jobs j2 WHERE j2.staging_task_id = ?)
-             LIMIT 1`
-          )
-        : null;
 
       const cancelNotStagedStmt = this.db.prepare(
         `UPDATE upstream_staging_tasks
@@ -2610,7 +2622,7 @@ export class UpstreamStagingService {
         }
         // E02 + M-05: Never cancel tasks linked to an unresolved UNPACK_PUBLISH_NEEDS_REVIEW unpack job
         // or wipe their claimed_by/intent_token/staged_at transfer audit evidence.
-        if (row.status === 'failed' && Boolean(checkUnpackNeedsReviewStmt?.get(taskId, taskId))) {
+        if (row.status === 'failed' && hasUnresolvedPublishNeedsReviewForStagingTask(this.db, taskId)) {
           skippedNeedsReviewTaskIds.push(taskId);
           continue;
         }
@@ -2701,8 +2713,8 @@ export class UpstreamStagingService {
         staged_at: string | null;
       };
 
-      const statusFilterSql = includeFailed ? "status IN ('failed', 'claimed')" : "status = 'claimed'";
-      const batchFilterSql = input.batchId ? ' AND batch_id = ?' : '';
+      const statusFilterSql = includeFailed ? "t.status IN ('failed', 'claimed')" : "t.status = 'claimed'";
+      const batchFilterSql = input.batchId ? ' AND t.batch_id = ?' : '';
       const batchFilterParams = input.batchId ? [input.batchId] : [];
 
       const rows: RetryCandidateRow[] = [];
@@ -2712,10 +2724,14 @@ export class UpstreamStagingService {
           const ph = chunk.map(() => '?').join(',');
           const chunkRows = this.db
             .prepare(
-              `SELECT id, batch_id, entry_id, status, claimed_by, claimed_at, intent_token, intent_at, staged_at
-               FROM upstream_staging_tasks
-               WHERE id IN (${ph}) AND ${statusFilterSql}${batchFilterSql}
-               ORDER BY id ASC`
+              `SELECT t.id, t.batch_id, t.entry_id, t.status, t.claimed_by, t.claimed_at,
+                      t.intent_token, t.intent_at, t.staged_at
+               FROM upstream_staging_tasks t
+               JOIN upstream_staging_batches b ON b.id = t.batch_id
+               WHERE t.id IN (${ph})
+                 AND b.status NOT IN ('cancelled', 'completed')
+                 AND ${statusFilterSql}${batchFilterSql}
+               ORDER BY t.id ASC`
             )
             .all(...chunk, ...batchFilterParams) as RetryCandidateRow[];
           rows.push(...chunkRows);
@@ -2724,10 +2740,14 @@ export class UpstreamStagingService {
       } else {
         const batchRows = this.db
           .prepare(
-            `SELECT id, batch_id, entry_id, status, claimed_by, claimed_at, intent_token, intent_at, staged_at
-             FROM upstream_staging_tasks
-             WHERE batch_id = ? AND ${statusFilterSql}
-             ORDER BY id ASC`
+            `SELECT t.id, t.batch_id, t.entry_id, t.status, t.claimed_by, t.claimed_at,
+                    t.intent_token, t.intent_at, t.staged_at
+             FROM upstream_staging_tasks t
+             JOIN upstream_staging_batches b ON b.id = t.batch_id
+             WHERE t.batch_id = ?
+               AND b.status NOT IN ('cancelled', 'completed')
+               AND ${statusFilterSql}
+             ORDER BY t.id ASC`
           )
           .all(input.batchId!) as RetryCandidateRow[];
         rows.push(...batchRows);
@@ -2743,23 +2763,18 @@ export class UpstreamStagingService {
       const cancelledStaleTaskIds: number[] = [];
       const reopenedBatchIds = new Set<string>();
       const staleCancelledBatchIds = new Set<string>();
-      const hasUnpackJobsTable = tableExists(this.db, 'upstream_unpack_jobs');
-      const checkUnpackNeedsReviewStmt = hasUnpackJobsTable
-        ? this.db.prepare(
-            `SELECT 1 FROM upstream_unpack_jobs j
-             WHERE j.staging_task_id = ?
-               AND j.status = 'failed'
-               AND j.error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW'
-               AND j.id = (SELECT MAX(j2.id) FROM upstream_unpack_jobs j2 WHERE j2.staging_task_id = ?)
-             LIMIT 1`
-          )
-        : null;
 
       // R78-07a + R78-08: Precompute staleness and local unpack occupancy inside tx.
       const staleReasons = this.findStaleTaskReasonsInTx(rows.map((r) => Number(r.id)));
       const occupiedUnpackByEntry = loadOccupiedUnpackJobsByEntryId(this.db, {
         entryIds: rows.map((r) => Number(r.entry_id))
       });
+      const conflictActiveTaskStmt = this.db.prepare(
+        `SELECT id FROM upstream_staging_tasks
+         WHERE entry_id = ? AND id <> ?
+           AND status IN ('pending','claimed','staged','downloaded','unpacking','unpacked')
+         LIMIT 1`
+      );
 
       const retryCleanFailedStmt = this.db.prepare(
         `UPDATE upstream_staging_tasks
@@ -2802,6 +2817,11 @@ export class UpstreamStagingService {
             cancelledStaleTaskIds.push(taskId);
             continue;
           }
+          const conflicting = conflictActiveTaskStmt.get(row.entry_id, taskId) as { id: number } | undefined;
+          if (conflicting || occupiedUnpackByEntry.has(Number(row.entry_id))) {
+            skippedConflictTaskIds.push(taskId);
+            continue;
+          }
           // Release truly expired claim with NO save intent; attempt_count remains monotonic so
           // stale receipts from the prior leaseholder are rejected with LEASE_MISMATCH / ATTEMPT_MISMATCH.
           releaseExpiredClaimStmt.run(now, taskId);
@@ -2816,7 +2836,7 @@ export class UpstreamStagingService {
           // G03 + M-05: Never reset or auto-cancel already-staged tasks (staged_at IS NOT NULL) or tasks linked to an
           // unresolved UNPACK_PUBLISH_NEEDS_REVIEW unpack job (preserving last_error & external audit evidence).
           const alreadyStaged = typeof row.staged_at === 'string' && row.staged_at.trim().length > 0;
-          const hasNeedsReviewUnpack = Boolean(checkUnpackNeedsReviewStmt?.get(taskId, taskId));
+          const hasNeedsReviewUnpack = hasUnresolvedPublishNeedsReviewForStagingTask(this.db, taskId);
           if (alreadyStaged || hasNeedsReviewUnpack) {
             skippedPostStagingTaskIds.push(taskId);
             continue;
@@ -2829,14 +2849,7 @@ export class UpstreamStagingService {
             cancelledStaleTaskIds.push(taskId);
             continue;
           }
-          const conflicting = this.db
-            .prepare(
-              `SELECT id FROM upstream_staging_tasks
-               WHERE entry_id = ? AND id <> ?
-                 AND status IN ('pending','claimed','staged','downloaded','unpacking','unpacked')
-               LIMIT 1`
-            )
-            .get(row.entry_id, taskId) as { id: number } | undefined;
+          const conflicting = conflictActiveTaskStmt.get(row.entry_id, taskId) as { id: number } | undefined;
           if (conflicting || occupiedUnpackByEntry.has(Number(row.entry_id))) {
             skippedConflictTaskIds.push(taskId);
             continue;
@@ -2849,13 +2862,13 @@ export class UpstreamStagingService {
         }
       }
 
-      // Only reopen closed batches when tasks were genuinely retried back to 'pending';
-      // batches where stale tasks were auto-cancelled only refresh status and NEVER reopen.
+      // Only transition non-terminal 'staged' batches back to 'open' when tasks were genuinely retried to 'pending';
+      // terminal 'completed' and 'cancelled' batches are NEVER reopened.
       for (const batchId of reopenedBatchIds) {
         this.db
           .prepare(
             `UPDATE upstream_staging_batches
-             SET status = CASE WHEN status IN ('cancelled','staged','completed') THEN 'open' ELSE status END,
+             SET status = CASE WHEN status = 'staged' THEN 'open' ELSE status END,
                  updated_at = ?
              WHERE id = ?`
           )

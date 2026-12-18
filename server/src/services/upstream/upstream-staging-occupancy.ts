@@ -151,6 +151,96 @@ export function loadOccupiedStagingTasksByEntryId(
   return map;
 }
 
+export interface ManualUnpackBlockingStagingTask {
+  taskId: number;
+  entryId: number;
+  batchId: string;
+  status: UpstreamStagingTaskStatus;
+  reason: 'active' | 'unresolved_save_intent' | 'already_staged';
+}
+
+/**
+ * Checks whether binding a manual local unpack (`mode: 'manual'`) to `entryId` must be blocked
+ * by an existing staging task:
+ * 1. Any non-cancelled batch task in an active status (`pending`/`claimed`/`staged`/`downloaded`/`unpacking`/`unpacked`), OR
+ * 2. Any `failed` task (in ANY batch, including closed batches) still holding unresolved external save intent
+ *    (`hasUnresolvedSaveIntent`) or already-staged cloud evidence (`staged_at IS NOT NULL`).
+ *
+ * Ordinary clean converged `failed` tasks (no unresolved save intent and no `staged_at`) and `cancelled` tasks
+ * are explicitly ALLOWED so users can recover cloud transfer failures via manual download & unpack.
+ */
+export function findManualUnpackBlockingStagingTask(
+  db: DatabaseSync,
+  entryId: number
+): ManualUnpackBlockingStagingTask | null {
+  if (!tableExists(db, 'upstream_staging_tasks') || !tableExists(db, 'upstream_staging_batches')) {
+    return null;
+  }
+  const activeStatusSql = ACTIVE_UNIQUE_STAGING_TASK_STATUSES.map((s) => `'${s}'`).join(', ');
+  const activeRow = db
+    .prepare(
+      `SELECT t.id, t.entry_id, t.batch_id, t.status
+       FROM upstream_staging_tasks t
+       JOIN upstream_staging_batches b ON b.id = t.batch_id
+       WHERE t.entry_id = ?
+         AND b.status != 'cancelled'
+         AND t.status IN (${activeStatusSql})
+       ORDER BY t.id DESC
+       LIMIT 1`
+    )
+    .get(entryId) as { id: number; entry_id: number; batch_id: string; status: UpstreamStagingTaskStatus } | undefined;
+  if (activeRow) {
+    return {
+      taskId: Number(activeRow.id),
+      entryId: Number(activeRow.entry_id),
+      batchId: activeRow.batch_id,
+      status: activeRow.status,
+      reason: 'active'
+    };
+  }
+
+  const failedRows = db
+    .prepare(
+      `SELECT id, entry_id, batch_id, status, intent_token, intent_at, staged_at
+       FROM upstream_staging_tasks
+       WHERE entry_id = ?
+         AND status = 'failed'
+       ORDER BY id DESC`
+    )
+    .all(entryId) as Array<{
+    id: number;
+    entry_id: number;
+    batch_id: string;
+    status: UpstreamStagingTaskStatus;
+    intent_token: string | null;
+    intent_at: string | null;
+    staged_at: string | null;
+  }>;
+
+  for (const row of failedRows) {
+    if (hasUnresolvedSaveIntent(row)) {
+      return {
+        taskId: Number(row.id),
+        entryId: Number(row.entry_id),
+        batchId: row.batch_id,
+        status: row.status,
+        reason: 'unresolved_save_intent'
+      };
+    }
+    if (typeof row.staged_at === 'string' && row.staged_at.trim().length > 0) {
+      return {
+        taskId: Number(row.id),
+        entryId: Number(row.entry_id),
+        batchId: row.batch_id,
+        status: row.status,
+        reason: 'already_staged'
+      };
+    }
+  }
+
+  return null;
+}
+
 export function hasSaveIntentMetadata(row: { intent_token: string | null; intent_at: string | null }): boolean {
   return Boolean(
     (typeof row.intent_token === 'string' && row.intent_token.trim().length > 0) ||
@@ -187,6 +277,29 @@ export function hasLiveUnpackPublishIntent(db: DatabaseSync, jobId: number): boo
   } catch {
     return false;
   }
+}
+
+/**
+ * Checks whether a staging task has an unresolved `UNPACK_PUBLISH_NEEDS_REVIEW` unpack job:
+ * either its latest unpack job failed with `UNPACK_PUBLISH_NEEDS_REVIEW`, or any historical
+ * `UNPACK_PUBLISH_NEEDS_REVIEW` unpack job for this task still holds a live `publishIntent`.
+ */
+export function hasUnresolvedPublishNeedsReviewForStagingTask(db: DatabaseSync, stagingTaskId: number): boolean {
+  if (!tableExists(db, 'upstream_unpack_jobs')) return false;
+  const rows = db
+    .prepare(
+      `SELECT id, status, error_code
+       FROM upstream_unpack_jobs
+       WHERE staging_task_id = ?
+       ORDER BY id DESC`
+    )
+    .all(stagingTaskId) as Array<{ id: number; status: string; error_code: string | null }>;
+  return rows.some(
+    (row, idx) =>
+      row.status === 'failed' &&
+      row.error_code === 'UNPACK_PUBLISH_NEEDS_REVIEW' &&
+      (idx === 0 || hasLiveUnpackPublishIntent(db, Number(row.id)))
+  );
 }
 
 export type OccupiedUnpackJobStatus = 'queued' | 'unpacking' | 'unpacked' | 'publish_needs_review';
@@ -248,20 +361,33 @@ export function loadOccupiedUnpackJobsByEntryId(
   } else if (options.subscriptionIds !== undefined) {
     if (options.subscriptionIds.length === 0) return map;
     const uniqueSubIds = [...new Set(options.subscriptionIds)];
-    for (const chunk of chunkArray(uniqueSubIds, SQLITE_IN_CHUNK_SIZE)) {
+    const hasEntriesTable = tableExists(db, 'upstream_catalog_entries');
+    // Halve chunk size when binding two `IN (...)` clauses so total SQLite bind params stay <= SQLITE_IN_CHUNK_SIZE.
+    const chunkSize = hasEntriesTable ? Math.max(1, Math.floor(SQLITE_IN_CHUNK_SIZE / 2)) : SQLITE_IN_CHUNK_SIZE;
+    for (const chunk of chunkArray(uniqueSubIds, chunkSize)) {
       const ph = chunk.map(() => '?').join(',');
-      const rows = db
-        .prepare(
-          `SELECT id, entry_id, subscription_id, staging_task_id, status, error_code
-           FROM upstream_unpack_jobs
-           WHERE entry_id IS NOT NULL
-             AND (
-               subscription_id IN (${ph})
-               OR entry_id IN (SELECT id FROM upstream_catalog_entries WHERE subscription_id IN (${ph}))
-             )
-           ORDER BY id DESC`
-        )
-        .all(...chunk, ...chunk) as RawUnpackRow[];
+      const rows = hasEntriesTable
+        ? (db
+            .prepare(
+              `SELECT id, entry_id, subscription_id, staging_task_id, status, error_code
+               FROM upstream_unpack_jobs
+               WHERE entry_id IS NOT NULL
+                 AND (
+                   subscription_id IN (${ph})
+                   OR entry_id IN (SELECT id FROM upstream_catalog_entries WHERE subscription_id IN (${ph}))
+                 )
+               ORDER BY id DESC`
+            )
+            .all(...chunk, ...chunk) as RawUnpackRow[])
+        : (db
+            .prepare(
+              `SELECT id, entry_id, subscription_id, staging_task_id, status, error_code
+               FROM upstream_unpack_jobs
+               WHERE entry_id IS NOT NULL
+                 AND subscription_id IN (${ph})
+               ORDER BY id DESC`
+            )
+            .all(...chunk) as RawUnpackRow[]);
       allRows.push(...rows);
     }
     allRows.sort((a, b) => Number(b.id) - Number(a.id));
@@ -348,15 +474,18 @@ export function countStandaloneManualUnpackPipeline(db: DatabaseSync): {
   if (!tableExists(db, 'upstream_unpack_jobs')) {
     return { inFlightCount: 0, failedReviewCount: 0 };
   }
+  // Scan ALL unpack jobs in descending ID order BEFORE filtering `staging_task_id IS NULL` so that
+  // a newer staging-linked unpack job properly supersedes an older manual UNPACK_PUBLISH_NEEDS_REVIEW
+  // on the same entry_id / path instead of leaving Tab 2 inflated forever.
   const rows = db
     .prepare(
-      `SELECT id, entry_id, source_archive_path, status, error_code
+      `SELECT id, staging_task_id, entry_id, source_archive_path, status, error_code
        FROM upstream_unpack_jobs
-       WHERE staging_task_id IS NULL
        ORDER BY id DESC`
     )
     .all() as Array<{
     id: number;
+    staging_task_id: number | null;
     entry_id: number | null;
     source_archive_path: string;
     status: string;
@@ -379,6 +508,10 @@ export function countStandaloneManualUnpackPipeline(db: DatabaseSync): {
     if (entryId !== null) seenEntry.add(entryId);
     const isLatestForPath = !seenPath.has(foldedPath);
     seenPath.add(foldedPath);
+
+    if (row.staging_task_id != null) {
+      continue;
+    }
 
     if (row.status === 'queued' || row.status === 'unpacking') {
       inFlightCount += 1;
@@ -507,7 +640,7 @@ export function refreshUpstreamStagingBatchStatusInTx(db: DatabaseSync, batchId:
   const batch = db
     .prepare('SELECT status FROM upstream_staging_batches WHERE id=?')
     .get(batchId) as { status: UpstreamBatchStatus } | undefined;
-  if (!batch || batch.status === 'cancelled') return;
+  if (!batch || batch.status === 'cancelled' || batch.status === 'completed') return;
 
   const counts = db
     .prepare(
@@ -542,8 +675,7 @@ export function refreshUpstreamStagingBatchStatusInTx(db: DatabaseSync, batchId:
 
   let nextStatus: UpstreamBatchStatus = batch.status;
   if (nonCancelled === 0) {
-    // Preserve already-completed batches if terminal ingested rows were later cascade-deleted on unsubscribe.
-    nextStatus = batch.status === 'completed' ? 'completed' : 'cancelled';
+    nextStatus = 'cancelled';
   } else if (ingested === nonCancelled) {
     nextStatus = 'completed';
   } else if (pending === 0 && claimed === 0 && failed === 0 && staged === 0 && localProgress > 0) {
@@ -582,15 +714,6 @@ export function cancelObsoletePreStagingTasksForEntriesInTx(
   }
 
   const uniqueIds = [...new Set(entryIds)];
-  const hasUnpackTable = tableExists(db, 'upstream_unpack_jobs');
-  const checkNeedsReviewStmt = hasUnpackTable
-    ? db.prepare(
-        `SELECT id, status, error_code
-         FROM upstream_unpack_jobs
-         WHERE staging_task_id = ?
-         ORDER BY id DESC`
-      )
-    : null;
   const cancelStmt = db.prepare(
     `UPDATE upstream_staging_tasks
      SET status = 'cancelled',
@@ -631,19 +754,8 @@ export function cancelObsoletePreStagingTasksForEntriesInTx(
       if (hasUnresolvedSaveIntent(row)) continue;
       if (typeof row.staged_at === 'string' && row.staged_at.trim().length > 0) continue;
 
-      if (row.status === 'failed' && checkNeedsReviewStmt) {
-        const unpackRows = checkNeedsReviewStmt.all(taskId) as Array<{
-          id: number;
-          status: string;
-          error_code: string | null;
-        }>;
-        const hasUnresolvedReview = unpackRows.some(
-          (u, idx) =>
-            u.status === 'failed' &&
-            u.error_code === 'UNPACK_PUBLISH_NEEDS_REVIEW' &&
-            (idx === 0 || hasLiveUnpackPublishIntent(db, Number(u.id)))
-        );
-        if (hasUnresolvedReview) continue;
+      if (row.status === 'failed' && hasUnresolvedPublishNeedsReviewForStagingTask(db, taskId)) {
+        continue;
       }
 
       cancelStmt.run(reason, now, now, taskId);

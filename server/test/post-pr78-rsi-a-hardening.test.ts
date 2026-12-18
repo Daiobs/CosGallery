@@ -42,6 +42,8 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
   let volumeRegistryService: typeof import('../src/services/volume-registry-service.js')['volumeRegistryService'];
   let extractBoundedStagingArchiveOrder: typeof import('../src/services/upstream/upstream-staging-occupancy.js')['extractBoundedStagingArchiveOrder'];
   let matchBoundedStagingArchiveFilename: typeof import('../src/services/upstream/upstream-staging-occupancy.js')['matchBoundedStagingArchiveFilename'];
+  let countStandaloneManualUnpackPipeline: typeof import('../src/services/upstream/upstream-staging-occupancy.js')['countStandaloneManualUnpackPipeline'];
+  let refreshUpstreamStagingBatchStatusInTx: typeof import('../src/services/upstream/upstream-staging-occupancy.js')['refreshUpstreamStagingBatchStatusInTx'];
 
   beforeAll(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-post-pr78-rsi-a-'));
@@ -82,9 +84,12 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
     ({ UpstreamPasswordVault } = await import('../src/services/upstream/upstream-password-vault.js'));
     ({ computeCanonicalRootKey } = await import('../src/db/storage-volume-bootstrap.js'));
     ({ volumeRegistryService } = await import('../src/services/volume-registry-service.js'));
-    ({ extractBoundedStagingArchiveOrder, matchBoundedStagingArchiveFilename } = await import(
-      '../src/services/upstream/upstream-staging-occupancy.js'
-    ));
+    ({
+      extractBoundedStagingArchiveOrder,
+      matchBoundedStagingArchiveFilename,
+      countStandaloneManualUnpackPipeline,
+      refreshUpstreamStagingBatchStatusInTx
+    } = await import('../src/services/upstream/upstream-staging-occupancy.js'));
   }, 30_000);
 
   afterAll(async () => {
@@ -137,7 +142,10 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
         DELETE FROM images;
         DELETE FROM folders;
         DELETE FROM scan_runs;
-        DELETE FROM app_settings WHERE key LIKE 'upstream_unpack.provenance.v1:%' OR key LIKE 'upstream_unpack.runtime_proof.v1:%';
+        DELETE FROM app_settings
+        WHERE key LIKE 'upstream_unpack.provenance.v1:%'
+           OR key LIKE 'upstream_unpack.runtime_proof.v1:%'
+           OR key LIKE 'library.%';
       `);
     } finally {
       db.exec('PRAGMA foreign_keys = ON;');
@@ -147,7 +155,9 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
     const now = new Date().toISOString();
     db.prepare(
       `UPDATE storage_volumes
-       SET root_path = ?, canonical_root_key = ?, identity_meta_json = NULL, is_enabled = 1, is_writable = 1, access_mode = 'read_write', updated_at = ?
+       SET root_path = ?, canonical_root_key = ?, identity_meta_json = NULL,
+           last_verified_at = NULL, last_seen_online_at = NULL,
+           is_enabled = 1, is_writable = 1, access_mode = 'read_write', updated_at = ?
        WHERE id = 1`
     ).run(galleryRoot, computeCanonicalRootKey(galleryRoot), now);
     volumeRegistryService.resetForTest(db);
@@ -774,7 +784,8 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
     expect(b1After.status).toBe('cancelled');
     expect(b1After.counts.cancelled).toBe(3);
 
-    // retryTasks: clean failed stale task gets auto-cancelled without reopening closed batch; M-05 intent task stays protected!
+    // retryTasks on non-terminal 'staged' batch: clean failed stale task gets auto-cancelled without reopening,
+    // while M-05 unresolved save-intent task stays protected!
     const { creatorId: cRetry } = seedCreator('SynthRetryStale', { withOwnedWork: true });
     const subRetry = seedSubscription({
       creatorId: cRetry,
@@ -782,7 +793,8 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
       wpPostId: 9403,
       entries: [
         { entryKey: 'ord:301', sourceOrder: 301, cleanTitle: 'Stale Clean Failed' },
-        { entryKey: 'ord:302', sourceOrder: 302, cleanTitle: 'Stale With Unresolved Intent' }
+        { entryKey: 'ord:302', sourceOrder: 302, cleanTitle: 'Stale With Unresolved Intent' },
+        { entryKey: 'ord:303', sourceOrder: 303, cleanTitle: 'Staged Sibling' }
       ]
     });
     const bRetry = staging.createOrAppendBatch({ entryIds: subRetry.entryIds, batchId: '2026-12-19-b3' });
@@ -791,11 +803,13 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
       .all(bRetry.batch.id) as Array<{ id: number; entry_id: number }>;
     const tCleanStale = retryTaskRows[0]!.id;
     const tIntentStale = retryTaskRows[1]!.id;
+    const tStagedSibling = retryTaskRows[2]!.id;
     db.prepare(`UPDATE upstream_staging_tasks SET status = 'failed', last_error = 'net err' WHERE id = ?`).run(tCleanStale);
     db.prepare(
       `UPDATE upstream_staging_tasks SET status = 'failed', claimed_by = 'w1', claimed_at = ?, intent_token = 'tok-keep', intent_at = ?, staged_at = NULL WHERE id = ?`
     ).run(now, now, tIntentStale);
-    db.prepare(`UPDATE upstream_staging_batches SET status = 'completed' WHERE id = ?`).run(bRetry.batch.id);
+    db.prepare(`UPDATE upstream_staging_tasks SET status = 'staged', staged_at = ? WHERE id = ?`).run(now, tStagedSibling);
+    db.prepare(`UPDATE upstream_staging_batches SET status = 'staged' WHERE id = ?`).run(bRetry.batch.id);
     db.prepare('UPDATE upstream_catalog_entries SET is_active = 0 WHERE id IN (?, ?)').run(
       subRetry.entryIds[0]!,
       subRetry.entryIds[1]!
@@ -807,7 +821,6 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
     expect(retryRes.cancelledStaleTaskIds).toEqual([tCleanStale]);
     expect(retryRes.skippedUnresolvedIntentCount).toBe(1);
     expect(retryRes.skippedUnresolvedIntentTaskIds).toEqual([tIntentStale]);
-    // Must NOT reopen batch status from 'completed' (though refreshBatchStatusInTx sees remaining failed task -> keeps accurate non-reopened status)
     expect(
       (db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(tCleanStale) as { status: string }).status
     ).toBe('cancelled');
@@ -817,6 +830,54 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
         intent_token: string | null;
       })
     ).toEqual({ status: 'failed', intent_token: 'tok-keep' });
+
+    // P1-3: Terminal 'completed' and 'cancelled' batches MUST NEVER be reopened by retryTasks (neither Path A nor Path B)!
+    const { creatorId: cTerm } = seedCreator('SynthTerminalRetry', { withOwnedWork: true });
+    const subTerm = seedSubscription({
+      creatorId: cTerm,
+      source: 'ecytt',
+      wpPostId: 9409,
+      entries: [
+        { entryKey: 'ord:351', sourceOrder: 351, cleanTitle: 'Completed Healthy Fail' },
+        { entryKey: 'ord:352', sourceOrder: 352, cleanTitle: 'Completed Expired Claim' },
+        { entryKey: 'ord:353', sourceOrder: 353, cleanTitle: 'Cancelled Healthy Fail' }
+      ]
+    });
+    const expiredAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    const bCompleted = staging.createOrAppendBatch({ entryIds: [subTerm.entryIds[0]!, subTerm.entryIds[1]!], batchId: '2026-12-19-b-comp' });
+    const compTasks = db
+      .prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ? ORDER BY id ASC')
+      .all(bCompleted.batch.id) as Array<{ id: number }>;
+    db.prepare(`UPDATE upstream_staging_tasks SET status = 'failed', last_error = 'err' WHERE id = ?`).run(compTasks[0]!.id);
+    db.prepare(`UPDATE upstream_staging_tasks SET status = 'claimed', claimed_by = 'w-old', claimed_at = ? WHERE id = ?`).run(
+      expiredAt,
+      compTasks[1]!.id
+    );
+    db.prepare(`UPDATE upstream_staging_batches SET status = 'completed' WHERE id = ?`).run(bCompleted.batch.id);
+
+    const bCancelled = staging.createOrAppendBatch({ entryIds: [subTerm.entryIds[2]!], batchId: '2026-12-19-b-canc' });
+    const cancTask = db
+      .prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ?')
+      .get(bCancelled.batch.id) as { id: number };
+    db.prepare(`UPDATE upstream_staging_tasks SET status = 'failed', last_error = 'err' WHERE id = ?`).run(cancTask.id);
+    db.prepare(`UPDATE upstream_staging_batches SET status = 'cancelled' WHERE id = ?`).run(bCancelled.batch.id);
+
+    const termRetryByIds = staging.retryTasks({
+      taskIds: [compTasks[0]!.id, compTasks[1]!.id, cancTask.id],
+      releaseStuckClaims: true
+    });
+    expect(termRetryByIds.retriedCount).toBe(0);
+    expect(termRetryByIds.cancelledStaleCount ?? 0).toBe(0);
+    expect(staging.getBatch(bCompleted.batch.id)!.status).toBe('completed');
+    expect(staging.getBatch(bCancelled.batch.id)!.status).toBe('cancelled');
+
+    const termRetryByBatch = staging.retryTasks({ batchId: bCompleted.batch.id, releaseStuckClaims: true });
+    expect(termRetryByBatch.retriedCount).toBe(0);
+    expect(staging.getBatch(bCompleted.batch.id)!.status).toBe('completed');
+
+    // Path A direct check: refreshUpstreamStagingBatchStatusInTx MUST NEVER downgrade 'completed' -> 'open'
+    refreshUpstreamStagingBatchStatusInTx(db, bCompleted.batch.id, now);
+    expect(staging.getBatch(bCompleted.batch.id)!.status).toBe('completed');
 
     // Eager pre-staging cancellation on ignoreEntries (preserves claimed/intent task while cancelling pending!)
     const { creatorId: cEager } = seedCreator('SynthEagerCancel', { withOwnedWork: true });
@@ -1146,5 +1207,294 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
     } finally {
       batchSpy.mockRestore();
     }
+  });
+
+  it('[Round 2 · P1-2, P1-4, P2-4, P2-5, P2-6] manual unpack allows clean failed tasks vs blocks saveIntent/staged_at, claim/releaseStuckClaims respect local unpack occupancy, batchDelete is order-independent, standalone manual pipeline supersedes cleanly, and R78-05 boundary matrix holds', async () => {
+    const db = manager.connection;
+    const now = new Date().toISOString();
+    const expiredAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    const radar = new UpstreamRadarService(db);
+    const staging = new UpstreamStagingService(db, galleryRoot);
+
+    // --- 1. P1-2: mode:'manual' allows clean converged failed task, blocks failed+saveIntent & failed+staged_at ---
+    const { creatorId: cFallback } = seedCreator('SynthManualFallback', { withOwnedWork: true });
+    const subFallback = seedSubscription({
+      creatorId: cFallback,
+      source: 'ecytt',
+      wpPostId: 9701,
+      entries: [
+        { entryKey: 'ord:601', sourceOrder: 601, cleanTitle: 'Clean Failed Fallback' },
+        { entryKey: 'ord:602', sourceOrder: 602, cleanTitle: 'Intent Failed Blocked' },
+        { entryKey: 'ord:603', sourceOrder: 603, cleanTitle: 'Staged Failed Blocked' }
+      ]
+    });
+    const [eCleanFail, eIntentFail, eStagedFail] = subFallback.entryIds as [number, number, number];
+    const bFallback = staging.createOrAppendBatch({ entryIds: subFallback.entryIds, batchId: '2026-12-19-fb' });
+    const fbTasks = db
+      .prepare('SELECT id, entry_id FROM upstream_staging_tasks WHERE batch_id = ? ORDER BY id ASC')
+      .all(bFallback.batch.id) as Array<{ id: number; entry_id: number }>;
+    db.prepare(`UPDATE upstream_staging_tasks SET status = 'failed', last_error = 'share 404' WHERE id = ?`).run(fbTasks[0]!.id);
+    db.prepare(
+      `UPDATE upstream_staging_tasks SET status = 'failed', claimed_by = 'w1', claimed_at = ?, intent_token = 'tok-fb', intent_at = ?, staged_at = NULL WHERE id = ?`
+    ).run(now, now, fbTasks[1]!.id);
+    db.prepare(
+      `UPDATE upstream_staging_tasks SET status = 'failed', staged_at = ?, last_error = 'post-stage fail' WHERE id = ?`
+    ).run(now, fbTasks[2]!.id);
+
+    const fbDir = path.join(unpackInboxRoot, 'manual-fb');
+    await fs.mkdir(fbDir, { recursive: true });
+    const zip601 = path.join(fbDir, '601.7z');
+    const zip602 = path.join(fbDir, '602.7z');
+    const zip603 = path.join(fbDir, '603.7z');
+    await fs.writeFile(zip601, VALID_7Z_HEADER);
+    await fs.writeFile(zip602, VALID_7Z_HEADER);
+    await fs.writeFile(zip603, VALID_7Z_HEADER);
+    const fbUnpacker = makeUnpacker({
+      '601.7z': 'NO.601 Clean Failed Fallback',
+      '602.7z': 'NO.602 Intent Failed Blocked',
+      '603.7z': 'NO.603 Staged Failed Blocked'
+    });
+
+    // Clean failed staging task MUST allow manual fallback unpack!
+    const okFallbackJob = await fbUnpacker.unpackItem({
+      mode: 'manual',
+      archivePath: zip601,
+      source: 'ecytt',
+      creatorId: cFallback,
+      entryId: eCleanFail
+    });
+    expect(okFallbackJob.status).toBe('unpacked');
+
+    // Failed task with unresolved save intent MUST still throw 409 ENTRY_ALREADY_IN_STAGING
+    await expect(
+      fbUnpacker.unpackItem({ mode: 'manual', archivePath: zip602, source: 'ecytt', creatorId: cFallback, entryId: eIntentFail })
+    ).rejects.toMatchObject({ status: 409, code: 'ENTRY_ALREADY_IN_STAGING' });
+
+    // Failed task with staged_at IS NOT NULL MUST still throw 409 ENTRY_ALREADY_IN_STAGING
+    await expect(
+      fbUnpacker.unpackItem({ mode: 'manual', archivePath: zip603, source: 'ecytt', creatorId: cFallback, entryId: eStagedFail })
+    ).rejects.toMatchObject({ status: 409, code: 'ENTRY_ALREADY_IN_STAGING' });
+
+    // --- 2. P1-4: claimForBridge (mixed same-sub stale + occupied manual unpack + healthy) & releaseStuckClaims ---
+    const { creatorId: cMix } = seedCreator('SynthClaimMix', { withOwnedWork: true });
+    const subMix = seedSubscription({
+      creatorId: cMix,
+      source: 'ecytt',
+      wpPostId: 9702,
+      entries: [
+        { entryKey: 'ord:701', sourceOrder: 701, cleanTitle: 'Ignored Stale In Sub' },
+        { entryKey: 'ord:702', sourceOrder: 702, cleanTitle: 'Manual Occupied In Sub' },
+        { entryKey: 'ord:703', sourceOrder: 703, cleanTitle: 'Healthy In Sub' },
+        { entryKey: 'ord:704', sourceOrder: 704, cleanTitle: 'Expired Claim Manual Occupied' }
+      ]
+    });
+    const [e701, e702, e703, e704] = subMix.entryIds as [number, number, number, number];
+    const bMix = staging.createOrAppendBatch({ entryIds: subMix.entryIds, batchId: '2026-12-19-mix' });
+    const mixTasks = db
+      .prepare('SELECT id, entry_id FROM upstream_staging_tasks WHERE batch_id = ? ORDER BY id ASC')
+      .all(bMix.batch.id) as Array<{ id: number; entry_id: number }>;
+
+    // Make e701 ignored in metadata, insert active manual unpack on e702 & e704, make t704 an expired claim (no intent)
+    db.prepare(`UPDATE upstream_catalog_entries SET metadata_json = ? WHERE id = ?`).run(
+      JSON.stringify({ ignoredAt: now }),
+      e701
+    );
+    db.prepare(
+      `INSERT INTO upstream_unpack_jobs (
+         staging_task_id, subscription_id, entry_id, creator_id, source,
+         source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+         status, cleanup_status, created_at, updated_at
+       ) VALUES (NULL, ?, ?, ?, 'ecytt', 'X:/m/702.7z', '702.7z', 100, 1700000000000, 'sha-702', 'unpacked', 'not_ready', ?, ?)`
+    ).run(subMix.subscriptionId, e702, cMix, now, now);
+    db.prepare(
+      `INSERT INTO upstream_unpack_jobs (
+         staging_task_id, subscription_id, entry_id, creator_id, source,
+         source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+         status, cleanup_status, created_at, updated_at
+       ) VALUES (NULL, ?, ?, ?, 'ecytt', 'X:/m/704.7z', '704.7z', 100, 1700000000000, 'sha-704', 'unpacking', 'not_ready', ?, ?)`
+    ).run(subMix.subscriptionId, e704, cMix, now, now);
+    db.prepare(`UPDATE upstream_staging_tasks SET status = 'claimed', claimed_by = 'w-stuck', claimed_at = ? WHERE id = ?`).run(
+      expiredAt,
+      mixTasks[3]!.id
+    );
+
+    // claimForBridge on mixed subscription: auto-cancels e701 (ignored) AND e702 (manual unpack occupied), claims ONLY e703!
+    volumeRegistryService.resetForTest(db);
+    const mixClaimed = staging.claimForBridge({ workerId: 'worker-mix', sources: ['ecytt'], batchId: bMix.batch.id });
+    expect(mixClaimed).not.toBeNull();
+    expect(mixClaimed!.items.map((i) => i.entryId)).toEqual([e703]);
+    expect(
+      (db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(mixTasks[0]!.id) as { status: string }).status
+    ).toBe('cancelled');
+    expect(
+      (db.prepare('SELECT status, last_error FROM upstream_staging_tasks WHERE id = ?').get(mixTasks[1]!.id) as {
+        status: string;
+        last_error: string;
+      })
+    ).toMatchObject({ status: 'cancelled' });
+    expect(
+      (db.prepare('SELECT last_error FROM upstream_staging_tasks WHERE id = ?').get(mixTasks[1]!.id) as { last_error: string })
+        .last_error
+    ).toContain('STALE_ENTRY_LOCAL_UNPACK_OCCUPIED');
+
+    // retryTasks({ releaseStuckClaims: true }) MUST NOT release expired claimed t704 while e704 is occupied by manual unpack!
+    const stuckRes = staging.retryTasks({ taskIds: [mixTasks[3]!.id], releaseStuckClaims: true });
+    expect(stuckRes.releasedStuckClaimCount).toBe(0);
+    expect(stuckRes.retriedCount).toBe(0);
+    expect(stuckRes.skippedConflictCount).toBe(1);
+    expect(stuckRes.skippedConflictTaskIds).toEqual([mixTasks[3]!.id]);
+    expect(
+      (db.prepare('SELECT status FROM upstream_staging_tasks WHERE id = ?').get(mixTasks[3]!.id) as { status: string }).status
+    ).toBe('claimed');
+
+    // --- 3. P2-4: countStandaloneManualUnpackPipeline superseded by newer staging unpack job ---
+    const { creatorId: cPipe } = seedCreator('SynthPipelineSupersede', { withOwnedWork: true });
+    const subPipe = seedSubscription({
+      creatorId: cPipe,
+      source: 'ecytt',
+      wpPostId: 9703,
+      entries: [{ entryKey: 'ord:801', sourceOrder: 801, cleanTitle: 'Supersede Review Entry' }]
+    });
+    const e801 = subPipe.entryIds[0]!;
+    const bPipe = staging.createOrAppendBatch({ entryIds: [e801], batchId: '2026-12-19-pipe' });
+    const pipeTaskId = (
+      db.prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ?').get(bPipe.batch.id) as { id: number }
+    ).id;
+    db.prepare(`UPDATE upstream_staging_tasks SET status = 'ingested', completed_at = ? WHERE id = ?`).run(now, pipeTaskId);
+    // Clean prior unpack rows to isolate standalone manual pipeline count
+    db.prepare('DELETE FROM upstream_unpack_jobs').run();
+    // Old manual UNPACK_PUBLISH_NEEDS_REVIEW (no live publishIntent)
+    db.prepare(
+      `INSERT INTO upstream_unpack_jobs (
+         staging_task_id, subscription_id, entry_id, creator_id, source,
+         source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+         status, cleanup_status, error_code, error_detail, created_at, updated_at
+       ) VALUES (NULL, ?, ?, ?, 'ecytt', 'X:/m/801.7z', '801.7z', 100, 1700000000000, 'sha-801a',
+                 'failed', 'not_ready', 'UNPACK_PUBLISH_NEEDS_REVIEW', 'old manual publish ambiguity', ?, ?)`
+    ).run(subPipe.subscriptionId, e801, cPipe, now, now);
+    expect(countStandaloneManualUnpackPipeline(db)).toEqual({ inFlightCount: 1, failedReviewCount: 1 });
+    // Newer staging-linked unpack job supersedes the same entry_id -> MUST clear phantom Tab 2 count!
+    db.prepare(
+      `INSERT INTO upstream_unpack_jobs (
+         staging_task_id, subscription_id, entry_id, creator_id, source,
+         source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+         status, cleanup_status, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 'ecytt', 'X:/s/801.7z', '801.7z', 100, 1700000000000, 'sha-801b',
+                 'ingested', 'recycled', ?, ?)`
+    ).run(pipeTaskId, subPipe.subscriptionId, e801, cPipe, now, now);
+    expect(countStandaloneManualUnpackPipeline(db)).toEqual({ inFlightCount: 0, failedReviewCount: 0 });
+
+    // --- 4. P2-5: batchDeleteSubscriptions order-independence across PK orderings ---
+    const { creatorId: cDelA } = seedCreator('SynthBatchDelA', { withOwnedWork: true });
+    const { creatorId: cDelB } = seedCreator('SynthBatchDelB', { withOwnedWork: true });
+    const { creatorId: cDelC } = seedCreator('SynthBatchDelC', { withOwnedWork: true });
+    const { creatorId: cDelD } = seedCreator('SynthBatchDelD', { withOwnedWork: true });
+
+    // Batch 1: S_failed.id < S_ingested.id
+    const sFailFirst = seedSubscription({
+      creatorId: cDelA,
+      source: 'ecytt',
+      wpPostId: 9711,
+      entries: [{ entryKey: 'ord:911', sourceOrder: 911, cleanTitle: 'Fail First' }]
+    });
+    const sIngestSecond = seedSubscription({
+      creatorId: cDelB,
+      source: 'ecytt',
+      wpPostId: 9712,
+      entries: [{ entryKey: 'ord:912', sourceOrder: 912, cleanTitle: 'Ingest Second' }]
+    });
+    const bOrder1 = staging.createOrAppendBatch({
+      entryIds: [sFailFirst.entryIds[0]!, sIngestSecond.entryIds[0]!],
+      batchId: '2026-12-19-del1'
+    });
+    db.prepare(`UPDATE upstream_staging_tasks SET status = 'failed', last_error = 'err' WHERE subscription_id = ?`).run(
+      sFailFirst.subscriptionId
+    );
+    db.prepare(`UPDATE upstream_staging_tasks SET status = 'ingested', completed_at = ? WHERE subscription_id = ?`).run(
+      now,
+      sIngestSecond.subscriptionId
+    );
+    db.prepare(`UPDATE upstream_staging_batches SET status = 'staging' WHERE id = ?`).run(bOrder1.batch.id);
+
+    // Batch 2: S_ingested.id < S_failed.id
+    const sIngestFirst = seedSubscription({
+      creatorId: cDelC,
+      source: 'ecytt',
+      wpPostId: 9713,
+      entries: [{ entryKey: 'ord:913', sourceOrder: 913, cleanTitle: 'Ingest First' }]
+    });
+    const sFailSecond = seedSubscription({
+      creatorId: cDelD,
+      source: 'ecytt',
+      wpPostId: 9714,
+      entries: [{ entryKey: 'ord:914', sourceOrder: 914, cleanTitle: 'Fail Second' }]
+    });
+    const bOrder2 = staging.createOrAppendBatch({
+      entryIds: [sIngestFirst.entryIds[0]!, sFailSecond.entryIds[0]!],
+      batchId: '2026-12-19-del2'
+    });
+    db.prepare(`UPDATE upstream_staging_tasks SET status = 'ingested', completed_at = ? WHERE subscription_id = ?`).run(
+      now,
+      sIngestFirst.subscriptionId
+    );
+    db.prepare(`UPDATE upstream_staging_tasks SET status = 'failed', last_error = 'err' WHERE subscription_id = ?`).run(
+      sFailSecond.subscriptionId
+    );
+    db.prepare(`UPDATE upstream_staging_batches SET status = 'staging' WHERE id = ?`).run(bOrder2.batch.id);
+
+    radar.batchDeleteSubscriptions({ subscriptionIds: [sFailFirst.subscriptionId, sIngestSecond.subscriptionId] });
+    radar.batchDeleteSubscriptions({ subscriptionIds: [sIngestFirst.subscriptionId, sFailSecond.subscriptionId] });
+    expect(staging.getBatch(bOrder1.batch.id)!.status).toBe('cancelled');
+    expect(staging.getBatch(bOrder2.batch.id)!.status).toBe('cancelled');
+
+    // --- 5. P2-6 R78-05 boundary matrix & fallback file hitting publish_needs_review ---
+    expect(extractBoundedStagingArchiveOrder('costuan', '000.7z')).toBe(0);
+    expect(extractBoundedStagingArchiveOrder('costuan', '0.zip')).toBe(0);
+    expect(extractBoundedStagingArchiveOrder('costuan', '007.ZIP')).toBe(7);
+    expect(extractBoundedStagingArchiveOrder('costuan', '007.rar')).toBe(7);
+    expect(extractBoundedStagingArchiveOrder('costuan', '007.7z.001')).toBeNull();
+    expect(extractBoundedStagingArchiveOrder('costuan', '007')).toBeNull();
+    expect(extractBoundedStagingArchiveOrder('costuan', '1000000.7z')).toBeNull();
+    expect(extractBoundedStagingArchiveOrder('costuan', '99999999999999999999.7z')).toBeNull();
+    expect(extractBoundedStagingArchiveOrder('ecytt', '000')).toBe(0);
+    expect(extractBoundedStagingArchiveOrder('ecytt', '0')).toBe(0);
+    expect(extractBoundedStagingArchiveOrder('ecytt', '007.ZIP')).toBe(7);
+    expect(extractBoundedStagingArchiveOrder('ecytt', '007.7z.001')).toBeNull();
+    expect(extractBoundedStagingArchiveOrder('custom_source', '007.7z')).toBeNull();
+    expect(matchBoundedStagingArchiveFilename('costuan', 0, '000.7z')).toBe(true);
+    expect(matchBoundedStagingArchiveFilename('costuan', 7, '007.ZIP')).toBe(true);
+    expect(matchBoundedStagingArchiveFilename('costuan', 7, '007.7z.001')).toBe(false);
+
+    // Fallback file (7.zip) whose matched task has unresolved UNPACK_PUBLISH_NEEDS_REVIEW -> ignored as publish_needs_review!
+    const { creatorId: cRev } = seedCreator('SynthFallbackReview', { withOwnedWork: true });
+    const subRev = seedSubscription({
+      creatorId: cRev,
+      source: 'costuan',
+      wpPostId: 9721,
+      entries: [{ entryKey: 'ord:7', sourceOrder: 7, cleanTitle: 'Review Fallback Set' }]
+    });
+    const bRev = staging.createOrAppendBatch({ entryIds: subRev.entryIds, batchId: '2026-12-19-rev' });
+    const revTaskId = (
+      db.prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ?').get(bRev.batch.id) as { id: number }
+    ).id;
+    db.prepare(`UPDATE upstream_staging_tasks SET status = 'staged', staged_at = ? WHERE id = ?`).run(now, revTaskId);
+    db.prepare(
+      `INSERT INTO upstream_unpack_jobs (
+         staging_task_id, subscription_id, entry_id, creator_id, source,
+         source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+         status, cleanup_status, error_code, error_detail, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 'costuan', 'X:/other/007.7z', '007.7z', 100, 1700000000000, 'sha-rev',
+                 'failed', 'not_ready', 'UNPACK_PUBLISH_NEEDS_REVIEW', 'publish review required', ?, ?)`
+    ).run(revTaskId, subRev.subscriptionId, subRev.entryIds[0]!, cRev, now, now);
+
+    const revDir = path.join(unpackInboxRoot, bRev.batch.id, 'costuan__SynthFallbackReview');
+    await fs.mkdir(revDir, { recursive: true });
+    await fs.writeFile(path.join(revDir, '7.zip'), VALID_ZIP_HEADER);
+    const revScan = await makeUnpacker({}).scanInbox();
+    expect(
+      revScan.ignoredItems.some((item) => item.relativePath.includes('7.zip') && item.reason === 'publish_needs_review')
+    ).toBe(true);
+    expect(revScan.manualItems.some((item) => item.archiveName === '7.zip')).toBe(false);
+    expect(revScan.stagingItems.some((item) => item.archiveName === '7.zip')).toBe(false);
   });
 });

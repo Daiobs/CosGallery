@@ -27,6 +27,25 @@
     </div>
 
     <template v-else>
+      <!-- Same-creator refresh error banner: keeps retry unlocked even when detailActionsBlocked locks mutations -->
+      <div
+        v-if="error"
+        class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
+        role="alert"
+        data-test="detail-refresh-error-banner"
+      >
+        <span>刷新博主对账详情失败：{{ error }}（当前显示为上次加载快照，操作按钮已暂时锁定）</span>
+        <button
+          type="button"
+          class="btn-ghost shrink-0 border-red-500/40 px-2.5 py-0.5 text-xs font-semibold text-red-800 hover:bg-red-500/15 dark:text-red-200"
+          :disabled="loading"
+          data-test="detail-refresh-retry-btn"
+          @click="$emit('retry-detail')"
+        >
+          重试加载
+        </button>
+      </div>
+
       <!-- Creator Header -->
       <div class="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
         <div class="min-w-0 flex-1">
@@ -73,6 +92,7 @@
               :data-test="`detail-source-tab-${sub.subscriptionId}`"
               :data-source="sub.source"
               :title="sub.collectionTitle"
+              :disabled="sourceMismatch"
               @click="$emit('select-subscription', { creatorId: sub.creatorId, source: sub.source, subscriptionId: sub.subscriptionId })"
             >
               <span class="font-mono">
@@ -481,11 +501,16 @@
                   在途：{{ stagingStatusText(entry.stagingStatus) }}<template v-if="entry.stagingBatchId"> ({{ entry.stagingBatchId }})</template>
                 </span>
                 <span
-                  v-if="entry.unpackStatus && entry.unpackStatus !== 'ingested'"
-                  class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-emerald-700 dark:text-emerald-300"
+                  v-if="isEntryUnpackOccupied(entry)"
+                  class="rounded px-1.5 py-0.5 text-[0.68rem] font-semibold"
+                  :class="
+                    entry.unpackStatus === 'publish_needs_review'
+                      ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                      : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  "
                   :data-test="`entry-unpack-badge-${entry.entryId}`"
                 >
-                  解包：{{ unpackStatusText(entry.unpackStatus) }}
+                  解包：{{ unpackStatusText(entry.unpackStatus!) }}
                 </span>
                 <span
                   v-if="reconciliation.counts.reliableHighWaterMark != null && isHistoricalNetMissingEntry(entry, reconciliation.counts.reliableHighWaterMark)"
@@ -895,6 +920,7 @@ const props = withDefaults(
     loading?: boolean;
     error?: string;
     busy: boolean;
+    sourceMismatch?: boolean;
     openStagingBatches: UpstreamStagingBatchView[];
     targetStagingBatchId: string;
     confirmingRemoveSubId: number | null;
@@ -905,7 +931,8 @@ const props = withDefaults(
     creatorSubscriptions: () => [],
     sourceSupportsAutomatedStaging: true,
     loading: false,
-    error: ''
+    error: '',
+    sourceMismatch: false
   }
 );
 

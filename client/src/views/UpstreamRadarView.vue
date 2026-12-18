@@ -308,13 +308,13 @@
         </button>
       </div>
       <div
-        v-if="error"
+        v-if="error || sourceMismatch || sourceLoadFailed"
         class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
         role="alert"
         data-test="radar-error"
       >
         <div class="space-y-0.5">
-          <span>{{ error }}</span>
+          <span>{{ error || sourceLoadError || '站点数据尚未加载成功，请重试加载。' }}</span>
           <div
             v-if="pendingPeerDuplicateRetry && lastPeerSkipEntries.length > 0"
             class="text-[0.72rem] opacity-90"
@@ -380,7 +380,51 @@
 
     <!-- View B: Classic 2-Column Per-Creator Reconciliation Workspace -->
     <template v-else>
-      <div class="grid gap-5 lg:grid-cols-[22rem_minmax(0,1fr)]">
+      <div
+        v-if="loading && (!hasLoadedOnce || sourceMismatch)"
+        class="card p-8 text-center text-xs text-muted"
+        data-test="creators-loading-state"
+      >
+        正在加载追更博主列表...
+      </div>
+
+      <div
+        v-else-if="!hasLoadedOnce && sourceLoadFailed"
+        class="card space-y-2.5 border-red-500/35 bg-red-500/5 p-6 text-center text-xs text-red-700 dark:text-red-300"
+        role="alert"
+        data-test="creators-initial-error-state"
+      >
+        <p class="m-0 font-medium">加载追更雷达失败：{{ sourceLoadError || error || '请稍后重试' }}</p>
+        <button
+          type="button"
+          class="btn-primary text-xs"
+          :disabled="loading"
+          data-test="creators-initial-retry-btn"
+          @click="loadAll()"
+        >
+          重试加载
+        </button>
+      </div>
+
+      <div
+        v-else-if="sourceMismatch"
+        class="card space-y-2.5 border-amber-500/35 bg-amber-500/5 p-6 text-center text-xs text-amber-800 dark:text-amber-200"
+        role="alert"
+        data-test="creators-stale-source-state"
+      >
+        <p class="m-0 font-medium">站点数据尚未加载成功，已隐藏上一站点的过期博主列表与详情以防误操作。</p>
+        <button
+          type="button"
+          class="btn-primary text-xs"
+          :disabled="loading"
+          data-test="creators-stale-retry-btn"
+          @click="loadAll()"
+        >
+          重试加载当前站点
+        </button>
+      </div>
+
+      <div v-else class="grid gap-5 lg:grid-cols-[22rem_minmax(0,1fr)]">
         <RadarCreatorSidebar
           :overview="overview"
           :filtered-overview="filteredOverview"
@@ -394,6 +438,7 @@
           :show-source-badges="visibleSources.length >= 2"
           :loading="loading"
           :busy="viewActionsBlocked"
+          :source-mismatch="sourceMismatch"
           v-model:active-creator-group="activeCreatorGroup"
           v-model:creator-search="creatorSearch"
           v-model:creator-sort="creatorSort"
@@ -418,6 +463,7 @@
           :loading="detailLoading"
           :error="detailError"
           :busy="detailActionsBlocked"
+          :source-mismatch="sourceMismatch"
           :open-staging-batches="openStagingBatches"
           v-model:target-staging-batch-id="targetStagingBatchId"
           :confirming-remove-sub-id="confirmingRemoveSubId"
@@ -449,7 +495,7 @@
 
       <!-- Cross-Creator Shared Cart Bar stays accessible when cart holds items from other creators or other sources -->
       <RadarStagingCartBar
-        v-if="cartHasOtherCreators"
+        v-if="!sourceMismatch && hasLoadedOnce && cartHasOtherCreators"
         :cart-items="cartItems"
         :open-staging-batches="openStagingBatches"
         v-model:target-staging-batch-id="targetStagingBatchId"
@@ -684,6 +730,7 @@ const scanningIndex = ref(false);
 const confirming = ref(false);
 const notice = ref('');
 const error = ref('');
+const sourceLoadError = ref('');
 
 // Semantic red line: `enabled` is ONLY background scheduler toggle; NEVER hide a configured manual source!
 // Unconfigured AND 0-subscription AND disabled sources stay quiet so they never pollute top filters.
@@ -864,7 +911,14 @@ function setViewMode(mode: RadarViewMode, options?: { skipAutoSelect?: boolean }
   } catch {
     // Ignore storage write failures.
   }
-  if (mode === 'creators' && !options?.skipAutoSelect && !reconciliation.value && filteredOverview.value.length > 0) {
+  if (
+    mode === 'creators' &&
+    !options?.skipAutoSelect &&
+    !sourceMismatch.value &&
+    !sourceLoadFailed.value &&
+    !reconciliation.value &&
+    filteredOverview.value.length > 0
+  ) {
     const targetId =
       selectedCreatorId.value && filteredOverview.value.some((i) => i.creatorId === selectedCreatorId.value)
         ? selectedCreatorId.value
@@ -970,6 +1024,7 @@ function pruneCartAgainstPendingFeed(
 function inspectCreatorFromFeed(
   payload: number | { creatorId: number; source: string; subscriptionId: number }
 ) {
+  if (sourceMismatch.value || sourceLoadFailed.value) return;
   const creatorId = typeof payload === 'number' ? payload : payload.creatorId;
   const source = typeof payload === 'number' ? undefined : payload.source;
   const subscriptionId = typeof payload === 'number' ? undefined : payload.subscriptionId;
@@ -991,6 +1046,7 @@ function inspectCreatorFromFeed(
 }
 
 function selectCreatorSubscription(payload: { creatorId: number; source: string; subscriptionId: number }) {
+  if (sourceMismatch.value || sourceLoadFailed.value) return;
   void selectCreator(payload.creatorId, { source: payload.source, subscriptionId: payload.subscriptionId });
 }
 
@@ -1170,7 +1226,7 @@ watch(activeCreatorGroup, () => {
     suppressNextGroupAutoSelect = false;
     return;
   }
-  if (viewMode.value !== 'creators') return;
+  if (viewMode.value !== 'creators' || sourceMismatch.value || sourceLoadFailed.value) return;
   if (filteredOverview.value.length > 0 && !filteredOverview.value.some((i) => i.creatorId === selectedCreatorId.value)) {
     void selectCreator(filteredOverview.value[0]!.creatorId);
   }
@@ -1213,6 +1269,9 @@ async function fetchPendingFeedOutcome(
 
 async function loadAll() {
   const seq = ++loadAllSeq;
+  // Invalidate any in-flight per-creator reconciliation request so stale failures cannot write back after loadAll starts.
+  selectCreatorSeq += 1;
+  detailLoading.value = false;
   loading.value = true;
   pendingFeedLoading.value = true;
   error.value = '';
@@ -1243,6 +1302,7 @@ async function loadAll() {
     overview.value = ovRes.items;
     loadedSourceFilter.value = targetFilterKey;
     sourceLoadFailed.value = false;
+    sourceLoadError.value = '';
     hasLoadedOnce.value = true;
     seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('radar');
 
@@ -1292,8 +1352,13 @@ async function loadAll() {
     }
   } catch (cause) {
     if (seq !== loadAllSeq) return;
+    const msg = cause instanceof Error ? cause.message : '加载追更雷达数据失败';
     sourceLoadFailed.value = true;
-    error.value = cause instanceof Error ? cause.message : '加载追更雷达数据失败';
+    sourceLoadError.value = msg;
+    error.value = msg;
+    if (!pendingFeed.value) {
+      pendingFeedError.value = msg;
+    }
   } finally {
     if (seq === loadAllSeq) {
       loading.value = false;
@@ -1306,6 +1371,9 @@ async function selectCreator(
   creatorId: number,
   options: { source?: string; subscriptionId?: number } = {}
 ) {
+  if (sourceMismatch.value || sourceLoadFailed.value) {
+    return;
+  }
   const seq = ++selectCreatorSeq;
   const previousCreatorId = selectedCreatorId.value;
   selectedCreatorId.value = creatorId;
@@ -1428,8 +1496,10 @@ function handleDocumentKeydown(event: KeyboardEvent) {
   }
 }
 
-function clearFeedbackMessages() {
-  error.value = '';
+function clearFeedbackMessages(options: { preserveSourceError?: boolean } = {}) {
+  if (!options.preserveSourceError || (!sourceMismatch.value && !sourceLoadFailed.value)) {
+    error.value = '';
+  }
   notice.value = '';
   lastEnqueuedBatchId.value = null;
   clearPendingPeerDuplicateState();
@@ -1437,7 +1507,7 @@ function clearFeedbackMessages() {
 
 function openConfigModal() {
   showMaintenanceMenu.value = false;
-  clearFeedbackMessages();
+  clearFeedbackMessages({ preserveSourceError: true });
   showConfig.value = true;
 }
 
@@ -1724,7 +1794,7 @@ async function enqueueSelectedToStaging(
   explicitSource?: string | null,
   options: { allowPeerDuplicate?: boolean; batchId?: string } = {}
 ) {
-  if (entryIds.length === 0 || sourceMismatch.value) return;
+  if (entryIds.length === 0 || sourceMismatch.value || (explicitSource === undefined && detailStale.value)) return;
   // Critical mixed-source cart fix: explicitSource === null means multi-source cart -> OMIT `source`!
   const resolvedSource = explicitSource === null ? undefined : (explicitSource ?? reconciliation.value?.source);
   const effectiveBatchId = options.batchId !== undefined ? options.batchId : targetStagingBatchId.value;

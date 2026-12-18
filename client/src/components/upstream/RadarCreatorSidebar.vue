@@ -185,8 +185,9 @@
       <li v-for="group in groupedCreators" :key="group.creatorId">
         <button
           type="button"
-          class="w-full rounded-lg border px-3 py-2.5 text-left transition-colors"
+          class="w-full rounded-lg border px-3 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60"
           :class="selectedCreatorId === group.creatorId ? 'border-accent bg-accent/10' : 'border-border bg-bg/40 hover:bg-surface-hover'"
+          :disabled="sourceMismatch"
           :data-test="`creator-row-${group.creatorId}`"
           @click="$emit('select-creator', group.creatorId)"
         >
@@ -289,6 +290,7 @@ const props = withDefaults(
     hasConfiguredDomain: boolean;
     loading: boolean;
     busy: boolean;
+    sourceMismatch?: boolean;
     activeCreatorGroup: CreatorGroupMode;
     creatorSearch: string;
     creatorSort: CreatorSortMode;
@@ -303,6 +305,7 @@ const props = withDefaults(
   }>(),
   {
     showSourceBadges: false,
+    sourceMismatch: false,
     activeSourceFilter: 'all',
     rosterScopeBreakdown: () => []
   }
