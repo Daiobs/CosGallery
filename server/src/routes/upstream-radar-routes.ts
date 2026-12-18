@@ -622,7 +622,8 @@ export function createUpstreamRadarRouter(
     ) {
       res.status(error.status).json({
         code: error.code,
-        message: error.message
+        message: error.message,
+        ...(error instanceof UpstreamStagingError && error.details ? error.details : {})
       });
       return;
     }

@@ -50,9 +50,12 @@
               "
               :data-test="`detail-source-tab-${sub.subscriptionId}`"
               :data-source="sub.source"
+              :title="sub.collectionTitle"
               @click="$emit('select-subscription', { creatorId: sub.creatorId, source: sub.source, subscriptionId: sub.subscriptionId })"
             >
-              <span class="font-mono">{{ sub.source }}</span>
+              <span class="font-mono">
+                {{ duplicateSubscriptionSources.has(sub.source) ? `${sub.source} · ${sub.sourceCollectionId}` : sub.source }}
+              </span>
               <span
                 class="rounded-full px-1.5 py-0.5 text-[0.65rem] font-semibold leading-none"
                 :class="
@@ -929,6 +932,18 @@ function isEntryPlaceholder(entry: ReconciledUpstreamEntry): boolean {
   return isUpstreamMissingPlaceholder(entry);
 }
 
+const duplicateSubscriptionSources = computed<ReadonlySet<string>>(() => {
+  const counts = new Map<string, number>();
+  for (const sub of props.creatorSubscriptions) {
+    counts.set(sub.source, (counts.get(sub.source) ?? 0) + 1);
+  }
+  const dup = new Set<string>();
+  for (const [src, cnt] of counts.entries()) {
+    if (cnt > 1) dup.add(src);
+  }
+  return dup;
+});
+
 function toCartItem(entry: ReconciledUpstreamEntry): RadarCartItem {
   const rec = props.reconciliation!;
   return {
@@ -936,6 +951,7 @@ function toCartItem(entry: ReconciledUpstreamEntry): RadarCartItem {
     creatorId: rec.creatorId,
     creatorName: rec.creatorName,
     source: rec.source,
+    subscriptionId: rec.subscriptionId,
     sourceOrderLabel: entry.sourceOrderLabel,
     cleanTitle: entry.cleanTitle
   };

@@ -17,7 +17,7 @@
         :value="selectedSource"
         class="rounded border border-border bg-bg px-2 py-1 text-xs"
         aria-label="选择要清理旧账的上游来源"
-        :disabled="loading || working"
+        :disabled="working"
         data-test="backlog-source-select"
         @change="$emit('change-source', ($event.target as HTMLSelectElement).value)"
       >
@@ -463,6 +463,15 @@ const globalHwmChecked = reactive<Record<number, boolean>>({});
 const globalTier0Checked = reactive<Record<number, boolean>>({});
 // Guardrail: STRICTLY empty / unchecked by default for all double-corroborated manual candidates
 const globalManualChecked = reactive<Record<number, boolean>>({});
+
+watch(
+  () => props.selectedSource,
+  () => {
+    activeTab.value = 'hwm';
+    backlogHwmSearch.value = '';
+    backlogManualSearch.value = '';
+  }
+);
 
 watch(
   () => props.preview,

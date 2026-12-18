@@ -40,15 +40,17 @@ export interface CrossSiteCreatorMatchResult {
   clusters: number[][];
 }
 
-const PURE_DIGITS_OR_SYMBOL_RE = /^[\d\s._-]+$/u;
+const PURE_DIGITS_RE = /^\d+$/u;
+const STRIP_SPACE_PUNCT_SYMBOL_RE = /[\s\p{P}\p{S}]/gu;
 
 function isMeaningfulCrossSiteTitleKey(key: string): boolean {
-  if (!key || PURE_DIGITS_OR_SYMBOL_RE.test(key)) return false;
-  const hanzi = countHanzi(key);
-  const kanaHangul = countKanaHangul(key);
-  if (hanzi >= 2 || kanaHangul >= 2) return true;
+  if (!key) return false;
+  const core = key.replace(STRIP_SPACE_PUNCT_SYMBOL_RE, '');
+  if (!core || PURE_DIGITS_RE.test(core)) return false;
+  const hanzi = countHanzi(core);
+  const kanaHangul = countKanaHangul(core);
   if (hanzi + kanaHangul >= 2) return true;
-  return key.length >= 4;
+  return core.length >= 4;
 }
 
 interface PreparedCandidate {

@@ -493,7 +493,7 @@ const mergedCreatorOptions = computed(() => {
 function manualBinding(item: ScannedManualArchiveItem) {
   if (!manualBindings[item.archivePath]) {
     manualBindings[item.archivePath] = {
-      source: item.inferredSource || 'ecytt',
+      source: item.inferredSource?.trim().toLowerCase() || 'ecytt',
       creatorId: item.inferredCreatorId ?? 0,
       entryId: 0,
       autoMatched: false

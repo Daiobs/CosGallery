@@ -55,7 +55,17 @@
             <span aria-hidden="true">·</span>
             <span>
               待补新图
-              <strong class="text-red-600 dark:text-red-400" data-test="metric-net-missing">{{ summary.ownedNetMissing }}</strong> 套
+              <strong
+                class="text-red-600 dark:text-red-400"
+                :title="
+                  visibleSources.length >= 2 && !activeSourceFilterParam
+                    ? '按各站订阅汇总的原始待补条数；顶部导航红点为跨站去重后的实际待补套数'
+                    : undefined
+                "
+                data-test="metric-net-missing"
+              >
+                {{ summary.ownedNetMissing }}
+              </strong> 套
               （{{ summary.ownedCreatorsWithNetMissing }} 位博主）
             </span>
             <span aria-hidden="true">·</span>
@@ -200,8 +210,9 @@
           >
             <button
               type="button"
-              class="rounded-md px-2.5 py-1 font-medium transition-colors"
+              class="rounded-md px-2.5 py-1 font-medium transition-colors disabled:opacity-60"
               :class="selectedSourceFilter === 'all' ? 'bg-surface font-semibold text-foreground shadow-xs' : 'text-muted hover:text-foreground'"
+              :disabled="syncing || confirming"
               data-test="radar-source-filter-all"
               @click="setSourceFilter('all')"
             >
@@ -211,8 +222,9 @@
               v-for="src in visibleSources"
               :key="src.source"
               type="button"
-              class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors"
+              class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors disabled:opacity-60"
               :class="selectedSourceFilter === src.source ? 'bg-surface font-semibold text-foreground shadow-xs' : 'text-muted hover:text-foreground'"
+              :disabled="syncing || confirming"
               :data-test="`radar-source-filter-${src.source}`"
               @click="setSourceFilter(src.source)"
             >
@@ -272,12 +284,41 @@
         </RouterLink>
       </div>
       <div
+        v-if="lastPeerSkipEntries.length > 0 && pendingPeerDuplicateRetry && !error"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100"
+        role="status"
+        data-test="peer-skip-notice"
+      >
+        <div class="space-y-0.5">
+          <div>
+            已自动防重跳过 <strong>{{ lastPeerSkipEntries.length }}</strong> 条跨站已在途条目（已保留购物车勾选，避免误重复转存）：
+          </div>
+          <div class="text-[0.72rem] text-amber-800/90 dark:text-amber-200/90">
+            {{ formatPeerSkipEntriesSummary(lastPeerSkipEntries) }}
+          </div>
+        </div>
+        <button
+          type="button"
+          class="btn-ghost shrink-0 border-amber-500/40 px-2.5 py-0.5 text-xs font-semibold text-amber-900 hover:bg-amber-500/15 dark:text-amber-100"
+          :disabled="busy"
+          data-test="force-peer-duplicate-btn"
+          @click="retryPendingPeerDuplicateOverride"
+        >
+          对跳过项仍强制加入批次
+        </button>
+      </div>
+      <div
         v-if="error"
         class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
         role="alert"
         data-test="radar-error"
       >
-        <span>{{ error }}</span>
+        <div class="space-y-0.5">
+          <span>{{ error }}</span>
+          <div v-if="lastPeerSkipEntries.length > 0" class="text-[0.72rem] opacity-90" data-test="peer-skip-error-details">
+            {{ formatPeerSkipEntriesSummary(lastPeerSkipEntries) }}
+          </div>
+        </div>
         <button
           v-if="pendingPeerDuplicateRetry"
           type="button"
@@ -328,6 +369,7 @@
           :filtered-overview="filteredOverview"
           :owned-count="ownedUniqueCreatorCount"
           :roster-only-count="rosterOnlyUniqueCreatorCount"
+          :roster-only-subscription-count="rosterOnlyOverviewItems.length"
           :selected-creator-id="selectedCreatorId"
           :has-configured-domain="hasConfiguredDomain"
           :show-source-badges="visibleSources.length >= 2"
@@ -418,10 +460,10 @@
       :selected-source="coldStartSource"
       :preview="coldStartPreview"
       :scanning-index="scanningIndex"
-      :busy="busy"
+      :busy="loading || syncing || confirming"
       :error="error"
       :notice="notice"
-      @close="showColdStart = false"
+      @close="closeColdStartModal"
       @change-source="changeColdStartSource"
       @scan="scanColdStartIndex"
       @commit="commitColdStartSelections"
@@ -437,7 +479,7 @@
       :progress-text="backlogProgressText"
       :error="error"
       :notice="notice"
-      @close="showGlobalBacklog = false"
+      @close="closeBacklogModal"
       @change-source="changeBacklogSource"
       @refresh="loadGlobalBacklogPreview"
       @execute-hwm="executeGlobalHwmCleanup"
@@ -467,6 +509,7 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 
+import { RequestError } from '../api/http';
 import {
   batchDeleteUpstreamSubscriptions,
   commitUpstreamBindings,
@@ -491,6 +534,7 @@ import {
   type ColdStartPreviewResult,
   type CreatorReconciliationResult,
   type SkippedAmbiguousStagingTarget,
+  type SkippedPeerInFlightEntry,
   type UpstreamBacklogPreviewResult,
   type UpstreamPendingFeedResult,
   type UpstreamRadarOverviewItem,
@@ -557,6 +601,10 @@ const selectedCreatorId = ref<number | null>(null);
 const selectedSubscriptionId = ref<number | null>(null);
 const selectedDetailSource = ref<string | null>(null);
 const reconciliation = ref<CreatorReconciliationResult | null>(null);
+let loadAllSeq = 0;
+let pendingFeedSeq = 0;
+let coldStartSeq = 0;
+let backlogPreviewSeq = 0;
 let selectCreatorSeq = 0;
 let suppressNextGroupAutoSelect = false;
 const confirmingRemoveSubId = ref<number | null>(null);
@@ -565,9 +613,10 @@ const confirmingIgnoreAllMissing = ref(false);
 
 // Cross-view shared staging cart (held in parent so switching feed <-> creators never loses selection)
 const cartSelection = ref<Map<number, RadarCartItem>>(new Map());
+const lastPeerSkipEntries = ref<SkippedPeerInFlightEntry[]>([]);
 const pendingPeerDuplicateRetry = ref<
-  | { kind: 'entries'; entryIds: number[]; explicitSource: string | null | undefined }
-  | { kind: 'whole_creator'; creatorId: number; source: string; subscriptionId: number; creatorName: string }
+  | { kind: 'entries'; entryIds: number[]; explicitSource: string | null | undefined; batchId?: string }
+  | { kind: 'whole_creator'; creatorId: number; source: string; subscriptionId: number; creatorName: string; batchId?: string }
   | null
 >(null);
 
@@ -640,7 +689,10 @@ const persistentPartialSyncAlertSources = computed(() => {
       ? visibleSources.value
       : sources.value;
   return scope.filter(
-    (src) => src.lastSyncStatus === 'partial' || (src.lastSyncStatus === 'circuit_open' && Boolean(src.lastSyncError))
+    (src) =>
+      src.lastSyncStatus === 'partial' ||
+      (src.lastSyncStatus === 'circuit_open' && Boolean(src.lastSyncError)) ||
+      (src.lastSyncStatus === 'error' && Boolean(src.lastSyncError))
   );
 });
 const preferredModalSource = computed(
@@ -712,20 +764,33 @@ const cartCreatorCount = computed(() => {
 const cartHasOtherCreators = computed(
   () =>
     cartSelection.value.size > 0 &&
-    [...cartSelection.value.values()].some(
-      (item) =>
+    [...cartSelection.value.values()].some((item) => {
+      if (reconciliation.value && item.subscriptionId !== undefined) {
+        return item.subscriptionId !== reconciliation.value.subscriptionId;
+      }
+      return (
         item.creatorId !== selectedCreatorId.value ||
         (reconciliation.value !== null && item.source !== reconciliation.value.source)
-    )
+      );
+    })
 );
+
+function clearPendingPeerDuplicateState() {
+  pendingPeerDuplicateRetry.value = null;
+  lastPeerSkipEntries.value = [];
+}
 
 async function setSourceFilter(nextSource: string) {
   if (selectedSourceFilter.value === nextSource) return;
+  clearPendingPeerDuplicateState();
   selectedSourceFilter.value = nextSource;
   await loadAll();
 }
 
 function setViewMode(mode: RadarViewMode, options?: { skipAutoSelect?: boolean }) {
+  if (viewMode.value !== mode) {
+    clearPendingPeerDuplicateState();
+  }
   viewMode.value = mode;
   try {
     if (typeof localStorage !== 'undefined') {
@@ -744,6 +809,7 @@ function setViewMode(mode: RadarViewMode, options?: { skipAutoSelect?: boolean }
 }
 
 function handleToggleCartEntry(payload: { item: RadarCartItem; checked: boolean }) {
+  clearPendingPeerDuplicateState();
   const next = new Map(cartSelection.value);
   if (payload.checked) {
     next.set(payload.item.entryId, payload.item);
@@ -754,6 +820,7 @@ function handleToggleCartEntry(payload: { item: RadarCartItem; checked: boolean 
 }
 
 function handleSetCartEntries(payload: { items: RadarCartItem[]; checked: boolean }) {
+  clearPendingPeerDuplicateState();
   const next = new Map(cartSelection.value);
   for (const item of payload.items) {
     if (payload.checked) {
@@ -773,6 +840,7 @@ function switchCartToNewBatch() {
 
 function clearCartSelection() {
   lastAmbiguousSkipTargets.value = [];
+  clearPendingPeerDuplicateState();
   if (cartSelection.value.size === 0) return;
   cartSelection.value = new Map();
 }
@@ -791,7 +859,8 @@ function removeEntryIdsFromCart(entryIds: readonly number[]) {
 
 function pruneCartAgainstPendingFeed(
   feedResult: UpstreamPendingFeedResult | null,
-  latestOverview: readonly UpstreamRadarOverviewItem[]
+  latestOverview: readonly UpstreamRadarOverviewItem[],
+  requestFilterSrc: string | undefined
 ) {
   if (!feedResult || cartSelection.value.size === 0) return;
   const eligibleIds = new Set<number>();
@@ -802,19 +871,23 @@ function pruneCartAgainstPendingFeed(
       }
     }
   }
+  const overviewBySubId = new Map<number, UpstreamRadarOverviewItem>();
   const overviewByKey = new Map<string, UpstreamRadarOverviewItem>();
   for (const item of latestOverview) {
+    overviewBySubId.set(item.subscriptionId, item);
     overviewByKey.set(`${item.source}::${item.creatorId}`, item);
   }
-  // Adjudicate strictly by latest overview & pendingFeed (NEVER consult stale reconciliation.value):
+  // Adjudicate strictly by latest overview & pendingFeed for the EXACT filter source of that request
+  // (NEVER read live activeSourceFilterParam.value and NEVER consult stale reconciliation.value):
   // - owned creators: must exist as unstaged entry in latest pendingFeed;
   // - roster_only creators: excluded from pendingFeed by design, preserved until refreshed via selectCreator().
   const next = new Map(cartSelection.value);
   let changed = false;
-  const activeFilter = activeSourceFilterParam.value;
   for (const [entryId, item] of next.entries()) {
-    if (activeFilter && item.source !== activeFilter) continue;
-    const ovItem = overviewByKey.get(`${item.source}::${item.creatorId}`);
+    if (requestFilterSrc && item.source !== requestFilterSrc) continue;
+    const ovItem =
+      (item.subscriptionId !== undefined ? overviewBySubId.get(item.subscriptionId) : undefined) ??
+      overviewByKey.get(`${item.source}::${item.creatorId}`);
     if (ovItem && !isOwnedItem(ovItem)) {
       continue;
     }
@@ -870,7 +943,7 @@ const summary = computed<UpstreamRadarSummary | null>(() => {
   let totalLikelyOwnedConfirmable = 0;
   let ownedLikelyOwnedConfirmable = 0;
   let totalIgnored = 0;
-  let circuitOpenCount = 0;
+  const circuitOpenCreatorIds = new Set<number>();
   let lastSyncedAt: string | null = null;
 
   const activeSourcesScope = activeSourceFilterParam.value
@@ -899,7 +972,7 @@ const summary = computed<UpstreamRadarSummary | null>(() => {
     totalLikelyOwned += item.counts.likelyOwnedUnaccepted;
     totalLikelyOwnedConfirmable += item.counts.likelyOwnedConfirmable;
     totalIgnored += item.counts.ignored ?? 0;
-    if (item.circuitBreakerTripped) circuitOpenCount += 1;
+    if (item.circuitBreakerTripped) circuitOpenCreatorIds.add(item.creatorId);
   }
   return {
     enabledSources: activeSourcesScope.filter((s) => s.enabled).length,
@@ -917,7 +990,7 @@ const summary = computed<UpstreamRadarSummary | null>(() => {
     totalLikelyOwnedConfirmable,
     ownedLikelyOwnedConfirmable,
     totalIgnored,
-    circuitOpenCount,
+    circuitOpenCount: circuitOpenCreatorIds.size,
     lastSyncedAt
   };
 });
@@ -932,44 +1005,97 @@ const filteredOverview = computed(() => {
   const query = creatorSearch.value.trim().toLowerCase();
   const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
 
-  const list = base.filter((item) => {
+  // Group by unique creatorId BEFORE filtering and sorting so:
+  // 1) Aggregated multi-source metrics drive sorting (e.g. 3+3=6 sorts before 4);
+  // 2) Matching quick filters retain ALL sibling source chips of the matched creator.
+  interface CreatorAggregate {
+    creatorId: number;
+    creatorName: string;
+    preference: string | null;
+    subscriptions: UpstreamRadarOverviewItem[];
+    totalNetMissing: number;
+    totalConfirmable: number;
+    totalLikelyOwned: number;
+    latestModifiedMs: number;
+  }
+  const byCreator = new Map<number, CreatorAggregate>();
+  for (const item of base) {
+    const modMs = parseTimestampMs(item.lastModifiedGmt);
+    let group = byCreator.get(item.creatorId);
+    if (!group) {
+      group = {
+        creatorId: item.creatorId,
+        creatorName: item.creatorName,
+        preference: item.preference,
+        subscriptions: [item],
+        totalNetMissing: item.counts.netMissing,
+        totalConfirmable: item.counts.likelyOwnedConfirmable,
+        totalLikelyOwned: item.counts.likelyOwnedUnaccepted,
+        latestModifiedMs: modMs
+      };
+      byCreator.set(item.creatorId, group);
+      continue;
+    }
+    group.subscriptions.push(item);
+    group.totalNetMissing += item.counts.netMissing;
+    group.totalConfirmable += item.counts.likelyOwnedConfirmable;
+    group.totalLikelyOwned += item.counts.likelyOwnedUnaccepted;
+    if (modMs > group.latestModifiedMs) {
+      group.latestModifiedMs = modMs;
+    }
+    if (group.preference !== 'liked' && item.preference === 'liked') {
+      group.preference = 'liked';
+    }
+  }
+
+  const matchedGroups = [...byCreator.values()].filter((group) => {
     if (query) {
-      const hay = `${item.creatorName} ${item.collectionTitle} ${item.sourceCollectionId}`.toLowerCase();
+      const hay = group.subscriptions
+        .map((sub) => `${sub.creatorName} ${sub.collectionTitle} ${sub.sourceCollectionId}`)
+        .join(' ')
+        .toLowerCase();
       if (!hay.includes(query)) return false;
     }
-    if (creatorOnlyWithMissing.value && item.counts.netMissing === 0) return false;
-    if (creatorOnlyRecent7d.value && parseTimestampMs(item.lastModifiedGmt) < sevenDaysAgoMs) return false;
-    if (creatorOnlyLiked.value && item.preference !== 'liked') return false;
-    if (creatorOnlyConfirmable.value && item.counts.likelyOwnedConfirmable === 0) return false;
+    if (creatorOnlyWithMissing.value && group.totalNetMissing === 0) return false;
+    if (creatorOnlyRecent7d.value && group.latestModifiedMs < sevenDaysAgoMs) return false;
+    if (creatorOnlyLiked.value && group.preference !== 'liked') return false;
+    if (creatorOnlyConfirmable.value && group.totalConfirmable === 0) return false;
     return true;
   });
 
-  const sorted = [...list];
-  sorted.sort((a, b) => {
+  matchedGroups.sort((a, b) => {
     if (creatorSort.value === 'recent_modified') {
-      const diff = parseTimestampMs(b.lastModifiedGmt) - parseTimestampMs(a.lastModifiedGmt);
-      if (diff !== 0) return diff;
-      if (b.counts.netMissing !== a.counts.netMissing) return b.counts.netMissing - a.counts.netMissing;
+      if (b.latestModifiedMs !== a.latestModifiedMs) return b.latestModifiedMs - a.latestModifiedMs;
+      if (b.totalNetMissing !== a.totalNetMissing) return b.totalNetMissing - a.totalNetMissing;
       return a.creatorName.localeCompare(b.creatorName, 'zh-Hans-CN');
     }
     if (creatorSort.value === 'net_missing_desc') {
-      if (b.counts.netMissing !== a.counts.netMissing) return b.counts.netMissing - a.counts.netMissing;
-      return parseTimestampMs(b.lastModifiedGmt) - parseTimestampMs(a.lastModifiedGmt);
+      if (b.totalNetMissing !== a.totalNetMissing) return b.totalNetMissing - a.totalNetMissing;
+      return b.latestModifiedMs - a.latestModifiedMs;
     }
     if (creatorSort.value === 'confirmable_desc') {
-      if (b.counts.likelyOwnedConfirmable !== a.counts.likelyOwnedConfirmable) {
-        return b.counts.likelyOwnedConfirmable - a.counts.likelyOwnedConfirmable;
-      }
-      return b.counts.likelyOwnedUnaccepted - a.counts.likelyOwnedUnaccepted;
+      if (b.totalConfirmable !== a.totalConfirmable) return b.totalConfirmable - a.totalConfirmable;
+      return b.totalLikelyOwned - a.totalLikelyOwned;
     }
     if (creatorSort.value === 'liked_first') {
       const prefRank = (p: string | null) => (p === 'liked' ? 0 : p === 'kept' ? 1 : 2);
       if (prefRank(a.preference) !== prefRank(b.preference)) return prefRank(a.preference) - prefRank(b.preference);
-      return parseTimestampMs(b.lastModifiedGmt) - parseTimestampMs(a.lastModifiedGmt);
+      return b.latestModifiedMs - a.latestModifiedMs;
     }
     return a.creatorName.localeCompare(b.creatorName, 'zh-Hans-CN');
   });
-  return sorted;
+
+  const flattened: UpstreamRadarOverviewItem[] = [];
+  for (const group of matchedGroups) {
+    const subs = [...group.subscriptions].sort((a, b) => {
+      if (b.counts.netMissing !== a.counts.netMissing) return b.counts.netMissing - a.counts.netMissing;
+      const modDiff = parseTimestampMs(b.lastModifiedGmt) - parseTimestampMs(a.lastModifiedGmt);
+      if (modDiff !== 0) return modDiff;
+      return a.subscriptionId - b.subscriptionId;
+    });
+    flattened.push(...subs);
+  }
+  return flattened;
 });
 
 watch(activeCreatorGroup, () => {
@@ -999,15 +1125,17 @@ async function loadStagingBatchesQuiet() {
   }
 }
 
-async function loadPendingFeedQuiet(): Promise<UpstreamPendingFeedResult | null> {
+async function loadPendingFeedQuiet(explicitFilterSrc?: string): Promise<UpstreamPendingFeedResult | null> {
+  const seq = ++pendingFeedSeq;
   pendingFeedLoading.value = true;
   pendingFeedError.value = '';
   try {
-    const filterSrc = activeSourceFilterParam.value;
+    const filterSrc = explicitFilterSrc !== undefined ? explicitFilterSrc : activeSourceFilterParam.value;
     const res = await fetchUpstreamPendingFeed({
       ...(filterSrc ? { source: filterSrc } : {}),
       excludeInFlight: true
     });
+    if (seq !== pendingFeedSeq) return null;
     if (res && Array.isArray(res.creators)) {
       pendingFeed.value = res;
       pendingFeedError.value = '';
@@ -1015,33 +1143,41 @@ async function loadPendingFeedQuiet(): Promise<UpstreamPendingFeedResult | null>
     }
     return null;
   } catch (cause) {
+    if (seq !== pendingFeedSeq) return null;
     pendingFeedError.value = cause instanceof Error ? cause.message : '加载待补新更总览失败';
     return null;
   } finally {
-    pendingFeedLoading.value = false;
+    if (seq === pendingFeedSeq) {
+      pendingFeedLoading.value = false;
+    }
   }
 }
 
 async function loadAll() {
+  const seq = ++loadAllSeq;
   loading.value = true;
   error.value = '';
-  pendingPeerDuplicateRetry.value = null;
+  clearPendingPeerDuplicateState();
   confirmingRemoveSubId.value = null;
   confirmingBatchRemoveRoster.value = false;
   confirmingIgnoreAllMissing.value = false;
   try {
     const filterSrc = activeSourceFilterParam.value;
     const [feedRes, srcRes, ovRes] = await Promise.all([
-      loadPendingFeedQuiet(),
+      loadPendingFeedQuiet(filterSrc),
       fetchUpstreamSources(),
       fetchUpstreamOverview(filterSrc)
     ]);
+    if (seq !== loadAllSeq) return;
     sources.value = srcRes.sources;
     if (
       selectedSourceFilter.value !== 'all' &&
       !srcRes.sources.some((s) => s.source === selectedSourceFilter.value)
     ) {
       selectedSourceFilter.value = 'all';
+      // Filter source vanished: re-fetch unfiltered all-source view so UI never stays stuck on stale filtered rows.
+      await loadAll();
+      return;
     }
     overview.value = ovRes.items;
     hasLoadedOnce.value = true;
@@ -1056,8 +1192,8 @@ async function loadAll() {
       reconciliation.value = null;
     }
 
-    // Prune cart ONLY after latest ovRes.items arrives (and after clearing stale reconciliation in feed mode)
-    pruneCartAgainstPendingFeed(feedRes, ovRes.items);
+    // Prune cart ONLY after latest ovRes.items arrives and strictly under THIS request's `filterSrc`
+    pruneCartAgainstPendingFeed(feedRes, ovRes.items, filterSrc);
 
     const candidates = filteredOverview.value.length > 0 ? filteredOverview.value : ovRes.items;
     if (candidates.length > 0) {
@@ -1076,9 +1212,12 @@ async function loadAll() {
       reconciliation.value = null;
     }
   } catch (cause) {
+    if (seq !== loadAllSeq) return;
     error.value = cause instanceof Error ? cause.message : '加载追更雷达数据失败';
   } finally {
-    loading.value = false;
+    if (seq === loadAllSeq) {
+      loading.value = false;
+    }
   }
 }
 
@@ -1145,7 +1284,11 @@ async function selectCreator(
       );
       const staleIds: number[] = [];
       for (const [entryId, item] of cartSelection.value.entries()) {
-        if (item.creatorId === nextRec.creatorId && item.source === nextRec.source && !validIds.has(entryId)) {
+        const belongsToCurrentSub =
+          item.subscriptionId !== undefined
+            ? item.subscriptionId === nextRec.subscriptionId
+            : item.creatorId === nextRec.creatorId && item.source === nextRec.source;
+        if (belongsToCurrentSub && !validIds.has(entryId)) {
           staleIds.push(entryId);
         }
       }
@@ -1177,7 +1320,7 @@ function clearFeedbackMessages() {
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
-  pendingPeerDuplicateRetry.value = null;
+  clearPendingPeerDuplicateState();
 }
 
 function openConfigModal() {
@@ -1218,6 +1361,18 @@ async function saveConfig(payload: {
   }
 }
 
+function closeColdStartModal() {
+  coldStartSeq += 1;
+  scanningIndex.value = false;
+  showColdStart.value = false;
+}
+
+function closeBacklogModal() {
+  backlogPreviewSeq += 1;
+  backlogLoading.value = false;
+  showGlobalBacklog.value = false;
+}
+
 async function openColdStartWizard() {
   showMaintenanceMenu.value = false;
   clearFeedbackMessages();
@@ -1244,19 +1399,25 @@ async function changeColdStartSource(nextSource: string) {
 }
 
 async function scanColdStartIndex() {
+  const seq = ++coldStartSeq;
   const targetSource = coldStartSource.value || preferredModalSource.value || 'ecytt';
   coldStartSource.value = targetSource;
   scanningIndex.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
-  pendingPeerDuplicateRetry.value = null;
+  clearPendingPeerDuplicateState();
   try {
-    coldStartPreview.value = await previewUpstreamColdStart(targetSource);
+    const previewRes = await previewUpstreamColdStart(targetSource);
+    if (seq !== coldStartSeq) return;
+    coldStartPreview.value = previewRes;
   } catch (cause) {
+    if (seq !== coldStartSeq) return;
     error.value = cause instanceof Error ? cause.message : '拉取上游目录索引失败';
   } finally {
-    scanningIndex.value = false;
+    if (seq === coldStartSeq) {
+      scanningIndex.value = false;
+    }
   }
 }
 
@@ -1318,6 +1479,7 @@ async function runSync(options: { creatorId?: number; source?: string; subscript
       ...(options.force !== undefined ? { force: options.force } : {})
     };
 
+    let syncFailureMsg = '';
     if (targetSources.length === 1) {
       const result = await triggerUpstreamSync(targetSources[0]!, syncPayload);
       notice.value =
@@ -1333,6 +1495,7 @@ async function runSync(options: { creatorId?: number; source?: string; subscript
             : '') +
         '。';
     } else {
+      let succeededCount = 0;
       let totalUpdated = 0;
       let totalUnchanged = 0;
       let totalCircuitOpen = 0;
@@ -1342,6 +1505,7 @@ async function runSync(options: { creatorId?: number; source?: string; subscript
       for (const src of targetSources) {
         try {
           const result = await triggerUpstreamSync(src, syncPayload);
+          succeededCount += 1;
           totalUpdated += result.updatedCount;
           totalUnchanged += result.unchangedCount;
           totalCircuitOpen += result.circuitOpenCount;
@@ -1353,17 +1517,25 @@ async function runSync(options: { creatorId?: number; source?: string; subscript
           failedSourceErrors.push(`${src}：${cause instanceof Error ? cause.message : '同步失败'}`);
         }
       }
+      const siteScopeText =
+        failedSourceErrors.length > 0
+          ? `成功 ${succeededCount}/${targetSources.length} 个站点`
+          : `${targetSources.length} 个站点`;
       notice.value =
-        `多站检查完成（${targetSources.length} 个站点）：更新 ${totalUpdated} 篇、无变化 ${totalUnchanged} 篇` +
+        `多站检查完成（${siteScopeText}）：更新 ${totalUpdated} 篇、无变化 ${totalUnchanged} 篇` +
         (totalCircuitOpen > 0 ? `、熔断保护 ${totalCircuitOpen} 篇` : '') +
         (totalError > 0 ? `、失败 ${totalError} 篇` : '') +
         (incompleteSources.length > 0 ? `（${incompleteSources.join(' / ')} 未完整同步，游标未前推）` : '') +
         '。';
       if (failedSourceErrors.length > 0) {
-        error.value = `部分站点检查失败：${failedSourceErrors.join('；')}`;
+        syncFailureMsg = `部分站点检查失败：${failedSourceErrors.join('；')}`;
       }
     }
     await loadAll();
+    // Apply partial multi-source sync failure AFTER loadAll() so loadAll() never wipes the alert.
+    if (syncFailureMsg) {
+      error.value = syncFailureMsg;
+    }
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '检查新更新失败';
@@ -1385,45 +1557,98 @@ function formatAmbiguousSkipNote(
   return `，已拦截同编号冲突 ${count} 条${sampleText}并保留勾选`;
 }
 
-function isPeerDuplicateError(cause: unknown): boolean {
-  if (cause && typeof cause === 'object' && 'code' in cause && (cause as { code?: unknown }).code === 'PEER_SOURCE_ALREADY_IN_FLIGHT') {
-    return true;
+function formatPeerSkipEntriesSummary(entries: readonly SkippedPeerInFlightEntry[]): string {
+  return entries
+    .slice(0, 5)
+    .map((item) => {
+      const orderPrefix = item.sourceOrder !== null ? `NO.${String(item.sourceOrder).padStart(3, '0')} ` : '';
+      const peersText = item.peerMatches
+        .map((pm) => `${pm.source}${pm.stagingBatchId ? ` 批次 ${pm.stagingBatchId}` : ''}`)
+        .join(' / ');
+      return `${item.creatorName}（${item.source}）${orderPrefix}${item.cleanTitle} → 已在 ${peersText} 排批`;
+    })
+    .join('；') + (entries.length > 5 ? ` 等共 ${entries.length} 条` : '');
+}
+
+function extractPeerSkipEntriesFromError(cause: unknown): SkippedPeerInFlightEntry[] {
+  const payload =
+    cause instanceof RequestError
+      ? cause.payload
+      : cause && typeof cause === 'object' && 'payload' in cause
+        ? (cause as { payload?: unknown }).payload
+        : null;
+  if (payload && typeof payload === 'object' && Array.isArray((payload as { skippedPeerInFlightEntries?: unknown }).skippedPeerInFlightEntries)) {
+    return (payload as { skippedPeerInFlightEntries: SkippedPeerInFlightEntry[] }).skippedPeerInFlightEntries;
   }
-  return cause instanceof Error && cause.message.includes('已在其他上游源');
+  return [];
+}
+
+function isPeerDuplicateError(cause: unknown): boolean {
+  if (cause instanceof RequestError) {
+    const payloadCode =
+      cause.payload && typeof cause.payload === 'object' ? (cause.payload as { code?: unknown }).code : undefined;
+    if (payloadCode === 'PEER_SOURCE_ALREADY_IN_FLIGHT') return true;
+  }
+  if (cause && typeof cause === 'object') {
+    const payload = 'payload' in cause ? (cause as { payload?: unknown }).payload : undefined;
+    if (payload && typeof payload === 'object' && (payload as { code?: unknown }).code === 'PEER_SOURCE_ALREADY_IN_FLIGHT') {
+      return true;
+    }
+    if ('code' in cause && (cause as { code?: unknown }).code === 'PEER_SOURCE_ALREADY_IN_FLIGHT') {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function enqueueSelectedToStaging(
   entryIds: number[],
   explicitSource?: string | null,
-  options: { allowPeerDuplicate?: boolean } = {}
+  options: { allowPeerDuplicate?: boolean; batchId?: string } = {}
 ) {
   if (entryIds.length === 0) return;
   // Critical mixed-source cart fix: explicitSource === null means multi-source cart -> OMIT `source`!
   const resolvedSource = explicitSource === null ? undefined : (explicitSource ?? reconciliation.value?.source);
+  const effectiveBatchId = options.batchId !== undefined ? options.batchId : targetStagingBatchId.value;
   loading.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
-  pendingPeerDuplicateRetry.value = null;
+  clearPendingPeerDuplicateState();
   try {
     const res = await createOrAppendUpstreamStagingBatch({
-      ...(targetStagingBatchId.value ? { batchId: targetStagingBatchId.value } : {}),
+      ...(effectiveBatchId ? { batchId: effectiveBatchId } : {}),
       entryIds,
       ...(resolvedSource ? { source: resolvedSource } : {}),
       ...(options.allowPeerDuplicate ? { allowPeerDuplicate: true } : {})
     });
-    // Keep entries that were skipped due to same-order/same-filename collision selected in cart so the user sees them.
+    // Keep entries skipped due to same-filename collision OR cross-site peer-in-flight selected in cart.
     const skippedAmbiguous = res.skippedAmbiguousTargets ?? [];
+    const skippedPeers = res.skippedPeerInFlightEntries ?? [];
     lastAmbiguousSkipTargets.value = skippedAmbiguous;
-    const ambiguousIds = new Set(skippedAmbiguous.map((item) => item.entryId));
-    removeEntryIdsFromCart(entryIds.filter((id) => !ambiguousIds.has(id)));
+    const retainedIds = new Set<number>([
+      ...skippedAmbiguous.map((item) => item.entryId),
+      ...skippedPeers.map((item) => item.entryId)
+    ]);
+    removeEntryIdsFromCart(entryIds.filter((id) => !retainedIds.has(id)));
     targetStagingBatchId.value = res.batch.id;
     lastEnqueuedBatchId.value = res.batch.id;
+    const postLoadPeerSkipEntries = skippedPeers;
+    const postLoadPeerRetry =
+      !options.allowPeerDuplicate && skippedPeers.length > 0
+        ? {
+            kind: 'entries' as const,
+            entryIds: skippedPeers.map((item) => item.entryId),
+            explicitSource:
+              new Set(skippedPeers.map((item) => item.source)).size === 1 ? skippedPeers[0]!.source : null,
+            batchId: res.batch.id
+          }
+        : null;
     notice.value =
       `已将 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
       (res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : '') +
       (res.skippedPeerInFlightCount && res.skippedPeerInFlightCount > 0
-        ? `，自动跳过他站已在途 ${res.skippedPeerInFlightCount} 条`
+        ? `，自动跳过他站已在途 ${res.skippedPeerInFlightCount} 条并保留勾选`
         : '') +
       (res.skippedIneligibleCount && res.skippedIneligibleCount > 0
         ? `，跳过已忽略/已核销 ${res.skippedIneligibleCount} 条`
@@ -1431,11 +1656,21 @@ async function enqueueSelectedToStaging(
       formatAmbiguousSkipNote(res.skippedAmbiguousTargetCount, res.skippedAmbiguousTargets) +
       '）。';
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
+    if (postLoadPeerRetry) {
+      lastPeerSkipEntries.value = postLoadPeerSkipEntries;
+      pendingPeerDuplicateRetry.value = postLoadPeerRetry;
+    }
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '加入转存批次失败';
     if (!options.allowPeerDuplicate && isPeerDuplicateError(cause)) {
-      pendingPeerDuplicateRetry.value = { kind: 'entries', entryIds: [...entryIds], explicitSource };
+      lastPeerSkipEntries.value = extractPeerSkipEntriesFromError(cause);
+      pendingPeerDuplicateRetry.value = {
+        kind: 'entries',
+        entryIds: [...entryIds],
+        explicitSource,
+        batchId: effectiveBatchId || undefined
+      };
     }
   } finally {
     loading.value = false;
@@ -1455,36 +1690,69 @@ async function enqueueCartToStaging(options: { allowPeerDuplicate?: boolean } = 
   );
 }
 
-async function enqueueWholeCreatorToStaging(options: { allowPeerDuplicate?: boolean } = {}) {
-  if (!reconciliation.value) return;
-  const targetCreatorId = reconciliation.value.creatorId;
-  const targetSource = reconciliation.value.source;
-  const targetCreatorName = reconciliation.value.creatorName;
-  const targetSubscriptionId = reconciliation.value.subscriptionId;
+async function enqueueWholeCreatorToStaging(
+  options: {
+    allowPeerDuplicate?: boolean;
+    batchId?: string;
+    target?: { creatorId: number; source: string; subscriptionId: number; creatorName: string };
+  } = {}
+) {
+  const resolvedTarget =
+    options.target ??
+    (reconciliation.value
+      ? {
+          creatorId: reconciliation.value.creatorId,
+          source: reconciliation.value.source,
+          subscriptionId: reconciliation.value.subscriptionId,
+          creatorName: reconciliation.value.creatorName
+        }
+      : null);
+  if (!resolvedTarget) return;
+  const { creatorId: targetCreatorId, source: targetSource, creatorName: targetCreatorName, subscriptionId: targetSubscriptionId } =
+    resolvedTarget;
+  const effectiveBatchId = options.batchId !== undefined ? options.batchId : targetStagingBatchId.value;
   loading.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
-  pendingPeerDuplicateRetry.value = null;
+  clearPendingPeerDuplicateState();
   try {
     const res = await createOrAppendUpstreamStagingBatch({
-      ...(targetStagingBatchId.value ? { batchId: targetStagingBatchId.value } : {}),
+      ...(effectiveBatchId ? { batchId: effectiveBatchId } : {}),
       subscriptionIds: [targetSubscriptionId],
       source: targetSource,
       ...(options.allowPeerDuplicate ? { allowPeerDuplicate: true } : {})
     });
-    // Clear this creator's successfully enqueued entries from cart while retaining ambiguous collisions
-    const ambiguousIds = new Set((res.skippedAmbiguousTargets ?? []).map((item) => item.entryId));
-    lastAmbiguousSkipTargets.value = res.skippedAmbiguousTargets ?? [];
+    // Clear ONLY this subscription's successfully enqueued entries from cart while retaining ambiguous & peer-skipped items
+    const skippedAmbiguous = res.skippedAmbiguousTargets ?? [];
+    const skippedPeers = res.skippedPeerInFlightEntries ?? [];
+    const retainedIds = new Set<number>([
+      ...skippedAmbiguous.map((item) => item.entryId),
+      ...skippedPeers.map((item) => item.entryId)
+    ]);
+    lastAmbiguousSkipTargets.value = skippedAmbiguous;
     const creatorEntryIds = [...cartSelection.value.values()]
-      .filter(
-        (item) =>
-          item.creatorId === targetCreatorId && item.source === targetSource && !ambiguousIds.has(item.entryId)
-      )
+      .filter((item) => {
+        const belongsToSub =
+          item.subscriptionId !== undefined
+            ? item.subscriptionId === targetSubscriptionId
+            : item.creatorId === targetCreatorId && item.source === targetSource;
+        return belongsToSub && !retainedIds.has(item.entryId);
+      })
       .map((item) => item.entryId);
     removeEntryIdsFromCart(creatorEntryIds);
     targetStagingBatchId.value = res.batch.id;
     lastEnqueuedBatchId.value = res.batch.id;
+    const postLoadPeerSkipEntries = skippedPeers;
+    const postLoadPeerRetry =
+      !options.allowPeerDuplicate && skippedPeers.length > 0
+        ? {
+            kind: 'entries' as const,
+            entryIds: skippedPeers.map((item) => item.entryId),
+            explicitSource: targetSource,
+            batchId: res.batch.id
+          }
+        : null;
     notice.value =
       `已将 ${targetCreatorName} 的 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
       (res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : '') +
@@ -1494,16 +1762,22 @@ async function enqueueWholeCreatorToStaging(options: { allowPeerDuplicate?: bool
       formatAmbiguousSkipNote(res.skippedAmbiguousTargetCount, res.skippedAmbiguousTargets) +
       '）。';
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
+    if (postLoadPeerRetry) {
+      lastPeerSkipEntries.value = postLoadPeerSkipEntries;
+      pendingPeerDuplicateRetry.value = postLoadPeerRetry;
+    }
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '整位博主加入转存批次失败';
     if (!options.allowPeerDuplicate && isPeerDuplicateError(cause)) {
+      lastPeerSkipEntries.value = extractPeerSkipEntriesFromError(cause);
       pendingPeerDuplicateRetry.value = {
         kind: 'whole_creator',
         creatorId: targetCreatorId,
         source: targetSource,
         subscriptionId: targetSubscriptionId,
-        creatorName: targetCreatorName
+        creatorName: targetCreatorName,
+        batchId: effectiveBatchId || undefined
       };
     }
   } finally {
@@ -1514,11 +1788,23 @@ async function enqueueWholeCreatorToStaging(options: { allowPeerDuplicate?: bool
 async function retryPendingPeerDuplicateOverride() {
   const retry = pendingPeerDuplicateRetry.value;
   if (!retry) return;
-  pendingPeerDuplicateRetry.value = null;
+  clearPendingPeerDuplicateState();
   if (retry.kind === 'entries') {
-    await enqueueSelectedToStaging(retry.entryIds, retry.explicitSource, { allowPeerDuplicate: true });
+    await enqueueSelectedToStaging(retry.entryIds, retry.explicitSource, {
+      allowPeerDuplicate: true,
+      batchId: retry.batchId
+    });
   } else {
-    await enqueueWholeCreatorToStaging({ allowPeerDuplicate: true });
+    await enqueueWholeCreatorToStaging({
+      allowPeerDuplicate: true,
+      batchId: retry.batchId,
+      target: {
+        creatorId: retry.creatorId,
+        source: retry.source,
+        subscriptionId: retry.subscriptionId,
+        creatorName: retry.creatorName
+      }
+    });
   }
 }
 
@@ -1628,16 +1914,22 @@ async function changeBacklogSource(nextSource: string) {
 }
 
 async function loadGlobalBacklogPreview() {
+  const seq = ++backlogPreviewSeq;
   const targetSource = backlogSource.value || preferredModalSource.value || 'ecytt';
   backlogSource.value = targetSource;
   backlogLoading.value = true;
   error.value = '';
   try {
-    backlogPreview.value = await fetchUpstreamBacklogPreview(targetSource);
+    const res = await fetchUpstreamBacklogPreview(targetSource);
+    if (seq !== backlogPreviewSeq) return;
+    backlogPreview.value = res;
   } catch (cause) {
+    if (seq !== backlogPreviewSeq) return;
     error.value = cause instanceof Error ? cause.message : '加载全库旧账预览失败';
   } finally {
-    backlogLoading.value = false;
+    if (seq === backlogPreviewSeq) {
+      backlogLoading.value = false;
+    }
   }
 }
 

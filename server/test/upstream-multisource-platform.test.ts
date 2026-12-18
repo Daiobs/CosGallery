@@ -35,15 +35,23 @@ function createSyntheticPeerAdapterClass(
     override readonly defaultCategorySlugs = ['synth-cosplay'] as const;
     override readonly defaultExcludedCategoryIds = [] as const;
     override readonly supportsAutomatedStaging: boolean;
+    private readonly collectionUrlNull: boolean;
 
-    constructor(options: { source: string; displayName: string; supportsAutomatedStaging: boolean }) {
+    constructor(options: {
+      source: string;
+      displayName: string;
+      supportsAutomatedStaging: boolean;
+      collectionUrlNull?: boolean;
+    }) {
       super();
       this.source = options.source;
       this.defaultDisplayName = options.displayName;
       this.supportsAutomatedStaging = options.supportsAutomatedStaging;
+      this.collectionUrlNull = options.collectionUrlNull ?? false;
     }
 
     override buildCollectionUrl(domain: string | null | undefined, sourceCollectionId: string): string | null {
+      if (this.collectionUrlNull) return null;
       const cleanDomain = domain?.trim();
       if (!cleanDomain) return null;
       const numericId = /^post:(\d+)$/i.exec(sourceCollectionId.trim())?.[1] ?? sourceCollectionId.trim();
@@ -61,11 +69,10 @@ function createSyntheticPeerAdapterClass(
       const prefixMatch = /^(.+?)\s*(?:合集|写真集|图包).*$/u.exec(cleaned);
       const name = (prefixMatch?.[1] ?? cleaned).trim();
       return {
-        rawTitle: title,
-        primaryName: name || null,
+        primaryName: name || title.trim(),
         aliases: [],
         declaredWorkCount: null,
-        lastUpdateNote: null
+        rawLeadSegment: cleaned
       };
     }
 
@@ -75,32 +82,41 @@ function createSyntheticPeerAdapterClass(
     ): ParsedUpstreamCollection {
       const lines = htmlToPlainLines(post.contentHtml);
       const entries: ParsedUpstreamCollection['entries'] = [];
+      const unparsedLines: string[] = [];
       for (const line of lines) {
         const m = /^NO\.?(\d{1,4})\s+(.+)$/i.exec(line);
-        if (!m) continue;
+        if (!m) {
+          if (line.trim()) unparsedLines.push(line);
+          continue;
+        }
         const order = Number.parseInt(m[1]!, 10);
-        const { body, media } = extractMediaTailBracket(m[2]!);
-        const cleanTitle = stripOptionalLeadingCreator(body, creatorNames);
+        const { strippedText, media } = extractMediaTailBracket(m[2]!);
+        const cleanTitle = stripOptionalLeadingCreator(strippedText, creatorNames);
         entries.push({
           entryKey: `ord:${order}`,
           sourceOrder: order,
           sourceOrderLabel: `NO.${String(order).padStart(3, '0')}`,
+          prefixKind: 'NO',
+          embeddedVol: null,
           rawTitle: line,
           cleanTitle,
-          mediaSummary: media.mediaSummary,
-          declaredImages: media.declaredImages,
-          declaredVideos: media.declaredVideos,
-          declaredBytes: media.declaredBytes,
+          mediaSummary: media?.mediaSummary ?? null,
+          declaredImages: media?.declaredImages ?? null,
+          declaredVideos: media?.declaredVideos ?? null,
+          declaredBytes: media?.declaredBytes ?? null,
+          orderCollision: false,
           contentHash: `synth-${this.source}-${order}`
         });
       }
       return {
         entries,
-        warnings: [],
-        circuitOpen: false,
-        circuitReason: null,
-        declaredWorkCount: entries.length,
-        lastUpdateNote: null
+        lastUpdateNote: null,
+        quoteBlockCount: 0,
+        collapseTriggersStripped: 0,
+        duplicateLinesRemoved: 0,
+        rangeLinesSkipped: 0,
+        unparsedLines,
+        collisionOrders: []
       };
     }
   };
@@ -128,7 +144,12 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
 
   const registeredTempSources: string[] = [];
 
-  function registerTempAdapter(options: { source: string; displayName: string; supportsAutomatedStaging: boolean }) {
+  function registerTempAdapter(options: {
+    source: string;
+    displayName: string;
+    supportsAutomatedStaging: boolean;
+    collectionUrlNull?: boolean;
+  }) {
     const adapter = new SyntheticPeerAdapterCtor(options);
     registerUpstreamAdapter(adapter);
     registeredTempSources.push(options.source);
@@ -314,7 +335,14 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
     source: string,
     creatorId: number,
     wpPostId: number,
-    entries: Array<{ order: number; cleanTitle: string; rawTitle?: string; mediaSummary?: string; bytes?: number }>
+    entries: Array<{
+      order: number;
+      entryKey?: string;
+      cleanTitle: string;
+      rawTitle?: string;
+      mediaSummary?: string;
+      bytes?: number;
+    }>
   ): { subscriptionId: number; entryIds: number[] } {
     const db = databaseManager.connection;
     const subscriptionId = Number(
@@ -337,10 +365,11 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
     );
     for (const item of entries) {
       const padded = String(item.order).padStart(3, '0');
+      const entryKey = item.entryKey ?? `ord:${item.order}`;
       const res = insertEntry.run(
         subscriptionId,
         source,
-        `ord:${item.order}`,
+        entryKey,
         item.order,
         `NO.${padded}`,
         item.rawTitle ?? `NO.${padded} ${item.cleanTitle}`,
@@ -349,7 +378,7 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
         item.bytes ?? 125829120,
         NOW,
         NOW,
-        `hash-${source}-${wpPostId}-${item.order}`
+        `hash-${source}-${wpPostId}-${entryKey}`
       );
       entryIds.push(Number(res.lastInsertRowid));
     }
@@ -396,10 +425,15 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
     const indexRes = await betaAdapter.fetchIndex({
       config: {
         source: 'synth-beta',
+        adapterKind: 'wordpress-synth',
+        displayName: 'Synth Beta',
+        enabled: true,
         mirrorDomains: ['synth-beta.example'],
         activeDomain: 'synth-beta.example',
         categorySlugs: ['synth-cosplay'],
-        excludedCategoryIds: []
+        excludedCategoryIds: [],
+        syncIntervalMinutes: 720,
+        cursorModifiedGmt: null
       },
       fetchImpl,
       dnsLookupImpl
@@ -602,7 +636,7 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
     expect(betaAfterFulfill.buckets.likelyOwnedUnaccepted.some((item) => item.sourceOrder === 5)).toBe(true);
   });
 
-  it('enforces soft cross-site duplicate-staging skip with allowPeerDuplicate override, intra-request dedup, and supportsAutomatedStaging soft-gate', () => {
+  it('enforces soft cross-site duplicate-staging skip with allowPeerDuplicate override, intra-request dedup, and supportsAutomatedStaging soft-gate', async () => {
     registerTempAdapter({
       source: 'synth-beta',
       displayName: 'Synth Beta',
@@ -643,8 +677,16 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
       })
     ).toThrow(/暂未开放自动转存/);
 
-    const unpacker = new SafeArchiveUnpacker(db);
-    expect(unpacker.listRegisteredSources()).toContain('synth-manual');
+    // Use public SafeArchiveUnpacker.scanInbox() (never calling private helpers) to prove synth-manual is recognized
+    const manualInboxRoot = path.join(root, 'manual-unpack-inbox');
+    const manualCreatorDir = path.join(manualInboxRoot, '2026-12-18-b1', 'synth-manual__SynthGuard');
+    fsSync.mkdirSync(manualCreatorDir, { recursive: true });
+    // Write a minimal 7z magic header so detectArchiveMagicFile classifies it as an archive candidate
+    fsSync.writeFileSync(path.join(manualCreatorDir, '001'), Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04]));
+    const unpacker = new SafeArchiveUnpacker({ db });
+    unpacker.saveSettings({ unpackInboxRoot: manualInboxRoot, fileStableSeconds: 0 });
+    const scan = await unpacker.scanInbox();
+    expect(scan.manualItems.some((item) => item.inferredSource === 'synth-manual')).toBe(true);
     const vault = new UpstreamPasswordVault(db);
     const addedPw = vault.addEntry({
       source: 'synth-manual',
@@ -654,6 +696,7 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
     expect(addedPw.source).toBe('synth-manual');
 
     // 2. Intra-request cross-site duplicate pair [ecytt#1, beta#10] skips beta#10 automatically
+    //    AND populates concrete stagingBatchId === mixedBatch.batch.id (P2-1)
     const mixedBatch = staging.createOrAppendBatch({
       entryIds: [ecyttSeed.entryIds[0]!, betaSeed.entryIds[0]!]
     });
@@ -666,23 +709,49 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
         peerMatches: [
           expect.objectContaining({
             source: 'ecytt',
-            entryId: ecyttSeed.entryIds[0]!
+            entryId: ecyttSeed.entryIds[0]!,
+            stagingBatchId: mixedBatch.batch.id
           })
         ]
       })
     ]);
 
-    // 3. Submitting ONLY beta#10 on a new batch throws 409 PEER_SOURCE_ALREADY_IN_FLIGHT
+    // 3. Submitting ONLY beta#10 on a new batch OR appending to an EXISTING batch throws 409 PEER_SOURCE_ALREADY_IN_FLIGHT (P1-1)
+    for (const batchIdArg of [undefined, mixedBatch.batch.id]) {
+      try {
+        staging.createOrAppendBatch({
+          ...(batchIdArg ? { batchId: batchIdArg } : {}),
+          source: 'synth-beta',
+          entryIds: [betaSeed.entryIds[0]!]
+        });
+        expect.fail('Expected 409 PEER_SOURCE_ALREADY_IN_FLIGHT');
+      } catch (err: unknown) {
+        expect(err).toMatchObject({
+          code: 'PEER_SOURCE_ALREADY_IN_FLIGHT',
+          status: 409,
+          details: {
+            skippedPeerInFlightCount: 1,
+            skippedPeerInFlightEntries: [
+              expect.objectContaining({
+                entryId: betaSeed.entryIds[0]!
+              })
+            ]
+          }
+        });
+      }
+    }
+
+    // 3b. Unregistered source fails closed with 404 UNSUPPORTED_SOURCE (P2-5)
     try {
       staging.createOrAppendBatch({
-        source: 'synth-beta',
-        entryIds: [betaSeed.entryIds[0]!]
+        source: 'unregistered-ghost',
+        entryIds: [ecyttSeed.entryIds[1]!]
       });
-      expect.fail('Expected 409 PEER_SOURCE_ALREADY_IN_FLIGHT');
+      expect.fail('Expected 404 UNSUPPORTED_SOURCE');
     } catch (err: unknown) {
       expect(err).toMatchObject({
-        code: 'PEER_SOURCE_ALREADY_IN_FLIGHT',
-        status: 409
+        code: 'UNSUPPORTED_SOURCE',
+        status: 404
       });
     }
 
@@ -906,7 +975,9 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
         INSERT INTO upstream_sources (
           source, adapter_kind, display_name, enabled, mirror_domains_json, active_domain,
           category_slugs_json, excluded_category_ids_json, created_at, updated_at
-        ) VALUES ('synth-beta', 'wordpress-synth', 'Synth Beta', 1, '["synth-beta.example"]', 'synth-beta.example', '["synth-cosplay"]', '[]', '${NOW}', '${NOW}');
+        ) VALUES ('ecytt', 'wordpress-zibll', 'Synth Ecytt', 1, '["upstream-wp.example"]', 'upstream-wp.example', '["cosplay-gallery"]', '[]', '${NOW}', '${NOW}'),
+                 ('synth-beta', 'wordpress-synth', 'Synth Beta', 1, '["synth-beta.example"]', 'synth-beta.example', '["synth-cosplay"]', '[]', '${NOW}', '${NOW}'),
+                 ('costuan', 'wordpress-synth', 'Legacy Costuan Row', 0, '[]', NULL, '[]', '[]', '${NOW}', '${NOW}');
         INSERT INTO archive_catalog_creators (id, canonical_name, normalized_name, seed_source, seed_source_creator_id, created_at, updated_at)
         VALUES (1, 'TrapAlpha', 'trapalpha', 'manual', 'ta-1', '${NOW}', '${NOW}'),
                (2, 'TrapBeta', 'trapbeta', 'manual', 'tb-1', '${NOW}', '${NOW}');
@@ -926,12 +997,18 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
         `UPDATE storage_volumes SET root_path = ?, canonical_root_key = ? WHERE id = 1`
       ).run(path.resolve(galleryRoot), path.resolve(galleryRoot).toLowerCase());
       memDb.exec(`
+        INSERT INTO upstream_subscriptions (
+          id, source, creator_id, source_collection_id, wp_post_id, collection_title, is_active, created_at, updated_at
+        ) VALUES (800, 'costuan', 1, 'post:9009', 9009, 'Bare vs Post Exclusion', 1, '${NOW}', '${NOW}');
         INSERT INTO archive_catalog_collections (id, creator_id, source, source_collection_id, title, observed_at, is_active, created_at, updated_at)
-        VALUES (501, 1, 'costuan', 'post:9001', 'Modern Radar Costuan Collection', '${NOW}', 1, '${NOW}', '${NOW}');
+        VALUES (501, 1, 'costuan', 'post:9001', 'Modern Radar Costuan Collection', '${NOW}', 1, '${NOW}', '${NOW}'),
+               (509, 1, 'costuan', '9009', 'Legacy Bare-Digit Collection Covered By Radar', '${NOW}', 1, '${NOW}', '${NOW}');
         INSERT INTO archive_catalog_works (id, creator_id, display_title, created_at, updated_at)
-        VALUES (601, 1, 'NO.048 Different Costuan Title', '${NOW}', '${NOW}');
+        VALUES (601, 1, 'NO.048 Different Costuan Title', '${NOW}', '${NOW}'),
+               (609, 1, 'NO.048 Bare Digit Costuan Title', '${NOW}', '${NOW}');
         INSERT INTO archive_catalog_source_works (id, work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, is_active, first_seen_at, last_seen_at)
-        VALUES (701, 601, 501, 'costuan', 'post:9001:NO.048', 48, 'NO.048', 'Different Costuan Title', 1, '${NOW}', '${NOW}');
+        VALUES (701, 601, 501, 'costuan', 'post:9001:NO.048', 48, 'NO.048', 'Different Costuan Title', 1, '${NOW}', '${NOW}'),
+               (709, 609, 509, 'costuan', '9009:NO.048', 48, 'NO.048', 'Bare Digit Costuan Title', 1, '${NOW}', '${NOW}');
       `);
 
       const catalogService = new ArchiveCatalogServiceCtor(memDb);
@@ -1012,8 +1089,318 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
         }
       });
       expect(saved.identityState).toBe('conflict');
+
+      // 5. [P1-7] Respect adapter explicit `null` for non-collection paths on custom-URL sites (and reject leading-zero bare IDs)
+      const [nonCollectionResolved, leadingZeroResolved] = companion.resolveBatch([
+        {
+          requestKey: 'beta-non-collection',
+          site: 'synth-beta.example',
+          pageType: 'resource',
+          pageIdentifier: '/9001.html',
+          candidateNames: []
+        },
+        {
+          requestKey: 'beta-leading-zero',
+          site: 'synth-beta.example',
+          pageType: 'resource',
+          pageIdentifier: '/009001.html',
+          candidateNames: []
+        }
+      ]);
+      expect(nonCollectionResolved.matchStatus).toBe('unresolved');
+      expect(leadingZeroResolved.matchStatus).toBe('unresolved');
+
+      const nonCollectionEvidence = evidence.save({
+        creatorId: 2,
+        requestId: 'beta-non-collection-evidence',
+        record: {
+          platform: 'synth-beta',
+          pageUrl: 'https://synth-beta.example/9001.html',
+          pageTitle: 'Notice Post',
+          method: 'manual',
+          rawDirectoryText: 'General announcement',
+          observedAt: NOW
+        }
+      });
+      // Must keep full pageUrl as pageKey instead of hijacking canonical `post:9001`!
+      expect(nonCollectionEvidence.pageKey).toBe('https://synth-beta.example/9001.html');
+      expect(nonCollectionEvidence.identityState).toBe('candidate');
+
+      // 6. [P1-8] SourceEvidenceService.identity checks equivalent keys ('post:100' <-> '100') in source_evidence_pages itself
+      const evPage1 = evidence.save({
+        creatorId: 1,
+        requestId: 'ev-post-100',
+        record: {
+          platform: 'ecytt',
+          pageUrl: 'https://upstream-wp.example/100.html',
+          pageTitle: 'TrapAlpha 合集',
+          method: 'manual',
+          rawDirectoryText: 'NO.001 Set',
+          observedAt: NOW
+        }
+      });
+      expect(evPage1.pageKey).toBe('post:100');
+      evidence.confirmIdentity(evPage1.id, {
+        creatorId: 1,
+        requestId: 'ev-confirm-post-100',
+        reason: 'confirmed page',
+        expectedRevision: 0
+      });
+      // Seed bare key row collision check via direct synthetic costuan equivalent key
+      memDb.exec(
+        `INSERT INTO source_evidence_pages(platform, page_key, creator_id, created_at)
+         VALUES ('costuan', 'post:200', 1, '${NOW}')`
+      );
+      const bareConflict = evidence.save({
+        creatorId: 2,
+        requestId: 'ev-bare-200',
+        record: {
+          platform: 'costuan',
+          pageUrl: 'https://www.costuan.com/200.html',
+          pageTitle: 'TrapBeta COS写真图片包合集[1套]',
+          method: 'manual',
+          rawDirectoryText: 'NO.001 Set',
+          observedAt: NOW
+        }
+      });
+      expect(bareConflict.identityState).toBe('conflict');
     } finally {
       memDb.close();
     }
+  });
+
+  it('Round 2 regressions: collision-before-peer-dedup (P1-2), caller order (P2-1), cross-source ignore/confirm (P2-2), raw_title cache parity (P2-3), punctuation veto (P2-4), Bridge boundaries (P3-1/P3-2), registry cache invalidation (P3-3), and syncSource E2E (P2-9)', async () => {
+    registerTempAdapter({
+      source: 'synth-beta',
+      displayName: 'Synth Beta',
+      supportsAutomatedStaging: true
+    });
+    const db = databaseManager.connection;
+    seedSource('ecytt', 'upstream-wp.example', 1);
+    seedSource('synth-beta', 'synth-beta.example', 1);
+
+    // 1. [P1-2] & [P2-1]: Same-request collision on ecytt (dual NO.263) must NOT suppress valid synth-beta peer;
+    //    caller order [betaEntry, ecyttEntry] must keep betaEntry and report concrete stagingBatchId.
+    const { creatorId: c1 } = seedOwnedCreator('SynthCollisionOrder', 'co-1');
+    const ecyttSub = seedSubscriptionAndEntries('ecytt', c1, 7401, [
+      { order: 263, entryKey: 'ord:263', cleanTitle: '碰撞同套 阿尔法' },
+      { order: 263, entryKey: 'ord:263#2', cleanTitle: '碰撞另一套 贝塔' },
+      { order: 10, cleanTitle: '顺序优先测试 夕阳' }
+    ]);
+    const betaSub = seedSubscriptionAndEntries('synth-beta', c1, 8401, [
+      { order: 50, cleanTitle: '碰撞同套 阿尔法' },
+      { order: 51, cleanTitle: '顺序优先测试 夕阳' }
+    ]);
+
+    const staging = new UpstreamStagingService(db);
+    const colRes = staging.createOrAppendBatch({
+      entryIds: [ecyttSub.entryIds[0]!, ecyttSub.entryIds[1]!, betaSub.entryIds[0]!]
+    });
+    expect(colRes.createdCount).toBe(1);
+    expect(colRes.skippedAmbiguousTargetCount).toBe(2);
+    expect(colRes.skippedPeerInFlightCount).toBe(0);
+
+    // Caller order: [betaSub#51, ecyttSub#10] -> beta wins and ecytt is skipped with concrete batchId
+    const orderRes = staging.createOrAppendBatch({
+      entryIds: [betaSub.entryIds[1]!, ecyttSub.entryIds[2]!]
+    });
+    expect(orderRes.createdCount).toBe(1);
+    expect(orderRes.skippedPeerInFlightCount).toBe(1);
+    expect(orderRes.skippedPeerInFlightEntries[0]).toMatchObject({
+      entryId: ecyttSub.entryIds[2]!,
+      source: 'ecytt',
+      peerMatches: [
+        expect.objectContaining({
+          source: 'synth-beta',
+          entryId: betaSub.entryIds[1]!,
+          stagingBatchId: orderRes.batch.id
+        })
+      ]
+    });
+
+    // 2. [P2-2]: confirmLegacyLocalCoverageBatch rejects mismatched source+subscriptionId with 400 SOURCE_MISMATCH
+    //    AND ignoreEntries/unignoreEntries with omitted source/subscriptionId works on synth-beta entries!
+    const radar = new UpstreamRadarService(db);
+    try {
+      radar.confirmLegacyLocalCoverageBatch(c1, {
+        source: 'ecytt',
+        subscriptionId: betaSub.subscriptionId,
+        requestKey: 'mismatch-test-1',
+        items: [{ entryId: betaSub.entryIds[0]!, localWorkId: 1 }]
+      });
+      expect.fail('Expected 400 SOURCE_MISMATCH');
+    } catch (err: unknown) {
+      expect(err).toMatchObject({ code: 'SOURCE_MISMATCH', status: 400 });
+    }
+    const ignored = radar.ignoreEntries(c1, { entryIds: [betaSub.entryIds[0]!] });
+    expect(ignored.ignoredCount).toBe(1);
+    const restored = radar.unignoreEntries(c1, { entryIds: [betaSub.entryIds[0]!] });
+    expect(restored.restoredCount).toBe(1);
+
+    // 3. [P2-3] & [P2-4]: Cold getSummary() vs getPendingFeed() parity when placeholder keyword is ONLY in raw_title,
+    //    AND punctuation-wrapped numeric / symbol titles ("#001", "(01)", "????") never cross-site match!
+    const { creatorId: c2 } = seedOwnedCreator('SynthVetoCache', 'vc-1');
+    const ecyttVeto = seedSubscriptionAndEntries('ecytt', c2, 7501, [
+      { order: 1, cleanTitle: '#001' },
+      { order: 2, cleanTitle: '(01)' },
+      { order: 3, cleanTitle: '????' },
+      { order: 4, cleanTitle: '普通标题', rawTitle: 'NO.004 普通标题（已删除）', mediaSummary: '', bytes: 0 }
+    ]);
+    db.prepare(
+      `UPDATE upstream_catalog_entries SET media_summary = NULL, declared_images = NULL, declared_videos = NULL, declared_bytes = NULL WHERE id = ?`
+    ).run(ecyttVeto.entryIds[3]!);
+    seedSubscriptionAndEntries('synth-beta', c2, 8501, [
+      { order: 1, cleanTitle: '#001' },
+      { order: 2, cleanTitle: '(01)' },
+      { order: 3, cleanTitle: '????' }
+    ]);
+
+    const vetoRec = radar.getCreatorReconciliation(c2, 'ecytt');
+    for (const order of [1, 2, 3]) {
+      expect(vetoRec.buckets.netMissing.find((e) => e.sourceOrder === order)?.peerMatches ?? []).toEqual([]);
+    }
+    const summaryFirst = radar.getSummary();
+    const feedAfterSummary = radar.getPendingFeed();
+    // Reverse order on fresh service/cache invalidation
+    db.prepare(`UPDATE upstream_sources SET updated_at = ? WHERE source = 'ecytt'`).run('2026-12-18T00:01:00.000Z');
+    const feedFirst = radar.getPendingFeed();
+    const summaryAfterFeed = radar.getSummary();
+    expect(summaryFirst.ownedNetMissing).toBe(summaryAfterFeed.ownedNetMissing);
+    expect(feedFirst.totalPlaceholderEntries).toBe(feedAfterSummary.totalPlaceholderEntries);
+    expect(feedFirst.totalPlaceholderEntries).toBeGreaterThanOrEqual(1);
+
+    // 4. [P3-2]: Bridge claim boundaries: sources: [] -> claim: null; whitespace source/sources -> 400; uppercase dedup -> claims cleanly
+    const bridgeHeaders = { 'x-cosgallery-bridge-token': bridgeToken };
+    const emptySourcesRes = await requestTestApp(
+      app,
+      'POST',
+      '/api/archive-bridge/upstream-staging/claim',
+      bridgeHeaders,
+      { workerId: 'w-boundary', sources: [] }
+    );
+    expect(emptySourcesRes.status).toBe(200);
+    expect(emptySourcesRes.body).toEqual({ ok: true, claim: null });
+
+    const blankSourceRes = await requestTestApp(
+      app,
+      'POST',
+      '/api/archive-bridge/upstream-staging/claim',
+      bridgeHeaders,
+      { workerId: 'w-boundary', source: '   ' }
+    );
+    expect(blankSourceRes.status).toBe(400);
+
+    const blankSourcesItemRes = await requestTestApp(
+      app,
+      'POST',
+      '/api/archive-bridge/upstream-staging/claim',
+      bridgeHeaders,
+      { workerId: 'w-boundary', sources: ['   '] }
+    );
+    expect(blankSourcesItemRes.status).toBe(400);
+
+    const caseDedupRes = await requestTestApp(
+      app,
+      'POST',
+      '/api/archive-bridge/upstream-staging/claim',
+      bridgeHeaders,
+      { workerId: 'w-boundary', sources: ['SYNTH-BETA', 'synth-beta'] }
+    );
+    expect(caseDedupRes.status).toBe(200);
+    expect(caseDedupRes.body).toMatchObject({
+      ok: true,
+      claim: { subscription: { source: 'synth-beta' } }
+    });
+
+    // [P3-1]: Adapter buildCollectionUrl returning explicit null MUST NOT fall back to buildMirrorPostUrl
+    registerTempAdapter({
+      source: 'synth-nullurl',
+      displayName: 'Synth NullUrl',
+      supportsAutomatedStaging: true,
+      collectionUrlNull: true
+    });
+    seedSource('synth-nullurl', 'synth-nullurl.example', 1);
+    const nullUrlSub = seedSubscriptionAndEntries('synth-nullurl', c1, 8601, [
+      { order: 1, cleanTitle: 'NullUrl Collection Item' }
+    ]);
+    staging.createOrAppendBatch({ source: 'synth-nullurl', entryIds: [nullUrlSub.entryIds[0]!] });
+    const nullUrlClaim = await requestTestApp(
+      app,
+      'POST',
+      '/api/archive-bridge/upstream-staging/claim',
+      bridgeHeaders,
+      { workerId: 'w-nullurl', sources: ['synth-nullurl'] }
+    );
+    expect(nullUrlClaim.status).toBe(200);
+    expect(nullUrlClaim.body).toMatchObject({
+      ok: true,
+      claim: {
+        subscription: {
+          source: 'synth-nullurl',
+          collectionUrl: null
+        }
+      }
+    });
+
+    // [P2-5]: Unregistered source with orphan DB entries fails closed with 404 UNSUPPORTED_SOURCE
+    seedSource('orphan-unreg', 'orphan.example', 1);
+    const orphanSub = seedSubscriptionAndEntries('orphan-unreg', c1, 8701, [
+      { order: 1, cleanTitle: 'Orphan Unregistered Item' }
+    ]);
+    try {
+      staging.createOrAppendBatch({ source: 'orphan-unreg', entryIds: [orphanSub.entryIds[0]!] });
+      expect.fail('Expected 404 UNSUPPORTED_SOURCE for unregistered source');
+    } catch (err: unknown) {
+      expect(err).toMatchObject({ code: 'UNSUPPORTED_SOURCE', status: 404 });
+    }
+
+    // 5. [P2-9]: Full syncSource('synth-beta') E2E via WordPressJsonUpstreamAdapterBase + parseCollectionContent + circuit breaker
+    let syncPhase: 'normal' | 'corrupt' = 'normal';
+    const syncRadar = new UpstreamRadarService(db, {
+      fetchImpl: vi.fn(async () => {
+        const html =
+          syncPhase === 'normal'
+            ? '<p>NO.001 SynthBetaSynced Alpha [20P-80M]</p><p>NO.002 SynthBetaSynced Beta [30P-120M]</p>'
+            : '<p>unparseable garbage line 1</p><p>unparseable garbage line 2</p><p>unparseable garbage line 3</p>';
+        return new Response(
+          JSON.stringify([
+            {
+              id: 8401,
+              modified_gmt: syncPhase === 'normal' ? '2026-12-18T03:00:00' : '2026-12-18T04:00:00',
+              categories: [42],
+              title: { rendered: 'SynthCollisionOrder 合集 [2套]' },
+              content: { rendered: html }
+            }
+          ]),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' }
+          }
+        );
+      }),
+      dnsLookupImpl: vi.fn(async () => [{ address: '93.184.216.34', family: 4 }])
+    });
+    const syncRes1 = await syncRadar.syncSource('synth-beta', { creatorId: c1, force: true });
+    expect(syncRes1.updatedCount).toBe(1);
+    expect(syncRes1.circuitOpenCount).toBe(0);
+    const syncedRec = syncRadar.getCreatorReconciliation(c1, 'synth-beta');
+    expect(syncedRec.buckets.netMissing.map((e) => e.cleanTitle)).toEqual(
+      expect.arrayContaining(['SynthBetaSynced Alpha', 'SynthBetaSynced Beta'])
+    );
+
+    // Corrupted HTML trips circuit breaker and preserves previous valid snapshot entries
+    syncPhase = 'corrupt';
+    const syncRes2 = await syncRadar.syncSource('synth-beta', { creatorId: c1, force: true });
+    expect(syncRes2.circuitOpenCount).toBe(1);
+    const afterCircuitRec = syncRadar.getCreatorReconciliation(c1, 'synth-beta');
+    expect(afterCircuitRec.circuitBreakerTripped).toBe(true);
+    expect(afterCircuitRec.buckets.netMissing.length).toBeGreaterThanOrEqual(2);
+
+    // 6. [P3-3]: Unregistering synth-beta immediately invalidates radar read cache (no stale TTL hit)
+    const beforeUnreg = radar.getSummary();
+    expect(beforeUnreg.bySource?.some((s) => s.source === 'synth-beta')).toBe(true);
+    unregisterUpstreamAdapter('synth-beta');
+    const afterUnreg = radar.getSummary();
+    expect(afterUnreg.bySource?.some((s) => s.source === 'synth-beta')).toBe(false);
   });
 });

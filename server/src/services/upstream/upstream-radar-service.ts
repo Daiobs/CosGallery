@@ -26,7 +26,11 @@ import { volumeRegistryService, type VolumeRuntimeInfo } from '../volume-registr
 import { VolumeAvailabilityError, volumeResolver } from '../volume-resolver.js';
 import { WorkIdentityService } from '../work-identity-service.js';
 import { assertWorkNotRemoved } from '../work-removal-guards.js';
-import { getUpstreamAdapter, listRegisteredUpstreamAdapters } from './upstream-adapters.js';
+import {
+  getUpstreamAdapter,
+  listRegisteredUpstreamAdapters,
+  onUpstreamAdapterRegistryChanged
+} from './upstream-adapters.js';
 import {
   computeCrossSiteNetMissingMatches,
   type CrossSiteNetMissingCandidate,
@@ -1007,9 +1011,14 @@ export function loadUpstreamSourceDomainMap(
     .prepare('SELECT source, active_domain, mirror_domains_json FROM upstream_sources')
     .all() as Array<{ source: string; active_domain: string | null; mirror_domains_json: string }>;
   for (const row of rows) {
-    const domains = parseJsonStringArray(row.mirror_domains_json, []);
-    const active = row.active_domain ?? domains[0] ?? null;
-    result.set(row.source, { activeDomain: active, mirrorDomains: domains });
+    const normalizedSource = row.source.trim().toLowerCase();
+    if (!normalizedSource) continue;
+    const domains = parseJsonStringArray(row.mirror_domains_json, [])
+      .map((d) => d.trim())
+      .filter(Boolean);
+    const activeRaw = row.active_domain?.trim() || null;
+    const active = activeRaw ?? domains[0] ?? null;
+    result.set(normalizedSource, { activeDomain: active, mirrorDomains: domains });
   }
   return result;
 }
@@ -1048,6 +1057,10 @@ const readCacheByDb = new WeakMap<DatabaseSync, UpstreamDbReadCache>();
 export function invalidateUpstreamRadarCache(): void {
   upstreamRadarWriteVersion += 1;
 }
+
+onUpstreamAdapterRegistryChanged(() => {
+  invalidateUpstreamRadarCache();
+});
 
 function getOrCreateDbReadCache(db: DatabaseSync): UpstreamDbReadCache {
   let entry = readCacheByDb.get(db);
@@ -1458,6 +1471,7 @@ export class UpstreamRadarService {
       .all(adapter.source) as Array<{ creator_id: number; source: string }>;
     const otherBoundSourcesByCreatorId = new Map<number, string[]>();
     for (const row of otherBoundRows) {
+      if (!getUpstreamAdapter(row.source)) continue;
       let arr = otherBoundSourcesByCreatorId.get(row.creator_id);
       if (!arr) {
         arr = [];
@@ -2059,8 +2073,7 @@ export class UpstreamRadarService {
       .all(creatorId) as unknown as SubscriptionRow[];
     const first = allSubs.find((s) => Boolean(getUpstreamAdapter(s.source)));
     if (!first) {
-      const fallbackSource = options.defaultToEcytt ? 'ecytt' : '任意上游源';
-      throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${fallbackSource}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+      throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅任意上游源。`, 'SUBSCRIPTION_NOT_FOUND', 404);
     }
     const adapter = this.requireAdapter(first.source);
     return { adapter, subscriptions: allSubs.filter((s) => s.source === adapter.source) };
@@ -2068,15 +2081,9 @@ export class UpstreamRadarService {
 
   ignoreEntries(creatorId: number, rawInput: unknown): { ignoredCount: number } {
     const parsed = ignoreUpstreamEntriesSchema.parse(rawInput);
-    const resolvedTarget = this.resolveCreatorTargetSubscriptions(creatorId, {
-      source: parsed.source,
-      subscriptionId: parsed.subscriptionId,
-      defaultToEcytt: true
-    });
-    const adapter = resolvedTarget.adapter;
-    const targetSubId = parsed.subscriptionId ?? resolvedTarget.subscriptions[0]?.id;
     const now = new Date().toISOString();
     const isOrderCutoff = parsed.ignoreBeforeOrder !== undefined;
+    const isExplicitEntryIdsOnly = !isOrderCutoff && !parsed.ignoreAllCurrentNetMissing;
     const reason = isOrderCutoff
       ? parsed.reason
         ? parsed.reason.startsWith(HWM_BACKLOG_REASON_PREFIX)
@@ -2086,15 +2093,45 @@ export class UpstreamRadarService {
       : (parsed.reason ??
         (parsed.ignoreAllCurrentNetMissing ? '设为追更基线（忽略当前历史存量缺口）' : '用户手动跳过'));
 
+    // When explicit entryIds are passed with BOTH source and subscriptionId omitted, resolve across
+    // all active registered subscriptions owned by this creator so dual-source entries are never silently skipped.
+    let explicitScopeSubIds: number[] | null = null;
+    let resolvedAdapterSource: string | null = null;
+    let resolvedTargetSubId: number | undefined = parsed.subscriptionId;
+
+    if (isExplicitEntryIdsOnly && !parsed.source && parsed.subscriptionId === undefined) {
+      const allCreatorSubs = this.db
+        .prepare(
+          `SELECT s.id, s.source
+           FROM upstream_subscriptions s
+           JOIN archive_catalog_creators c ON c.id = s.creator_id
+           WHERE s.creator_id=? AND s.is_active=1 AND c.is_active=1
+           ORDER BY s.id`
+        )
+        .all(creatorId) as Array<{ id: number; source: string }>;
+      const registeredSubIds = allCreatorSubs.filter((s) => Boolean(getUpstreamAdapter(s.source))).map((s) => s.id);
+      if (registeredSubIds.length === 0) {
+        throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅任意上游源。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+      }
+      explicitScopeSubIds = registeredSubIds;
+    } else {
+      const resolvedTarget = this.resolveCreatorTargetSubscriptions(creatorId, {
+        source: parsed.source,
+        subscriptionId: parsed.subscriptionId
+      });
+      resolvedAdapterSource = resolvedTarget.adapter.source;
+      resolvedTargetSubId = parsed.subscriptionId ?? resolvedTarget.subscriptions[0]?.id;
+    }
+
     let targetEntryIds: number[] = [];
     if (isOrderCutoff) {
-      const rec = this.getCreatorReconciliation(creatorId, adapter.source, { subscriptionId: targetSubId });
+      const rec = this.getCreatorReconciliation(creatorId, resolvedAdapterSource!, { subscriptionId: resolvedTargetSubId });
       const cutoff = parsed.ignoreBeforeOrder!;
       targetEntryIds = rec.buckets.netMissing
         .filter((e) => e.sourceOrder !== null && e.sourceOrder <= cutoff)
         .map((e) => e.entryId);
     } else if (parsed.ignoreAllCurrentNetMissing) {
-      const rec = this.getCreatorReconciliation(creatorId, adapter.source, { subscriptionId: targetSubId });
+      const rec = this.getCreatorReconciliation(creatorId, resolvedAdapterSource!, { subscriptionId: resolvedTargetSubId });
       targetEntryIds = rec.buckets.netMissing.map((e) => e.entryId);
     } else {
       targetEntryIds = [...new Set(parsed.entryIds ?? [])];
@@ -2106,19 +2143,34 @@ export class UpstreamRadarService {
 
     let ignoredCount = 0;
     runInWriteTransaction(this.db, 'upstream_ignore_entries', () => {
-      const subs =
-        parsed.subscriptionId !== undefined
-          ? (this.db
-              .prepare('SELECT id FROM upstream_subscriptions WHERE id=? AND source=? AND creator_id=? AND is_active=1')
-              .all(parsed.subscriptionId, adapter.source, creatorId) as Array<{ id: number }>)
-          : (this.db
-              .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id')
-              .all(adapter.source, creatorId) as Array<{ id: number }>);
-      if (subs.length === 0) {
-        throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${adapter.source}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+      let subIds: number[];
+      if (explicitScopeSubIds !== null) {
+        const currentSubs = this.db
+          .prepare('SELECT id, source FROM upstream_subscriptions WHERE creator_id=? AND is_active=1 ORDER BY id')
+          .all(creatorId) as Array<{ id: number; source: string }>;
+        subIds = currentSubs.filter((s) => Boolean(getUpstreamAdapter(s.source))).map((s) => s.id);
+        if (subIds.length === 0) {
+          throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅任意上游源。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+        }
+      } else {
+        const subs =
+          parsed.subscriptionId !== undefined
+            ? (this.db
+                .prepare('SELECT id FROM upstream_subscriptions WHERE id=? AND source=? AND creator_id=? AND is_active=1')
+                .all(parsed.subscriptionId, resolvedAdapterSource!, creatorId) as Array<{ id: number }>)
+            : (this.db
+                .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id')
+                .all(resolvedAdapterSource!, creatorId) as Array<{ id: number }>);
+        if (subs.length === 0) {
+          throw new UpstreamRadarError(
+            `博主 #${creatorId} 尚未订阅上游源 ${resolvedAdapterSource!}。`,
+            'SUBSCRIPTION_NOT_FOUND',
+            404
+          );
+        }
+        subIds = subs.map((s) => s.id);
       }
-      const subPh = subs.map(() => '?').join(',');
-      const subIds = subs.map((s) => s.id);
+      const subPh = subIds.map(() => '?').join(',');
       const patchJson = JSON.stringify({ ignoredAt: now, ignoredReason: reason });
       const stmt =
         isOrderCutoff || parsed.ignoreAllCurrentNetMissing
@@ -2153,29 +2205,61 @@ export class UpstreamRadarService {
 
   unignoreEntries(creatorId: number, rawInput: unknown): { restoredCount: number } {
     const parsed = unignoreUpstreamEntriesSchema.parse(rawInput);
-    const resolvedTarget = this.resolveCreatorTargetSubscriptions(creatorId, {
-      source: parsed.source,
-      subscriptionId: parsed.subscriptionId,
-      defaultToEcytt: true
-    });
-    const adapter = resolvedTarget.adapter;
     const uniqueIds = [...new Set(parsed.entryIds ?? [])];
+    const isCrossSourceExplicitIds = !parsed.unignoreAll && !parsed.source && parsed.subscriptionId === undefined;
+
+    let resolvedAdapterSource: string | null = null;
+    if (isCrossSourceExplicitIds) {
+      const allCreatorSubs = this.db
+        .prepare(
+          `SELECT s.id, s.source
+           FROM upstream_subscriptions s
+           JOIN archive_catalog_creators c ON c.id = s.creator_id
+           WHERE s.creator_id=? AND s.is_active=1 AND c.is_active=1
+           ORDER BY s.id`
+        )
+        .all(creatorId) as Array<{ id: number; source: string }>;
+      if (!allCreatorSubs.some((s) => Boolean(getUpstreamAdapter(s.source)))) {
+        throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅任意上游源。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+      }
+    } else {
+      const resolvedTarget = this.resolveCreatorTargetSubscriptions(creatorId, {
+        source: parsed.source,
+        subscriptionId: parsed.subscriptionId
+      });
+      resolvedAdapterSource = resolvedTarget.adapter.source;
+    }
 
     let restoredCount = 0;
     runInWriteTransaction(this.db, 'upstream_unignore_entries', () => {
-      const subs =
-        parsed.subscriptionId !== undefined
-          ? (this.db
-              .prepare('SELECT id FROM upstream_subscriptions WHERE id=? AND source=? AND creator_id=? AND is_active=1')
-              .all(parsed.subscriptionId, adapter.source, creatorId) as Array<{ id: number }>)
-          : (this.db
-              .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id')
-              .all(adapter.source, creatorId) as Array<{ id: number }>);
-      if (subs.length === 0) {
-        throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${adapter.source}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+      let subIds: number[];
+      if (isCrossSourceExplicitIds) {
+        const currentSubs = this.db
+          .prepare('SELECT id, source FROM upstream_subscriptions WHERE creator_id=? AND is_active=1 ORDER BY id')
+          .all(creatorId) as Array<{ id: number; source: string }>;
+        subIds = currentSubs.filter((s) => Boolean(getUpstreamAdapter(s.source))).map((s) => s.id);
+        if (subIds.length === 0) {
+          throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅任意上游源。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+        }
+      } else {
+        const subs =
+          parsed.subscriptionId !== undefined
+            ? (this.db
+                .prepare('SELECT id FROM upstream_subscriptions WHERE id=? AND source=? AND creator_id=? AND is_active=1')
+                .all(parsed.subscriptionId, resolvedAdapterSource!, creatorId) as Array<{ id: number }>)
+            : (this.db
+                .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id')
+                .all(resolvedAdapterSource!, creatorId) as Array<{ id: number }>);
+        if (subs.length === 0) {
+          throw new UpstreamRadarError(
+            `博主 #${creatorId} 尚未订阅上游源 ${resolvedAdapterSource!}。`,
+            'SUBSCRIPTION_NOT_FOUND',
+            404
+          );
+        }
+        subIds = subs.map((s) => s.id);
       }
-      const subPh = subs.map(() => '?').join(',');
-      const subIds = subs.map((s) => s.id);
+      const subPh = subIds.map(() => '?').join(',');
       if (parsed.unignoreAll) {
         const res = this.db
           .prepare(
@@ -2748,8 +2832,7 @@ export class UpstreamRadarService {
   ): CreatorReconciliationResult {
     const resolved = this.resolveCreatorTargetSubscriptions(creatorId, {
       source,
-      subscriptionId: options.subscriptionId,
-      defaultToEcytt: true
+      subscriptionId: options.subscriptionId
     });
     const adapter = resolved.adapter;
     const sub = resolved.subscriptions[0]!;
@@ -2903,7 +2986,7 @@ export class UpstreamRadarService {
     const entriesBySubId = new Map<number, SnapshotEntryRow[]>();
     const entrySelectCols = options.includeBuckets
       ? '*'
-      : 'id, subscription_id, source, entry_key, source_order, source_order_label, clean_title, media_summary, declared_images, declared_videos, declared_bytes, order_collision, metadata_json';
+      : 'id, subscription_id, source, entry_key, source_order, source_order_label, raw_title, clean_title, media_summary, declared_images, declared_videos, declared_bytes, order_collision, metadata_json';
     for (const chunk of chunkArray(subscriptionIds, SQLITE_IN_CHUNK_SIZE)) {
       const ph = chunk.map(() => '?').join(',');
       const rows = this.db
@@ -6554,17 +6637,13 @@ export class UpstreamRadarService {
     rawInput: unknown
   ): ConfirmLegacyCoverageReceipt {
     const parsed = confirmLegacyCoverageSchema.parse(rawInput);
-    let resolvedSource = parsed.source;
-    if (!resolvedSource && parsed.subscriptionId !== undefined) {
-      const subSourceRow = this.db
-        .prepare('SELECT source FROM upstream_subscriptions WHERE id=? AND creator_id=? AND is_active=1')
-        .get(parsed.subscriptionId, creatorId) as { source: string } | undefined;
-      if (!subSourceRow) {
-        throw new UpstreamRadarError(`博主 #${creatorId} 不存在活跃订阅 #${parsed.subscriptionId}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
-      }
-      resolvedSource = subSourceRow.source;
-    }
-    const adapter = this.requireAdapter(resolvedSource!);
+    // Validate creator/source/subscription consistency strictly BEFORE any disk probe (preverifyLocalDirectoriesOutsideTx)
+    // so mismatched source + subscriptionId always fails fast with 400 SOURCE_MISMATCH.
+    const resolvedTarget = this.resolveCreatorTargetSubscriptions(creatorId, {
+      source: parsed.source,
+      subscriptionId: parsed.subscriptionId
+    });
+    const adapter = resolvedTarget.adapter;
     const reason = parsed.reason ?? `用户在更新雷达确认本地已有作品满足 ${adapter.source} 来源条目`;
     const now = new Date().toISOString();
 

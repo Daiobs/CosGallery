@@ -54,7 +54,11 @@
             data-test="confirm-batch-remove-roster-btn"
             @click="$emit('batch-remove-roster')"
           >
-            确认移出全部 {{ rosterOnlyCount }} 个 0 套订阅
+            确认移出全部 {{
+              rosterOnlySubscriptionCount && rosterOnlySubscriptionCount !== rosterOnlyCount
+                ? `${rosterOnlyCount} 位博主（共 ${rosterOnlySubscriptionCount} 个 0 套订阅）`
+                : `${rosterOnlyCount} 个 0 套订阅`
+            }}
           </button>
           <button
             type="button"
@@ -207,9 +211,15 @@
                   ? 'border-red-500/35 bg-red-500/10 text-red-700 dark:text-red-300'
                   : 'border-border/80 bg-surface-hover/70 text-muted'
               "
-              :data-test="`creator-row-source-${group.creatorId}-${sub.source}`"
+              :title="sub.collectionTitle"
+              :data-test="
+                group.duplicateSources.has(sub.source)
+                  ? `creator-row-source-${group.creatorId}-${sub.source}-${sub.subscriptionId}`
+                  : `creator-row-source-${group.creatorId}-${sub.source}`
+              "
             >
-              {{ sub.source }} {{ sub.counts.netMissing > 0 ? `缺${sub.counts.netMissing}` : '已齐' }}
+              {{ group.duplicateSources.has(sub.source) ? `${sub.source}(${sub.sourceCollectionId})` : sub.source }}
+              {{ sub.counts.netMissing > 0 ? `缺${sub.counts.netMissing}` : '已齐' }}
             </span>
           </div>
           <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.7rem] text-muted">
@@ -251,6 +261,7 @@ interface SidebarCreatorGroup {
   isOwned: boolean;
   localWorkCount: number | undefined;
   subscriptions: UpstreamRadarOverviewItem[];
+  duplicateSources: Set<string>;
   totalNetMissing: number;
   totalActiveEntries: number;
   totalConfirmable: number;
@@ -267,6 +278,7 @@ const props = withDefaults(
     filteredOverview: UpstreamRadarOverviewItem[];
     ownedCount: number;
     rosterOnlyCount: number;
+    rosterOnlySubscriptionCount?: number;
     selectedCreatorId: number | null;
     hasConfiguredDomain: boolean;
     loading: boolean;
@@ -299,6 +311,7 @@ const groupedCreators = computed<SidebarCreatorGroup[]>(() => {
         isOwned: isOwnedItem(item),
         localWorkCount: item.localWorkCount,
         subscriptions: [item],
+        duplicateSources: new Set<string>(),
         totalNetMissing: item.counts.netMissing,
         totalActiveEntries: item.counts.totalActiveEntries,
         totalConfirmable: item.counts.likelyOwnedConfirmable,
@@ -312,6 +325,9 @@ const groupedCreators = computed<SidebarCreatorGroup[]>(() => {
       continue;
     }
     group.subscriptions.push(item);
+    if (group.subscriptions.some((existing) => existing !== item && existing.source === item.source)) {
+      group.duplicateSources.add(item.source);
+    }
     group.isOwned = group.isOwned || isOwnedItem(item);
     if ((item.localWorkCount ?? 0) > (group.localWorkCount ?? 0)) {
       group.localWorkCount = item.localWorkCount;

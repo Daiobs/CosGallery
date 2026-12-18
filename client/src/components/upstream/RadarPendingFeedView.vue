@@ -181,7 +181,11 @@
         v-for="group in visibleGroups"
         :key="group.subscriptionId"
         class="card space-y-2.5 p-3.5 sm:p-4"
-        :data-test="`feed-creator-card-${group.creatorId}`"
+        :data-test="
+          duplicateFeedCreatorIds.has(group.creatorId)
+            ? `feed-creator-card-${group.creatorId}-${group.subscriptionId}`
+            : `feed-creator-card-${group.creatorId}`
+        "
         :data-source="group.source"
         :data-subscription-id="group.subscriptionId"
       >
@@ -242,7 +246,11 @@
               class="btn-ghost px-2 py-1 text-xs"
               :disabled="busy || isSourceStagingUnsupported(group.source) || creatorAutoSelectableEntries(group).length === 0"
               :title="isSourceStagingUnsupported(group.source) ? '该来源暂未开放自动转存，请按博主查看原帖下载后手工解包' : undefined"
-              :data-test="`feed-select-creator-${group.creatorId}`"
+              :data-test="
+                duplicateFeedCreatorIds.has(group.creatorId)
+                  ? `feed-select-creator-${group.creatorId}-${group.subscriptionId}`
+                  : `feed-select-creator-${group.creatorId}`
+              "
               @click="toggleSelectCreator(group)"
             >
               {{
@@ -254,7 +262,11 @@
             <button
               type="button"
               class="btn-ghost px-2 py-1 text-xs text-muted hover:text-foreground"
-              :data-test="`feed-inspect-creator-${group.creatorId}`"
+              :data-test="
+                duplicateFeedCreatorIds.has(group.creatorId)
+                  ? `feed-inspect-creator-${group.creatorId}-${group.subscriptionId}`
+                  : `feed-inspect-creator-${group.creatorId}`
+              "
               @click="$emit('inspect-creator', { creatorId: group.creatorId, source: group.source, subscriptionId: group.subscriptionId })"
             >
               按博主查看 ▸
@@ -508,6 +520,7 @@ function toCartItem(group: UpstreamPendingFeedCreatorGroup, entry: UpstreamPendi
     creatorId: group.creatorId,
     creatorName: group.creatorName,
     source: group.source,
+    subscriptionId: group.subscriptionId,
     sourceOrderLabel: entry.sourceOrderLabel,
     cleanTitle: entry.cleanTitle
   };
@@ -578,6 +591,17 @@ const visibleGroups = computed<UpstreamPendingFeedCreatorGroup[]>(() => {
 });
 
 const visibleUniqueCreatorCount = computed(() => new Set(visibleGroups.value.map((g) => g.creatorId)).size);
+const duplicateFeedCreatorIds = computed<ReadonlySet<number>>(() => {
+  const counts = new Map<number, number>();
+  for (const g of visibleGroups.value) {
+    counts.set(g.creatorId, (counts.get(g.creatorId) ?? 0) + 1);
+  }
+  const dup = new Set<number>();
+  for (const [creatorId, cnt] of counts.entries()) {
+    if (cnt > 1) dup.add(creatorId);
+  }
+  return dup;
+});
 const visibleEntryTotal = computed(() => visibleGroups.value.reduce((acc, g) => acc + g.entries.length, 0));
 
 function displayedEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendingFeedEntry[] {

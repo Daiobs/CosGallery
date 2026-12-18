@@ -208,6 +208,7 @@ export interface RadarCartItem {
   creatorId: number;
   creatorName: string;
   source: string;
+  subscriptionId?: number;
   sourceOrderLabel: string | null;
   cleanTitle: string;
 }

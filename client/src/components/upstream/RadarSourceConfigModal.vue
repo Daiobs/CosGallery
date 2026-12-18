@@ -19,12 +19,13 @@
             v-for="src in sourceList"
             :key="src.source"
             type="button"
-            class="flex flex-col items-start gap-1 rounded-lg border px-3 py-2 text-left text-xs transition-colors"
+            class="flex flex-col items-start gap-1 rounded-lg border px-3 py-2 text-left text-xs transition-colors disabled:opacity-60"
             :class="
               editingSourceKey === src.source
                 ? 'border-accent bg-accent/10'
                 : 'border-border bg-bg/50 hover:bg-surface-hover'
             "
+            :disabled="busy"
             :data-test="`config-source-tab-${src.source}`"
             @click="selectSource(src.source)"
           >
@@ -258,11 +259,16 @@ watch(
   () => [props.open, props.initialSource, props.selectedSource, sourceList.value] as const,
   ([isOpen, initSrc, legacySrc, list], prev) => {
     const wasOpen = prev?.[0] ?? false;
-    const preferred = initSrc || legacySrc || editingSourceKey.value || list[0]?.source || '';
-    if (!editingSourceKey.value || (isOpen && !wasOpen) || (list.length > 0 && !list.some((s) => s.source === editingSourceKey.value))) {
+    const prevKey = editingSourceKey.value;
+    const preferred = initSrc || legacySrc || prevKey || list[0]?.source || '';
+    const keyMissingFromList = list.length > 0 && !list.some((s) => s.source === prevKey);
+    const shouldRebindSource = !prevKey || (isOpen && !wasOpen) || keyMissingFromList;
+    if (shouldRebindSource) {
       editingSourceKey.value = list.some((s) => s.source === preferred) ? preferred : (list[0]?.source ?? preferred);
     }
-    if (isOpen || !form.mirrorDomainsText) {
+    // Only hydrate form on modal open, source switch/rebind, or initial bootstrap before opening.
+    // Never overwrite unsaved user edits when `props.sources` refreshes mid-edit (e.g. after single-source sync).
+    if ((isOpen && !wasOpen) || shouldRebindSource || (!isOpen && !form.mirrorDomainsText)) {
       hydrateForm(currentEditingSource.value);
     }
   },

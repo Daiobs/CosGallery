@@ -1710,7 +1710,10 @@ export class ArchiveCatalogService {
       ? `AND NOT EXISTS (
            SELECT 1 FROM upstream_subscriptions us
            WHERE us.source = collections.source
-             AND us.source_collection_id = collections.source_collection_id
+             AND (
+               us.source_collection_id = collections.source_collection_id
+               OR us.source_collection_id = ('post:' || collections.source_collection_id)
+             )
          )`
       : '';
     return this.database.prepare(

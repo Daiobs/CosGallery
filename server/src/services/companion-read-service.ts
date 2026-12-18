@@ -194,27 +194,32 @@ export class CompanionReadService {
     const urls = hosts.flatMap(host => ['https:', 'http:'].flatMap(protocol => [`${protocol}//${host}${page}`, `${protocol}//${host}${page}/`]));
     const urlMarks = urls.map(() => '?').join(',');
 
-    const barePostId = item.pageType === 'resource' ? /^\/(\d+)(?:\.html)?$/u.exec(page)?.[1] ?? null : null;
+    const barePostId = item.pageType === 'resource' ? /^\/([1-9]\d*)(?:\.html)?$/u.exec(page)?.[1] ?? null : null;
     const fallbackPostNum = item.pageType === 'resource' ? extractPostIdFromHtmlPath(page) : null;
 
     const collectionKeysBySource: Array<{ source: string; collectionIds: string[]; creatorSourceIds: string[] }> = [];
     if (item.pageType === 'resource') {
       for (const source of matchedSources) {
         const adapter = getUpstreamAdapter(source);
-        const adapterCollectionId = adapter ? adapter.extractCollectionIdFromPath(page) : null;
-        const canonicalId = adapterCollectionId ?? (fallbackPostNum ? formatCanonicalPostCollectionId(fallbackPostNum) : null);
+        // Respect an adapter's explicit `null` for non-collection paths on custom-URL sites;
+        // only fall back to generic `/<id>.html` extraction when no adapter is registered for this source.
+        const canonicalId = adapter
+          ? adapter.extractCollectionIdFromPath(page)
+          : fallbackPostNum
+            ? formatCanonicalPostCollectionId(fallbackPostNum)
+            : null;
         const collectionIdSet = new Set<string>();
         const creatorSourceIdSet = new Set<string>();
         if (canonicalId) {
           collectionIdSet.add(canonicalId);
           creatorSourceIdSet.add(`collection:${canonicalId}`);
-          const canonicalMatch = /^post:(\d+)$/u.exec(canonicalId);
+          const canonicalMatch = /^post:([1-9]\d*)$/u.exec(canonicalId);
           if (canonicalMatch?.[1]) {
             collectionIdSet.add(canonicalMatch[1]);
             creatorSourceIdSet.add(`collection:${canonicalMatch[1]}`);
           }
         }
-        if (barePostId) {
+        if (!adapter && barePostId) {
           collectionIdSet.add(barePostId);
           creatorSourceIdSet.add(`collection:${barePostId}`);
           const postIdNum = Number(barePostId);

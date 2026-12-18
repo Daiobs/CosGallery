@@ -17,7 +17,7 @@
         :value="selectedSource"
         class="rounded border border-border bg-bg px-2 py-1 text-xs"
         aria-label="选择要扫描绑定的上游来源"
-        :disabled="busy || scanningIndex"
+        :disabled="busy"
         data-test="cold-start-source-select"
         @change="$emit('change-source', ($event.target as HTMLSelectElement).value)"
       >
@@ -25,7 +25,7 @@
           {{ src.displayName || src.source }}（{{ src.source }}{{ src.mirrorDomains.length > 0 ? '' : ' · 未配域名' }}）
         </option>
       </select>
-      <button type="button" class="btn-ghost text-xs" :disabled="busy" @click="$emit('scan')">
+      <button type="button" class="btn-ghost text-xs" :disabled="busy || scanningIndex" @click="$emit('scan')">
         {{ scanningIndex ? '拉取目录索引中...' : '重新扫描索引' }}
       </button>
     </template>
@@ -60,7 +60,7 @@
         <button
           type="button"
           class="btn-primary text-xs"
-          :disabled="busy || selectedColdStartCount === 0"
+          :disabled="busy || scanningIndex || selectedColdStartCount === 0"
           data-test="commit-cold-start-btn"
           @click="commitSelections"
         >
@@ -422,6 +422,19 @@ const coldStartChecked = reactive<Record<number, boolean>>({});
 const coldStartCreatorSelection = reactive<Record<number, number | null>>({});
 const reverseChecked = reactive<Record<number, boolean>>({});
 const reversePostSelection = reactive<Record<number, number | null>>({});
+
+watch(
+  () => props.selectedSource,
+  () => {
+    coldStartTab.value = 'upstream';
+    coldStartFilter.value = 'all';
+    coldStartSearch.value = '';
+    coldStartPage.value = 1;
+    reverseFilter.value = 'with_suggestions';
+    reverseSearch.value = '';
+    onlyWithoutAnyUpstream.value = false;
+  }
+);
 
 watch(
   () => props.preview,

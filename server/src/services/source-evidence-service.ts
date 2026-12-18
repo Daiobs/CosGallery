@@ -142,12 +142,15 @@ export class SourceEvidenceService {
       : '';
     const owners = this.database.prepare(
       `SELECT creator_id FROM archive_catalog_collections WHERE source=? AND source_collection_id IN (${keyMarks})
-       UNION SELECT creator_id FROM archive_catalog_creator_sources WHERE source=? AND source_creator_id IN (${keyMarks})${subSql}`
+       UNION SELECT creator_id FROM archive_catalog_creator_sources WHERE source=? AND source_creator_id IN (${keyMarks})
+       UNION SELECT creator_id FROM source_evidence_pages WHERE platform=? AND page_key IN (${keyMarks}) AND creator_id IS NOT NULL${subSql}`
     ).all(
       record.platform,
       ...collectionKeys,
       record.platform,
       ...creatorSourceKeys,
+      record.platform,
+      ...collectionKeys,
       ...(subSql ? [record.platform, ...collectionKeys] : [])
     ) as Array<{creator_id:number}>;
     const allOwners=new Set([...owners.map(v=>v.creator_id),...(pageCreator===null?[]:[pageCreator])]);
@@ -218,7 +221,9 @@ export class SourceEvidenceService {
       [
         ...(sourceDomainInfo?.mirrorDomains ?? []),
         ...(sourceDomainInfo?.activeDomain ? [sourceDomainInfo.activeDomain] : [])
-      ].map((d) => d.toLowerCase())
+      ]
+        .map((d) => d.trim().toLowerCase())
+        .filter(Boolean)
     );
     const hostLower = url.hostname.toLowerCase();
     let pageKey: string | undefined;
@@ -228,12 +233,13 @@ export class SourceEvidenceService {
       if (!pageKey) throw new SourceEvidenceError('Costuan 页面必须为该平台的具体合集 URL。');
     } else {
       const adapter = getUpstreamAdapter(record.platform);
-      const extractedCanonical =
-        adapter?.extractCollectionIdFromPath(url.pathname) ??
-        (() => {
-          const postId = extractPostIdFromHtmlPath(url.pathname);
-          return postId ? formatCanonicalPostCollectionId(postId) : null;
-        })();
+      // Respect an adapter's explicit `null` for non-collection paths on custom-URL sites.
+      const extractedCanonical = adapter
+        ? adapter.extractCollectionIdFromPath(url.pathname)
+        : (() => {
+            const postId = extractPostIdFromHtmlPath(url.pathname);
+            return postId ? formatCanonicalPostCollectionId(postId) : null;
+          })();
       if (record.platform === 'ecytt') {
         const hostAllowed =
           configuredMirrors.size === 0 ||

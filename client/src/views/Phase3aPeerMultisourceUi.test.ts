@@ -1,19 +1,21 @@
 import { defineComponent } from 'vue';
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
-import { flushPromises, mount } from '@vue/test-utils';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import StagingBatchCardList from '../components/upstream/StagingBatchCardList.vue';
 import StagingUnpackEnvModal from '../components/upstream/StagingUnpackEnvModal.vue';
 import StagingUnpackQueuePanel from '../components/upstream/StagingUnpackQueuePanel.vue';
+import { RequestError } from '../api/http';
 import type {
   CreatorReconciliationResult,
-  UpstreamPendingFeedResponse,
+  UpstreamPendingFeedResult,
   UpstreamRadarOverviewItem,
-  UpstreamSourceSummaryView,
+  UpstreamSourceSummary,
   UpstreamStagingBatchView
 } from '../api/upstream-radar';
 import UpstreamRadarView from './UpstreamRadarView.vue';
+import UpstreamStagingView from './UpstreamStagingView.vue';
 
 const apiMocks = vi.hoisted(() => ({
   fetchUpstreamSources: vi.fn(),
@@ -38,6 +40,7 @@ const apiMocks = vi.hoisted(() => ({
   cancelUpstreamStagingBatch: vi.fn(),
   retryUpstreamStagingTasks: vi.fn(),
   cancelUpstreamStagingTasks: vi.fn(),
+  resolveUpstreamStagingIntentTasks: vi.fn(),
   fetchUpstreamDeliveries: vi.fn(),
   invalidateUpstreamDelivery: vi.fn(),
   fetchUpstreamUnpackSettings: vi.fn(),
@@ -50,10 +53,24 @@ const apiMocks = vi.hoisted(() => ({
   executeUpstreamUnpackItem: vi.fn(),
   executeUpstreamUnpackBatch: vi.fn(),
   fetchUpstreamUnpackJobs: vi.fn(),
-  retryUpstreamUnpackCleanup: vi.fn()
+  retryUpstreamUnpackCleanup: vi.fn(),
+  acknowledgeUpstreamCleanupFailure: vi.fn(),
+  dismissStaleUpstreamUnpackJob: vi.fn()
 }));
 
 vi.mock('../api/upstream-radar', () => apiMocks);
+
+const mountedWrappers: VueWrapper[] = [];
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 async function mountRadar() {
   const StagingStub = defineComponent({ template: '<div data-test="staging-route-stub">Staging</div>' });
@@ -78,11 +95,44 @@ async function mountRadar() {
   await router.push('/creator-admission/radar');
   await router.isReady();
   const wrapper = mount(RouterView, { global: { plugins: [router] } });
+  mountedWrappers.push(wrapper);
   await flushPromises();
   return { wrapper, router };
 }
 
-function makeSource(overrides: Partial<UpstreamSourceSummaryView>): UpstreamSourceSummaryView {
+async function mountStaging() {
+  const RadarStub = defineComponent({ template: '<div data-test="radar-stub">Radar</div>' });
+  const SettingsStub = defineComponent({ template: '<div data-test="settings-stub">Settings</div>' });
+  const LocalStub = defineComponent({ template: '<div data-test="local-stub">Local</div>' });
+  const Shell = defineComponent({
+    components: { RouterView },
+    template: '<div><RouterView /></div>'
+  });
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/settings', name: 'settings', component: SettingsStub },
+      {
+        path: '/creator-admission',
+        name: 'creator-admission',
+        component: Shell,
+        children: [
+          { path: 'radar', name: 'upstream-radar', component: RadarStub },
+          { path: 'staging', name: 'upstream-staging', component: UpstreamStagingView },
+          { path: 'local', name: 'local-admission-workspace', component: LocalStub }
+        ]
+      }
+    ]
+  });
+  await router.push('/creator-admission/staging');
+  await router.isReady();
+  const wrapper = mount(RouterView, { global: { plugins: [router] } });
+  mountedWrappers.push(wrapper);
+  await flushPromises();
+  return { wrapper, router };
+}
+
+function makeSource(overrides: Partial<UpstreamSourceSummary> = {}): UpstreamSourceSummary {
   return {
     source: 'ecytt',
     adapterKind: 'wordpress-zibll',
@@ -104,7 +154,7 @@ function makeSource(overrides: Partial<UpstreamSourceSummaryView>): UpstreamSour
   };
 }
 
-function makeOverviewItem(overrides: Partial<UpstreamRadarOverviewItem>): UpstreamRadarOverviewItem {
+function makeOverviewItem(overrides: Partial<UpstreamRadarOverviewItem> = {}): UpstreamRadarOverviewItem {
   return {
     subscriptionId: 1,
     source: 'ecytt',
@@ -128,6 +178,8 @@ function makeOverviewItem(overrides: Partial<UpstreamRadarOverviewItem>): Upstre
       netMissing: 2,
       likelyOwnedUnaccepted: 0,
       likelyOwnedConfirmable: 0,
+      likelyOwnedOtherSourceOnly: 0,
+      likelyOwnedAmbiguous: 0,
       confirmedSatisfied: 1,
       ignored: 0,
       totalLegacyCostuanCoMigrations: 0,
@@ -140,7 +192,7 @@ function makeOverviewItem(overrides: Partial<UpstreamRadarOverviewItem>): Upstre
   };
 }
 
-function makeReconciliation(overrides: Partial<CreatorReconciliationResult>): CreatorReconciliationResult {
+function makeReconciliation(overrides: Partial<CreatorReconciliationResult> = {}): CreatorReconciliationResult {
   return {
     creatorId: 11,
     creatorName: 'SynthDualCreator',
@@ -151,6 +203,8 @@ function makeReconciliation(overrides: Partial<CreatorReconciliationResult>): Cr
     collectionTitle: 'SynthDualCreator 合集',
     declaredWorkCount: 10,
     collectionUrl: 'https://upstream-wp.example/7001.html',
+    lastModifiedGmt: '2026-12-18T00:00:00',
+    lastUpdateNote: null,
     lastSyncedAt: '2026-12-18T00:00:00.000Z',
     circuitBreakerTripped: false,
     circuitBreakerReason: null,
@@ -159,6 +213,8 @@ function makeReconciliation(overrides: Partial<CreatorReconciliationResult>): Cr
       netMissing: 1,
       likelyOwnedUnaccepted: 0,
       likelyOwnedConfirmable: 0,
+      likelyOwnedOtherSourceOnly: 0,
+      likelyOwnedAmbiguous: 0,
       confirmedSatisfied: 1,
       ignored: 0,
       totalLegacyCostuanCoMigrations: 0,
@@ -215,11 +271,52 @@ function makeReconciliation(overrides: Partial<CreatorReconciliationResult>): Cr
   };
 }
 
-describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & capability soft-gates', () => {
+function emptyFeed(): UpstreamPendingFeedResult {
+  return {
+    creators: [],
+    totalCreators: 0,
+    totalEntries: 0,
+    totalNewEntries: 0,
+    totalPlaceholderEntries: 0,
+    inFlightExcludedCount: 0
+  };
+}
+
+describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & Round 2 regressions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
     apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [] });
+    apiMocks.fetchUpstreamDeliveries.mockResolvedValue({ deliveries: [] });
+    apiMocks.fetchUpstreamUnpackSettings.mockResolvedValue({
+      unpackInboxRoot: '/inbox',
+      processingRoot: '/processing',
+      waitingRoot: '/waiting',
+      galleryRoot: '/gallery',
+      fileStableSeconds: 3,
+      sevenZipPath: '7z'
+    });
+    apiMocks.fetchUpstreamUnpackPasswords.mockResolvedValue({ items: [] });
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({ jobs: [] });
+    apiMocks.validateUpstreamUnpackEnv.mockResolvedValue({
+      valid: true,
+      sameVolume: true,
+      sevenZip: { valid: true, version: '24.09', error: null },
+      paths: {
+        unpackInboxRoot: { path: '/inbox', exists: true, readable: true, writable: true, freeBytes: 1e10, volume: 'G:', error: null },
+        processingRoot: { path: '/processing', exists: true, readable: true, writable: true, freeBytes: 1e10, volume: 'G:', error: null },
+        waitingRoot: { path: '/waiting', exists: true, readable: true, writable: true, freeBytes: 1e10, volume: 'G:', error: null }
+      },
+      passwordCountsBySource: {},
+      errors: []
+    });
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValue({
+      unpackInboxRoot: '/inbox',
+      exists: true,
+      stagingItems: [],
+      manualItems: [],
+      ignoredItems: []
+    });
     apiMocks.triggerUpstreamSync.mockResolvedValue({
       source: 'synth-beta',
       resolvedDomain: 'synth-beta.example',
@@ -229,11 +326,25 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
       unchangedCount: 0,
       circuitOpenCount: 0,
       errorCount: 0,
-      cursorModifiedGmt: '2026-12-18T00:00:00',
-      outcomes: []
+      cursorModifiedGmt: '2026-12-18T00:00:00'
     });
     apiMocks.ignoreUpstreamEntries.mockResolvedValue({ ignoredCount: 1 });
-    apiMocks.confirmLegacyLocalCoverage.mockResolvedValue({ confirmedCount: 1, alreadySatisfiedCount: 0 });
+    apiMocks.confirmLegacyLocalCoverage.mockResolvedValue({
+      source: 'ecytt',
+      creatorId: 11,
+      requestKey: 'k-1',
+      confirmedCount: 1,
+      attachedPostCount: 0,
+      coMigratedSiblingCount: 0,
+      coMigratedSourceWorkIds: [],
+      skippedAlreadyFulfilled: 0
+    });
+  });
+
+  afterEach(() => {
+    while (mountedWrappers.length > 0) {
+      mountedWrappers.pop()?.unmount();
+    }
   });
 
   it('merges dual-source creator into 1 sidebar row, provides peer source sub-tabs, and passes active source on detail actions', async () => {
@@ -265,6 +376,8 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
             netMissing: 3,
             likelyOwnedUnaccepted: 0,
             likelyOwnedConfirmable: 0,
+            likelyOwnedOtherSourceOnly: 0,
+            likelyOwnedAmbiguous: 0,
             confirmedSatisfied: 1,
             ignored: 0,
             totalLegacyCostuanCoMigrations: 0,
@@ -276,14 +389,7 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
         })
       ]
     });
-    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({
-      creators: [],
-      totalCreators: 0,
-      totalEntries: 0,
-      totalNewEntries: 0,
-      totalPlaceholderEntries: 0,
-      inFlightExcludedCount: 0
-    });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue(emptyFeed());
     apiMocks.fetchCreatorReconciliation.mockImplementation(async (_creatorId: number, source?: string) => {
       if (source === 'synth-beta') {
         return makeReconciliation({
@@ -295,7 +401,7 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
           buckets: {
             netMissing: [
               {
-                ...makeReconciliation({}).buckets.netMissing[0]!,
+                ...makeReconciliation().buckets.netMissing[0]!,
                 entryId: 201,
                 sourceOrder: 5,
                 sourceOrderLabel: 'NO.005',
@@ -319,18 +425,16 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
           }
         });
       }
-      return makeReconciliation({});
+      return makeReconciliation();
     });
 
     const { wrapper } = await mountRadar();
 
-    // 1. Source filter bar visible when >= 2 visible sources; creator rendered ONCE in sidebar with both source chips
     expect(wrapper.find('[data-test="radar-source-filter-bar"]').exists()).toBe(true);
     expect(wrapper.findAll('[data-test="creator-row-11"]')).toHaveLength(1);
     expect(wrapper.find('[data-test="creator-row-source-11-ecytt"]').exists()).toBe(true);
     expect(wrapper.find('[data-test="creator-row-source-11-synth-beta"]').exists()).toBe(true);
 
-    // 2. Peer source sub-tabs rendered in detail panel; switch to synth-beta
     expect(wrapper.find('[data-test="detail-source-tabs"]').exists()).toBe(true);
     await wrapper.get('[data-test="detail-source-tab-2"]').trigger('click');
     await flushPromises();
@@ -338,7 +442,6 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
     expect(apiMocks.fetchCreatorReconciliation).toHaveBeenLastCalledWith(11, 'synth-beta');
     expect(wrapper.find('[data-test="entry-peer-match-badge-201"]').exists()).toBe(true);
 
-    // 3. Detail sync & ignore actions strictly pass 'synth-beta' (NOT hardcoded 'ecytt')
     await wrapper.get('[data-test="sync-current-creator-btn"]').trigger('click');
     await flushPromises();
     expect(apiMocks.triggerUpstreamSync).toHaveBeenCalledWith('synth-beta', {
@@ -355,7 +458,7 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
     });
   });
 
-  it('submits mixed-source cart without source lock-in and surfaces allowPeerDuplicate override on 409 PEER_SOURCE_ALREADY_IN_FLIGHT', async () => {
+  it('[P1-1 & P1-3] handles real RequestError 409, 201 partial peer skip retention + override, retry invalidation, and whole-creator target pin', async () => {
     apiMocks.fetchUpstreamSources.mockResolvedValue({
       sources: [
         makeSource({ source: 'ecytt', displayName: 'Synth Ecytt', subscriptionCount: 1 }),
@@ -374,7 +477,7 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
         makeOverviewItem({ subscriptionId: 2, source: 'synth-beta', creatorId: 11 })
       ]
     });
-    const feedPayload: UpstreamPendingFeedResponse = {
+    const feedPayload: UpstreamPendingFeedResult = {
       creators: [
         {
           subscriptionId: 1,
@@ -429,7 +532,7 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
               entryId: 201,
               sourceOrder: 5,
               sourceOrderLabel: 'NO.005',
-              cleanTitle: '甘雨 独享',
+              cleanTitle: '碧蓝航线 柴郡',
               mediaSummary: '25P 90MB',
               declaredImages: 25,
               declaredVideos: 0,
@@ -463,53 +566,713 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
     };
     apiMocks.fetchUpstreamPendingFeed.mockResolvedValue(feedPayload);
 
-    const peerConflictError = Object.assign(new Error('所选条目已有同套在其他来源转存中。'), {
-      code: 'PEER_SOURCE_ALREADY_IN_FLIGHT',
-      status: 409
-    });
+    const skippedEntry = {
+      entryId: 201,
+      creatorId: 11,
+      creatorName: 'SynthDualCreator',
+      source: 'synth-beta',
+      sourceOrder: 5,
+      cleanTitle: '碧蓝航线 柴郡',
+      peerMatches: [
+        {
+          source: 'ecytt',
+          subscriptionId: 1,
+          entryId: 101,
+          sourceOrderLabel: 'NO.012',
+          stagingStatus: 'pending',
+          stagingBatchId: '2026-12-18-b9'
+        }
+      ]
+    };
+
+    // Call 1: 201 partial peer skip (101 created, 201 skipped!)
+    // Call 2: Force retry ONLY skipped entry 201 into the same batchId '2026-12-18-b9'
+    // Call 3: REAL RequestError 409 PEER_SOURCE_ALREADY_IN_FLIGHT on whole-creator enqueue
+    // Call 4: Force retry whole-creator with pinned subscriptionId even after switching views
     apiMocks.createOrAppendUpstreamStagingBatch
-      .mockRejectedValueOnce(peerConflictError)
       .mockResolvedValueOnce({
-        batch: { id: '2026-12-18-b2' },
-        createdCount: 2,
+        batch: { id: '2026-12-18-b9' },
+        createdCount: 1,
+        skippedActiveCount: 0,
+        skippedPeerInFlightCount: 1,
+        skippedPeerInFlightEntries: [skippedEntry],
+        creatorCount: 1
+      })
+      .mockResolvedValueOnce({
+        batch: { id: '2026-12-18-b9' },
+        createdCount: 1,
+        skippedActiveCount: 0,
+        skippedPeerInFlightCount: 0,
+        skippedPeerInFlightEntries: [],
+        creatorCount: 1
+      })
+      .mockRejectedValueOnce(
+        new RequestError('所选条目已有同套在其他来源转存中。', 409, {
+          code: 'PEER_SOURCE_ALREADY_IN_FLIGHT',
+          message: '所选条目已有同套在其他来源转存中。',
+          skippedPeerInFlightCount: 1,
+          skippedPeerInFlightEntries: [skippedEntry]
+        })
+      )
+      .mockResolvedValueOnce({
+        batch: { id: '2026-12-18-b10' },
+        createdCount: 1,
         skippedActiveCount: 0,
         skippedPeerInFlightCount: 0,
         skippedPeerInFlightEntries: [],
         creatorCount: 1
       });
 
+    apiMocks.fetchCreatorReconciliation.mockImplementation(async (_cid: number, source?: string) =>
+      source === 'synth-beta'
+        ? makeReconciliation({ source: 'synth-beta', subscriptionId: 2 })
+        : makeReconciliation({ source: 'ecytt', subscriptionId: 1 })
+    );
+
     const { wrapper } = await mountRadar();
 
-    // Toggle hide-peer-inflight filter hides entry 201, untoggling restores it
+    // Multi-source cards for same creator get unique data-test attributes (P3-6)
+    expect(wrapper.find('[data-test="feed-creator-card-11-1"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="feed-creator-card-11-2"]').exists()).toBe(true);
+
+    // Filter toggle works
     await wrapper.get('[data-test="feed-filter-hide-peer-inflight"]').setValue(true);
     expect(wrapper.find('[data-test="feed-entry-row-201"]').exists()).toBe(false);
     await wrapper.get('[data-test="feed-filter-hide-peer-inflight"]').setValue(false);
-    expect(wrapper.find('[data-test="feed-entry-row-201"]').exists()).toBe(true);
     expect(wrapper.find('[data-test="feed-entry-peer-badge-201"]').exists()).toBe(true);
 
-    // Select both ecytt#101 and synth-beta#201 into the shared cart
+    // Select both 101 & 201 and submit -> hits 201 partial skip!
     await wrapper.get('[data-test="feed-entry-check-101"]').setValue(true);
     await wrapper.get('[data-test="feed-entry-check-201"]').setValue(true);
     await flushPromises();
-
-    // Cart bar shows multi-source breakdown
     expect(wrapper.find('[data-test="cart-source-breakdown"]').exists()).toBe(true);
 
-    // First submit omits `source` (mixed-source!) and hits 409 PEER_SOURCE_ALREADY_IN_FLIGHT
     await wrapper.get('[data-test="cart-submit-btn"]').trigger('click');
     await flushPromises();
+
     expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenNthCalledWith(1, {
       entryIds: [101, 201]
     });
+    // [P1-1]: 201 partial skip displays peer-skip-notice & force-peer-duplicate-btn AND keeps entry 201 checked!
+    expect(wrapper.find('[data-test="peer-skip-notice"]').exists()).toBe(true);
     expect(wrapper.find('[data-test="force-peer-duplicate-btn"]').exists()).toBe(true);
+    expect((wrapper.get('[data-test="feed-entry-check-201"]').element as HTMLInputElement).checked).toBe(true);
+    expect((wrapper.get('[data-test="feed-entry-check-101"]').element as HTMLInputElement).checked).toBe(false);
 
-    // Clicking explicit override retries with allowPeerDuplicate: true
+    // Clicking force-peer-duplicate-btn retries ONLY skipped entry 201 into the same batchId!
     await wrapper.get('[data-test="force-peer-duplicate-btn"]').trigger('click');
     await flushPromises();
     expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenNthCalledWith(2, {
-      entryIds: [101, 201],
+      batchId: '2026-12-18-b9',
+      entryIds: [201],
+      source: 'synth-beta',
       allowPeerDuplicate: true
     });
+
+    // [P1-3]: Navigate directly to synth-beta sub-tab via multi-source inspect button (P2-9)
+    await wrapper.get('[data-test="feed-inspect-creator-11-2"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.fetchCreatorReconciliation).toHaveBeenLastCalledWith(11, 'synth-beta');
+
+    // Trigger whole-creator staging -> REAL RequestError 409 renders peer-skip-error-details & override button
+    await wrapper.get('[data-test="enqueue-creator-staging-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="peer-skip-error-details"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="force-peer-duplicate-btn"]').exists()).toBe(true);
+
+    // Clicking override pins the exact original target (subscriptionId: 2, source: 'synth-beta') AND batchId!
+    await wrapper.get('[data-test="force-peer-duplicate-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenNthCalledWith(4, {
+      batchId: '2026-12-18-b9',
+      source: 'synth-beta',
+      subscriptionIds: [2],
+      allowPeerDuplicate: true
+    });
+
+    // [P1-3]: Switching source filter invalidates any stale pending retry banner
+    apiMocks.createOrAppendUpstreamStagingBatch.mockRejectedValueOnce(
+      new RequestError('所选条目已有同套在其他来源转存中。', 409, {
+        code: 'PEER_SOURCE_ALREADY_IN_FLIGHT',
+        skippedPeerInFlightCount: 1,
+        skippedPeerInFlightEntries: [skippedEntry]
+      })
+    );
+    await wrapper.get('[data-test="enqueue-creator-staging-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="force-peer-duplicate-btn"]').exists()).toBe(true);
+    await wrapper.get('[data-test="radar-source-filter-ecytt"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="force-peer-duplicate-btn"]').exists()).toBe(false);
+  });
+
+  it('[P1-4] preserves partial sync errors after loadAll() and shows persistent alert for lastSyncStatus=error', async () => {
+    apiMocks.fetchUpstreamSources.mockResolvedValue({
+      sources: [
+        makeSource({ source: 'ecytt', displayName: 'Synth Ecytt', subscriptionCount: 1 }),
+        makeSource({
+          source: 'synth-beta',
+          displayName: 'Synth Beta',
+          mirrorDomains: ['synth-beta.example'],
+          activeDomain: 'synth-beta.example',
+          subscriptionCount: 1,
+          lastSyncStatus: 'error',
+          lastSyncError: '镜像域名解析超时'
+        })
+      ]
+    });
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [
+        makeOverviewItem({ subscriptionId: 1, source: 'ecytt', creatorId: 11 }),
+        makeOverviewItem({ subscriptionId: 2, source: 'synth-beta', creatorId: 11 })
+      ]
+    });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue(emptyFeed());
+    apiMocks.triggerUpstreamSync
+      .mockResolvedValueOnce({
+        source: 'ecytt',
+        resolvedDomain: 'upstream-wp.example',
+        pagesFetched: 1,
+        subscriptionsChecked: 1,
+        updatedCount: 1,
+        unchangedCount: 0,
+        circuitOpenCount: 0,
+        errorCount: 0,
+        cursorModifiedGmt: '2026-12-18T00:00:00'
+      })
+      .mockRejectedValueOnce(new Error('synth-beta 502 Bad Gateway'));
+
+    const { wrapper } = await mountRadar();
+
+    // Persistent alert visible for lastSyncStatus === 'error'
+    expect(wrapper.find('[data-test="radar-partial-sync-alert"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="radar-partial-sync-alert"]').text()).toContain('镜像域名解析超时');
+
+    // Trigger multi-source sync -> ecytt succeeds, synth-beta fails -> radar-error MUST remain visible after loadAll()!
+    await wrapper.get('[data-test="sync-now-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="radar-error"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="radar-error"]').text()).toContain('synth-beta 502 Bad Gateway');
+    expect(wrapper.find('[data-test="radar-notice"]').text()).toContain('成功 1/2 个站点');
+  });
+
+  it('[P1-5] discards stale out-of-order source filter responses and preserves synth-beta cart items', async () => {
+    apiMocks.fetchUpstreamSources.mockResolvedValue({
+      sources: [
+        makeSource({ source: 'ecytt', displayName: 'Synth Ecytt', subscriptionCount: 1 }),
+        makeSource({
+          source: 'synth-beta',
+          displayName: 'Synth Beta',
+          mirrorDomains: ['synth-beta.example'],
+          activeDomain: 'synth-beta.example',
+          subscriptionCount: 1
+        })
+      ]
+    });
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [
+        makeOverviewItem({ subscriptionId: 1, source: 'ecytt', creatorId: 11 }),
+        makeOverviewItem({ subscriptionId: 2, source: 'synth-beta', creatorId: 11 })
+      ]
+    });
+
+    const betaFeed: UpstreamPendingFeedResult = {
+      creators: [
+        {
+          subscriptionId: 2,
+          creatorId: 11,
+          creatorName: 'SynthDualCreator',
+          source: 'synth-beta',
+          localWorkCount: 5,
+          lastModifiedGmt: '2026-12-18T00:00:00',
+          lastUpdateNote: null,
+          reliableHighWaterMark: null,
+          isUnbaselined: false,
+          totalNetMissing: 1,
+          unscheduledNetMissing: 1,
+          newNetMissingCount: 1,
+          historicalNetMissingCount: 0,
+          entries: [
+            {
+              entryId: 201,
+              sourceOrder: 5,
+              sourceOrderLabel: 'NO.005',
+              cleanTitle: 'Beta Fresh Entry',
+              mediaSummary: '20P 50MB',
+              declaredImages: 20,
+              declaredVideos: 0,
+              declaredBytes: 52428800,
+              firstSeenAt: '2026-12-18T00:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            }
+          ]
+        }
+      ],
+      totalCreators: 1,
+      totalEntries: 1,
+      totalNewEntries: 1,
+      totalPlaceholderEntries: 0,
+      inFlightExcludedCount: 0
+    };
+
+    const slowEcyttFeed = createDeferred<UpstreamPendingFeedResult>();
+    const fastBetaFeed = createDeferred<UpstreamPendingFeedResult>();
+    let callCount = 0;
+    apiMocks.fetchUpstreamPendingFeed.mockImplementation((opts?: { source?: string }) => {
+      callCount += 1;
+      if (callCount === 1) return Promise.resolve(betaFeed);
+      if (opts?.source === 'ecytt') return slowEcyttFeed.promise;
+      if (opts?.source === 'synth-beta') return fastBetaFeed.promise;
+      return Promise.resolve(betaFeed);
+    });
+
+    const { wrapper } = await mountRadar();
+
+    // Check synth-beta entry 201 into cart
+    await wrapper.get('[data-test="feed-entry-check-201"]').setValue(true);
+    await flushPromises();
+    expect(wrapper.find('[data-test="radar-cart-pill"]').text()).toContain('1');
+
+    // Click ecytt filter (slow), then immediately click synth-beta filter (fast)
+    await wrapper.get('[data-test="radar-source-filter-ecytt"]').trigger('click');
+    await wrapper.get('[data-test="radar-source-filter-synth-beta"]').trigger('click');
+
+    // Resolve synth-beta first, then resolve stale ecytt late!
+    fastBetaFeed.resolve(betaFeed);
+    await flushPromises();
+    slowEcyttFeed.resolve(emptyFeed());
+    await flushPromises();
+
+    // Active feed MUST still be synth-beta AND entry 201 MUST remain checked in cart!
+    expect(wrapper.find('[data-test="feed-entry-row-201"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="radar-cart-pill"]').text()).toContain('1');
+  });
+
+  it('[P1-6] isolates same-source multi-collection subscriptions in sidebar, sub-tabs, cart pruning, and whole-creator enqueue', async () => {
+    localStorage.setItem('cosgallery:radar-view-mode', 'creators');
+    apiMocks.fetchUpstreamSources.mockResolvedValue({
+      sources: [makeSource({ source: 'ecytt', displayName: 'Synth Ecytt', subscriptionCount: 2 })]
+    });
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [
+        makeOverviewItem({
+          subscriptionId: 1,
+          source: 'ecytt',
+          creatorId: 11,
+          sourceCollectionId: 'post:7001',
+          collectionTitle: 'SynthDualCreator 2025合集'
+        }),
+        makeOverviewItem({
+          subscriptionId: 2,
+          source: 'ecytt',
+          creatorId: 11,
+          sourceCollectionId: 'post:7002',
+          wpPostId: 7002,
+          collectionTitle: 'SynthDualCreator 2026合集'
+        })
+      ]
+    });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({
+      creators: [
+        {
+          subscriptionId: 1,
+          creatorId: 11,
+          creatorName: 'SynthDualCreator',
+          source: 'ecytt',
+          localWorkCount: 5,
+          lastModifiedGmt: '2026-12-18T00:00:00',
+          lastUpdateNote: null,
+          reliableHighWaterMark: null,
+          isUnbaselined: false,
+          totalNetMissing: 1,
+          unscheduledNetMissing: 1,
+          newNetMissingCount: 1,
+          historicalNetMissingCount: 0,
+          entries: [
+            {
+              entryId: 101,
+              sourceOrder: 12,
+              sourceOrderLabel: 'NO.012',
+              cleanTitle: '碧蓝航线 柴郡',
+              mediaSummary: '30P 120MB',
+              declaredImages: 30,
+              declaredVideos: 0,
+              declaredBytes: 125829120,
+              firstSeenAt: '2026-12-18T00:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            }
+          ]
+        }
+      ],
+      totalCreators: 1,
+      totalEntries: 1,
+      totalNewEntries: 1,
+      totalPlaceholderEntries: 0,
+      inFlightExcludedCount: 0
+    });
+    apiMocks.fetchCreatorReconciliation.mockImplementation(
+      async (_cid: number, _source?: string, subscriptionId?: number) => {
+        if (subscriptionId === 2) {
+          return makeReconciliation({
+            subscriptionId: 2,
+            sourceCollectionId: 'post:7002',
+            wpPostId: 7002,
+            collectionTitle: 'SynthDualCreator 2026合集',
+            buckets: {
+              netMissing: [
+                {
+                  ...makeReconciliation().buckets.netMissing[0]!,
+                  entryId: 102,
+                  sourceOrder: 20,
+                  sourceOrderLabel: 'NO.020',
+                  cleanTitle: 'Sub2 Exclusive'
+                }
+              ],
+              likelyOwnedUnaccepted: [],
+              confirmedSatisfied: [],
+              ignored: []
+            }
+          });
+        }
+        return makeReconciliation({
+          subscriptionId: 1,
+          sourceCollectionId: 'post:7001',
+          collectionTitle: 'SynthDualCreator 2025合集'
+        });
+      }
+    );
+    apiMocks.createOrAppendUpstreamStagingBatch.mockResolvedValue({
+      batch: { id: '2026-12-18-b1' },
+      createdCount: 1,
+      skippedActiveCount: 0,
+      skippedPeerInFlightCount: 0,
+      skippedPeerInFlightEntries: [],
+      creatorCount: 1
+    });
+
+    const { wrapper } = await mountRadar();
+
+    // Distinct sidebar chips & sub-tabs display sourceCollectionId!
+    expect(wrapper.find('[data-test="creator-row-source-11-ecytt-1"]').text()).toContain('post:7001');
+    expect(wrapper.find('[data-test="creator-row-source-11-ecytt-2"]').text()).toContain('post:7002');
+    expect(wrapper.find('[data-test="detail-source-tab-1"]').text()).toContain('post:7001');
+    expect(wrapper.find('[data-test="detail-source-tab-2"]').text()).toContain('post:7002');
+
+    // Check entry 101 from Sub #1, then switch to Sub #2
+    await wrapper.get('[data-test="staging-check-101"]').setValue(true);
+    await flushPromises();
+    expect(wrapper.find('[data-test="radar-cart-pill"]').text()).toContain('1');
+
+    await wrapper.get('[data-test="detail-source-tab-2"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.fetchCreatorReconciliation).toHaveBeenLastCalledWith(11, 'ecytt', 2);
+
+    // Switching to Sub #2 MUST NOT prune Sub #1's cart item 101 AND cart bar stays visible!
+    expect(wrapper.find('[data-test="radar-cart-pill"]').text()).toContain('1');
+    expect(wrapper.find('[data-test="radar-cart-bar"]').exists()).toBe(true);
+
+    // Enqueueing whole Sub #2 MUST NOT delete Sub #1's cart item 101!
+    await wrapper.get('[data-test="enqueue-creator-staging-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenCalledWith({
+      source: 'ecytt',
+      subscriptionIds: [2]
+    });
+    expect(wrapper.find('[data-test="radar-cart-pill"]').text()).toContain('1');
+  });
+
+  it('[P2-7 & P2-9] preserves unsaved RadarSourceConfigModal edits across source sync, saves per-source config, and discards stale modal previews', async () => {
+    apiMocks.fetchUpstreamSources.mockResolvedValue({
+      sources: [
+        makeSource({ source: 'ecytt', displayName: 'Synth Ecytt', subscriptionCount: 1 }),
+        makeSource({
+          source: 'synth-beta',
+          displayName: 'Synth Beta',
+          mirrorDomains: ['synth-beta.example'],
+          activeDomain: 'synth-beta.example',
+          subscriptionCount: 1
+        })
+      ]
+    });
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [makeOverviewItem({ subscriptionId: 1, source: 'ecytt', creatorId: 11 })]
+    });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue(emptyFeed());
+    apiMocks.updateUpstreamSource.mockResolvedValue(
+      makeSource({
+        source: 'synth-beta',
+        displayName: 'Synth Beta',
+        mirrorDomains: ['edited-beta.example'],
+        activeDomain: 'edited-beta.example'
+      })
+    );
+
+    const { wrapper } = await mountRadar();
+
+    // Open source config modal, switch to synth-beta, type unsaved mirror, trigger single-source sync!
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="toggle-config-btn"]').trigger('click');
+    await flushPromises();
+
+    await wrapper.get('[data-test="config-source-tab-synth-beta"]').trigger('click');
+    await wrapper.get('[data-test="config-mirrors-input"]').setValue('edited-beta.example');
+    await wrapper.get('[data-test="config-sync-source-btn"]').trigger('click');
+    await flushPromises();
+
+    // Unsaved textarea value MUST survive the background sources refresh!
+    expect((wrapper.get('[data-test="config-mirrors-input"]').element as HTMLTextAreaElement).value).toBe(
+      'edited-beta.example'
+    );
+    expect(apiMocks.triggerUpstreamSync).toHaveBeenCalledWith('synth-beta', { force: false });
+
+    // Save config -> sends edited mirror to synth-beta!
+    await wrapper.get('[data-test="save-config-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.updateUpstreamSource).toHaveBeenCalledWith(
+      'synth-beta',
+      expect.objectContaining({
+        mirrorDomains: ['edited-beta.example']
+      })
+    );
+
+    // Cold-start modal: out-of-order source switch discards slow ecytt response & resets search input
+    const slowColdEcytt = createDeferred<Record<string, unknown>>();
+    const fastColdBeta = createDeferred<Record<string, unknown>>();
+    apiMocks.previewUpstreamColdStart.mockImplementation((source: string) =>
+      source === 'ecytt' ? slowColdEcytt.promise : fastColdBeta.promise
+    );
+    apiMocks.commitUpstreamBindings.mockResolvedValue({ boundCount: 1, subscriptionIds: [2] });
+
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="open-cold-start-btn"]').trigger('click');
+    await wrapper.get('[data-test="cold-start-source-select"]').setValue('synth-beta');
+
+    fastColdBeta.resolve({
+      source: 'synth-beta',
+      resolvedDomain: 'synth-beta.example',
+      pagesFetched: 1,
+      totalIndexPosts: 1,
+      exactUniqueCount: 1,
+      exactUniqueOwnedCount: 1,
+      exactUniqueRosterOnlyCount: 0,
+      ambiguousCount: 0,
+      unmatchedCount: 0,
+      alreadyBoundCount: 0,
+      totalOwnedCreators: 2,
+      boundOwnedCreatorsCount: 0,
+      unboundOwnedCreatorsCount: 2,
+      unboundOwnedWithSuggestionsCount: 1,
+      items: [
+        {
+          wpPostId: 8801,
+          sourceCollectionId: 'post:8801',
+          title: 'SynthDualCreator 合集',
+          primaryName: 'SynthDualCreator',
+          aliases: [],
+          declaredWorkCount: 5,
+          modifiedGmt: '2026-12-18T00:00:00',
+          categories: [42],
+          alreadyBound: false,
+          boundCreatorId: null,
+          boundCreatorName: null,
+          confidence: 'exact_unique',
+          recommendedCreatorId: 11,
+          recommendedLocalWorkCount: 5,
+          isRosterOnly: false,
+          defaultSelected: true,
+          collectionUrl: 'https://synth-beta.example/8801.html',
+          otherBoundSources: ['ecytt'],
+          candidates: [{ creatorId: 11, canonicalName: 'SynthDualCreator', matchedBy: 'canonical_name', localWorkCount: 5 }]
+        }
+      ],
+      unboundOwnedCreators: [
+        {
+          creatorId: 11,
+          canonicalName: 'SynthDualCreator',
+          aliases: [],
+          localWorkCount: 5,
+          preference: 'liked',
+          otherBoundSources: ['ecytt'],
+          suggestions: []
+        },
+        {
+          creatorId: 12,
+          canonicalName: 'NoUpstreamCreator',
+          aliases: [],
+          localWorkCount: 3,
+          preference: 'kept',
+          otherBoundSources: [],
+          suggestions: []
+        }
+      ]
+    });
+    await flushPromises();
+
+    // Late stale ecytt response resolves AFTER synth-beta -> MUST be discarded!
+    slowColdEcytt.resolve({
+      source: 'ecytt',
+      resolvedDomain: 'upstream-wp.example',
+      pagesFetched: 1,
+      totalIndexPosts: 0,
+      exactUniqueCount: 0,
+      ambiguousCount: 0,
+      unmatchedCount: 0,
+      alreadyBoundCount: 0,
+      items: [],
+      unboundOwnedCreators: []
+    });
+    await flushPromises();
+
+    expect(wrapper.find('[data-test="cold-start-other-sources-8801"]').text()).toContain('ecytt');
+    await wrapper.get('[data-test="cold-start-tab-reverse"]').trigger('click');
+    await wrapper.get('[data-test="reverse-filter-all"]').trigger('click');
+    expect(wrapper.find('[data-test="reverse-other-sources-11"]').text()).toContain('ecytt');
+    await wrapper.get('[data-test="reverse-filter-no-upstream"]').setValue(true);
+    expect(wrapper.find('[data-test="reverse-creator-row-11"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="reverse-creator-row-12"]').exists()).toBe(true);
+
+    await wrapper.get('[data-test="cold-start-tab-upstream"]').trigger('click');
+    await wrapper.get('[data-test="commit-cold-start-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.commitUpstreamBindings).toHaveBeenCalledWith('synth-beta', expect.any(Array));
+
+    // Backlog modal: stale out-of-order source switch discards old ecytt preview
+    const slowBacklogEcytt = createDeferred<Record<string, unknown>>();
+    const fastBacklogBeta = createDeferred<Record<string, unknown>>();
+    apiMocks.fetchUpstreamBacklogPreview.mockImplementation((source: string) =>
+      source === 'ecytt' ? slowBacklogEcytt.promise : fastBacklogBeta.promise
+    );
+
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="open-global-backlog-btn"]').trigger('click');
+    await wrapper.get('[data-test="backlog-source-select"]').setValue('synth-beta');
+
+    fastBacklogBeta.resolve({
+      source: 'synth-beta',
+      hwmCleanup: { totalHistoricalEntries: 2, totalPreservedNewEntries: 1, creatorsCount: 1, hwmAlreadyIgnoredCount: 0, creators: [] },
+      tier0Confirm: { totalConfirmableEntries: 0, totalCoMigrationCount: 0, creatorsCount: 0, creators: [] },
+      highConfidenceManual: { totalEntries: 0, totalCoMigrationCount: 0, creatorsCount: 0, creators: [] }
+    });
+    await flushPromises();
+    slowBacklogEcytt.resolve({
+      source: 'ecytt',
+      hwmCleanup: { totalHistoricalEntries: 99, totalPreservedNewEntries: 0, creatorsCount: 1, hwmAlreadyIgnoredCount: 0, creators: [] },
+      tier0Confirm: { totalConfirmableEntries: 0, totalCoMigrationCount: 0, creatorsCount: 0, creators: [] },
+      highConfidenceManual: { totalEntries: 0, totalCoMigrationCount: 0, creatorsCount: 0, creators: [] }
+    });
+    await flushPromises();
+
+    expect(wrapper.find('[data-test="backlog-source-scope-hint"]').text()).toContain('synth-beta');
+    expect(wrapper.text()).not.toContain('99');
+  });
+
+  it('[P2-8] aggregates multi-source sidebar sorting, retains sibling chips under missing filter, and reports exact roster subscription count', async () => {
+    localStorage.setItem('cosgallery:radar-view-mode', 'creators');
+    apiMocks.fetchUpstreamSources.mockResolvedValue({
+      sources: [
+        makeSource({ source: 'ecytt', displayName: 'Synth Ecytt', subscriptionCount: 3 }),
+        makeSource({
+          source: 'synth-beta',
+          displayName: 'Synth Beta',
+          mirrorDomains: ['synth-beta.example'],
+          activeDomain: 'synth-beta.example',
+          subscriptionCount: 3
+        })
+      ]
+    });
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [
+        // Creator 101: ecytt 3 + synth-beta 3 = 6 total (MUST sort BEFORE Creator 102's 4!)
+        makeOverviewItem({
+          subscriptionId: 11,
+          source: 'ecytt',
+          creatorId: 101,
+          creatorName: 'DualSumSix',
+          counts: { ...makeOverviewItem().counts, netMissing: 3 }
+        }),
+        makeOverviewItem({
+          subscriptionId: 12,
+          source: 'synth-beta',
+          creatorId: 101,
+          creatorName: 'DualSumSix',
+          counts: { ...makeOverviewItem().counts, netMissing: 3 }
+        }),
+        // Creator 102: single-source ecytt 4
+        makeOverviewItem({
+          subscriptionId: 13,
+          source: 'ecytt',
+          creatorId: 102,
+          creatorName: 'SingleFour',
+          counts: { ...makeOverviewItem().counts, netMissing: 4 }
+        }),
+        // Creator 103: ecytt 2 + synth-beta 0 -> under 'missing' filter BOTH sibling chips stay visible!
+        makeOverviewItem({
+          subscriptionId: 14,
+          source: 'ecytt',
+          creatorId: 103,
+          creatorName: 'SiblingZeroBeta',
+          counts: { ...makeOverviewItem().counts, netMissing: 2 }
+        }),
+        makeOverviewItem({
+          subscriptionId: 15,
+          source: 'synth-beta',
+          creatorId: 103,
+          creatorName: 'SiblingZeroBeta',
+          counts: { ...makeOverviewItem().counts, netMissing: 0 }
+        }),
+        // Roster-only Creator 201 with 2 subscriptions
+        makeOverviewItem({
+          subscriptionId: 21,
+          source: 'ecytt',
+          creatorId: 201,
+          creatorName: 'RosterDual',
+          trackingGroup: 'roster_only',
+          localWorkCount: 0,
+          counts: { ...makeOverviewItem().counts, netMissing: 1 }
+        }),
+        makeOverviewItem({
+          subscriptionId: 22,
+          source: 'synth-beta',
+          creatorId: 201,
+          creatorName: 'RosterDual',
+          trackingGroup: 'roster_only',
+          localWorkCount: 0,
+          counts: { ...makeOverviewItem().counts, netMissing: 1 }
+        })
+      ]
+    });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue(emptyFeed());
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue(makeReconciliation({ creatorId: 101 }));
+
+    const { wrapper } = await mountRadar();
+
+    // Sort by net_missing_desc -> DualSumSix (6) comes BEFORE SingleFour (4)!
+    await wrapper.get('[data-test="creator-sort-select"]').setValue('net_missing_desc');
+    await flushPromises();
+    const orderedIds = wrapper
+      .findAll('[data-test^="creator-row-"]')
+      .map((el) => el.attributes('data-test'))
+      .filter((attr) => /^creator-row-\d+$/.test(attr ?? ''));
+    expect(orderedIds.slice(0, 2)).toEqual(['creator-row-101', 'creator-row-102']);
+
+    // Enable missing filter -> SiblingZeroBeta keeps BOTH ecytt AND synth-beta chips!
+    await wrapper.get('[data-test="creator-filter-missing"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="creator-row-source-103-ecytt"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="creator-row-source-103-synth-beta"]').exists()).toBe(true);
+
+    // Roster tab batch-remove shows accurate creator count (1) AND subscription count (2)
+    await wrapper.get('[data-test="group-tab-roster"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="batch-remove-roster-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="roster-cleanup-banner"]').text()).toContain('1 位');
+    expect(wrapper.find('[data-test="roster-cleanup-banner"]').text()).toContain('共 2 个 0 套订阅');
   });
 
   it('soft-disables automated staging controls for supportsAutomatedStaging=false sources while keeping configured manual ecytt visible', async () => {
@@ -538,23 +1301,12 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
     apiMocks.fetchUpstreamOverview.mockResolvedValue({
       items: [makeOverviewItem({ subscriptionId: 1, source: 'ecytt', creatorId: 11 })]
     });
-    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({
-      creators: [],
-      totalCreators: 0,
-      totalEntries: 0,
-      totalNewEntries: 0,
-      totalPlaceholderEntries: 0,
-      inFlightExcludedCount: 0
-    });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue(emptyFeed());
 
-    // 1. Configured manual ecytt (enabled=false, mirrorDomains non-empty) stays visible,
-    //    while unconfigured synth-manual (0 subs, 0 domains, enabled=false) stays quiet -> no filter bar!
     const { wrapper: quietWrapper } = await mountRadar();
     expect(quietWrapper.find('[data-test="active-domain-pill"]').text()).toContain('upstream-wp.example');
     expect(quietWrapper.find('[data-test="radar-source-filter-bar"]').exists()).toBe(false);
-    quietWrapper.unmount();
 
-    // 2. When synth-manual IS active/configured, feed card & detail panel soft-disable automated staging!
     apiMocks.fetchUpstreamSources.mockResolvedValue({
       sources: [
         makeSource({ source: 'ecytt', supportsAutomatedStaging: true, subscriptionCount: 1 }),
@@ -628,7 +1380,7 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
         buckets: {
           netMissing: [
             {
-              ...makeReconciliation({}).buckets.netMissing[0]!,
+              ...makeReconciliation().buckets.netMissing[0]!,
               entryId: 301,
               peerMatches: [],
               hasInFlightPeerStaging: false
@@ -645,7 +1397,6 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
     expect(wrapper.find('[data-test="feed-card-staging-unsupported-3"]').exists()).toBe(true);
     expect((wrapper.get('[data-test="feed-entry-check-301"]').element as HTMLInputElement).disabled).toBe(true);
 
-    // Switch to creators view -> detail panel shows banner & disables staging while keeping ignore button enabled
     await wrapper.get('[data-test="radar-view-mode-creators"]').trigger('click');
     await flushPromises();
     expect(wrapper.find('[data-test="detail-staging-unsupported-banner"]').exists()).toBe(true);
@@ -653,153 +1404,8 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
     expect((wrapper.get('[data-test="ignore-entry-301"]').element as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it('switches sources in cold-start & backlog modals and renders otherBoundSources badges', async () => {
-    apiMocks.fetchUpstreamSources.mockResolvedValue({
-      sources: [
-        makeSource({ source: 'ecytt', displayName: 'Synth Ecytt', subscriptionCount: 1 }),
-        makeSource({
-          source: 'synth-beta',
-          displayName: 'Synth Beta',
-          mirrorDomains: ['synth-beta.example'],
-          activeDomain: 'synth-beta.example',
-          subscriptionCount: 1
-        })
-      ]
-    });
-    apiMocks.fetchUpstreamOverview.mockResolvedValue({
-      items: [makeOverviewItem({ subscriptionId: 1, source: 'ecytt', creatorId: 11 })]
-    });
-    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({
-      creators: [],
-      totalCreators: 0,
-      totalEntries: 0,
-      totalNewEntries: 0,
-      totalPlaceholderEntries: 0,
-      inFlightExcludedCount: 0
-    });
-    apiMocks.previewUpstreamColdStart.mockImplementation(async (source: string) => ({
-      source,
-      resolvedDomain: `${source}.example`,
-      pagesFetched: 1,
-      totalIndexPosts: 1,
-      exactUniqueCount: 1,
-      exactUniqueOwnedCount: 1,
-      exactUniqueRosterOnlyCount: 0,
-      ambiguousCount: 0,
-      unmatchedCount: 0,
-      alreadyBoundCount: 0,
-      totalOwnedCreators: 2,
-      boundOwnedCreatorsCount: 0,
-      unboundOwnedCreatorsCount: 2,
-      unboundOwnedWithSuggestionsCount: 1,
-      items: [
-        {
-          wpPostId: 8801,
-          sourceCollectionId: 'post:8801',
-          title: 'SynthDualCreator 合集',
-          primaryName: 'SynthDualCreator',
-          aliases: [],
-          declaredWorkCount: 5,
-          modifiedGmt: '2026-12-18T00:00:00',
-          categories: [42],
-          alreadyBound: false,
-          boundCreatorId: null,
-          boundCreatorName: null,
-          confidence: 'exact_unique',
-          recommendedCreatorId: 11,
-          recommendedLocalWorkCount: 5,
-          isRosterOnly: false,
-          defaultSelected: true,
-          collectionUrl: `https://${source}.example/8801.html`,
-          otherBoundSources: source === 'synth-beta' ? ['ecytt'] : [],
-          candidates: [{ creatorId: 11, canonicalName: 'SynthDualCreator', matchedBy: 'canonical_name', localWorkCount: 5 }]
-        }
-      ],
-      unboundOwnedCreators: [
-        {
-          creatorId: 11,
-          canonicalName: 'SynthDualCreator',
-          aliases: [],
-          localWorkCount: 5,
-          preference: 'liked',
-          otherBoundSources: source === 'synth-beta' ? ['ecytt'] : [],
-          suggestions: []
-        },
-        {
-          creatorId: 12,
-          canonicalName: 'NoUpstreamCreator',
-          aliases: [],
-          localWorkCount: 3,
-          preference: 'kept',
-          otherBoundSources: [],
-          suggestions: []
-        }
-      ]
-    }));
-    apiMocks.commitUpstreamBindings.mockResolvedValue({ createdCount: 1, skippedCount: 0, items: [] });
-    apiMocks.fetchUpstreamBacklogPreview.mockImplementation(async (source: string) => ({
-      source,
-      hwmCleanup: {
-        totalHistoricalEntries: 2,
-        totalPreservedNewEntries: 1,
-        creatorsCount: 1,
-        hwmAlreadyIgnoredCount: 0,
-        creators: [
-          {
-            creatorId: 11,
-            creatorName: 'SynthDualCreator',
-            localWorkCount: 5,
-            reliableHighWaterMark: 10,
-            historicalCount: 2,
-            preservedNewCount: 1,
-            hwmAlreadyIgnoredCount: 0,
-            sampleHistoricalTitles: ['NO.001 Old']
-          }
-        ]
-      },
-      tier0Confirm: { totalConfirmableEntries: 0, totalCoMigrationCount: 0, creators: [] },
-      highConfidenceManual: { totalEntries: 0, creatorsCount: 0, creators: [] },
-      unbaselined: { creatorsCount: 0, totalNetMissing: 0, creators: [] }
-    }));
-
-    const { wrapper } = await mountRadar();
-
-    // Open cold-start modal from maintenance menu & switch to synth-beta
-    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
-    await wrapper.get('[data-test="open-cold-start-btn"]').trigger('click');
-    await flushPromises();
-
-    await wrapper.get('[data-test="cold-start-source-select"]').setValue('synth-beta');
-    await flushPromises();
-    expect(apiMocks.previewUpstreamColdStart).toHaveBeenLastCalledWith('synth-beta');
-    expect(wrapper.find('[data-test="cold-start-other-sources-8801"]').text()).toContain('ecytt');
-
-    // Switch to reverse tab, show all unbound creators, and toggle '仅看无任何上游'
-    await wrapper.get('[data-test="cold-start-tab-reverse"]').trigger('click');
-    await wrapper.get('[data-test="reverse-filter-all"]').trigger('click');
-    expect(wrapper.find('[data-test="reverse-other-sources-11"]').text()).toContain('ecytt');
-    await wrapper.get('[data-test="reverse-filter-no-upstream"]').setValue(true);
-    expect(wrapper.find('[data-test="reverse-creator-row-11"]').exists()).toBe(false);
-    expect(wrapper.find('[data-test="reverse-creator-row-12"]').exists()).toBe(true);
-
-    // Switch back and commit -> strictly commits to synth-beta!
-    await wrapper.get('[data-test="cold-start-tab-upstream"]').trigger('click');
-    await wrapper.get('[data-test="commit-cold-start-btn"]').trigger('click');
-    await flushPromises();
-    expect(apiMocks.commitUpstreamBindings).toHaveBeenCalledWith('synth-beta', expect.any(Array));
-
-    // Close cold-start modal, open backlog modal and switch to synth-beta
-    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
-    await wrapper.get('[data-test="open-global-backlog-btn"]').trigger('click');
-    await flushPromises();
-    expect(wrapper.find('[data-test="backlog-source-scope-hint"]').exists()).toBe(true);
-    await wrapper.get('[data-test="backlog-source-select"]').setValue('synth-beta');
-    await flushPromises();
-    expect(apiMocks.fetchUpstreamBacklogPreview).toHaveBeenLastCalledWith('synth-beta');
-  });
-
-  it('renders explicit source badges on StagingBatchCardList and dynamically lists registered sources in unpack modals', () => {
-    const batch: UpstreamStagingBatchView = {
+  it('[P2-9 & P3-6] derives archived batch source badges from batch.creators (no attentionTasks), normalizes inferredSource, and threads registeredSources from UpstreamStagingView', async () => {
+    const activeBatch: UpstreamStagingBatchView = {
       id: '2026-12-18-b1',
       cloudRootPath: '/cos待入库总汇',
       topologyMode: 'batch_flat_source',
@@ -808,8 +1414,27 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
       status: 'staging',
       createdAt: '2026-12-18T00:00:00.000Z',
       updatedAt: '2026-12-18T00:00:00.000Z',
-      sources: ['ecytt', 'synth-beta'],
-      creatorCount: 2,
+      creatorCount: 1,
+      creators: [
+        {
+          creatorId: 11,
+          creatorName: 'SynthDualCreator',
+          source: 'ecytt',
+          cloudTargetRelativeDir: '2026-12-18-b1/ecytt__SynthDualCreator',
+          totalTasks: 1,
+          stagedOrBeyond: 0,
+          failedTasks: 1
+        },
+        {
+          creatorId: 11,
+          creatorName: 'SynthDualCreator',
+          source: 'synth-beta',
+          cloudTargetRelativeDir: '2026-12-18-b1/synth-beta__SynthDualCreator',
+          totalTasks: 1,
+          stagedOrBeyond: 0,
+          failedTasks: 0
+        }
+      ],
       counts: {
         total: 2,
         pending: 1,
@@ -851,32 +1476,38 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
           lastError: null,
           updatedAt: '2026-12-18T00:00:00.000Z'
         }
-      ],
-      attentionTasksTotal: 2
+      ]
+    };
+
+    // Archived completed batch intentionally omits attentionTasks -> proves badges derive from batch.creators!
+    const archivedCompletedBatch: UpstreamStagingBatchView = {
+      ...activeBatch,
+      id: '2026-12-17-b1',
+      status: 'completed',
+      attentionTasks: undefined
     };
 
     const cardWrapper = mount(StagingBatchCardList, {
       global: {
-        stubs: {
-          RouterLink: { template: '<a><slot /></a>' }
-        }
+        stubs: { RouterLink: { template: '<a><slot /></a>' } }
       },
       props: {
-        batches: [batch, { ...batch, id: '2026-12-17-b1', status: 'completed' }],
+        batches: [activeBatch, archivedCompletedBatch],
         liveStagingItems: [],
         working: false,
         scanning: false,
         batchUnpackProgress: null
       }
     });
+    mountedWrappers.push(cardWrapper);
 
     expect(cardWrapper.find('[data-test="batch-source-badge-2026-12-18-b1-ecytt"]').exists()).toBe(true);
     expect(cardWrapper.find('[data-test="batch-source-badge-2026-12-18-b1-synth-beta"]').exists()).toBe(true);
     expect(cardWrapper.find('[data-test="attention-task-source-501"]').text()).toContain('ecytt');
     expect(cardWrapper.find('[data-test="attention-task-source-502"]').text()).toContain('synth-beta');
     expect(cardWrapper.find('[data-test="batch-source-badge-2026-12-17-b1-synth-beta"]').exists()).toBe(true);
-    cardWrapper.unmount();
 
+    // Direct StagingUnpackEnvModal & StagingUnpackQueuePanel checks (including uppercase inferredSource normalization!)
     const envModal = mount(StagingUnpackEnvModal, {
       props: {
         open: true,
@@ -887,57 +1518,50 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
         registeredSources: ['ecytt', 'synth-beta']
       }
     });
-    const envOptions = envModal.findAll('[data-test="vault-source-select"] option').map((opt) => opt.attributes('value'));
-    expect(envOptions).toEqual(expect.arrayContaining(['ecytt', 'costuan', 'synth-beta']));
-    envModal.unmount();
+    mountedWrappers.push(envModal);
+    expect(envModal.findAll('[data-test="vault-source-select"] option').map((o) => o.attributes('value'))).toEqual(
+      expect.arrayContaining(['ecytt', 'costuan', 'synth-beta'])
+    );
 
+    const manualScanItem = {
+      kind: 'manual' as const,
+      archivePath: '/inbox/manual-001.7z',
+      relativePath: 'manual-001.7z',
+      archiveName: 'manual-001.7z',
+      size: 1024,
+      mtimeMs: 1,
+      magicFormat: '7z' as const,
+      inferredSource: ' SYNTH-BETA ',
+      inferredCreatorDirName: null,
+      inferredCreatorId: null,
+      inferredCreatorName: null,
+      alreadyProcessed: false,
+      existingJobId: null,
+      existingJobStatus: null
+    };
     const queuePanel = mount(StagingUnpackQueuePanel, {
       global: {
-        stubs: {
-          RouterLink: { template: '<a><slot /></a>' }
-        }
+        stubs: { RouterLink: { template: '<a><slot /></a>' } }
       },
       props: {
         settings: null,
         scanResult: {
-          inboxRoot: '/inbox',
+          unpackInboxRoot: '/inbox',
+          exists: true,
           stagingItems: [],
           ignoredItems: [],
-          manualItems: [
-            {
-              archivePath: '/inbox/manual-001.7z',
-              archiveName: 'manual-001.7z',
-              fileSize: 1024,
-              mtimeMs: 1,
-              mode: 'manual',
-              inferredSource: 'synth-beta',
-              inferredCreatorName: null,
-              inferredCreatorId: null,
-              batchId: null,
-              stagingTaskId: null,
-              entryId: null,
-              existingJobId: null,
-              existingJobStatus: null
-            }
-          ]
+          manualItems: [manualScanItem]
         },
         liveStagingItems: [],
         liveManualItems: [
           {
-            archivePath: '/inbox/manual-001.7z',
-            archiveName: 'manual-001.7z',
-            fileSize: 1024,
-            mtimeMs: 1,
-            mode: 'manual',
-            inferredSource: 'synth-beta',
-            inferredCreatorName: null,
-            inferredCreatorId: null,
-            batchId: null,
-            stagingTaskId: null,
-            entryId: null,
-            existingJobId: null,
-            existingJobStatus: null,
-            liveJob: null
+            ...manualScanItem,
+            liveJob: null,
+            liveStatus: null,
+            isUnpacking: false,
+            isProcessed: false,
+            lastErrorCode: null,
+            lastErrorDetail: null
           }
         ],
         unprocessedStagingItems: [],
@@ -952,10 +1576,26 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & c
         registeredSources: ['ecytt', 'synth-beta']
       }
     });
-    const manualOptions = queuePanel
-      .findAll('[data-test="manual-source-select"] option')
-      .map((opt) => opt.attributes('value'));
-    expect(manualOptions).toEqual(expect.arrayContaining(['ecytt', 'costuan', 'synth-beta']));
-    queuePanel.unmount();
+    mountedWrappers.push(queuePanel);
+    expect(queuePanel.findAll('[data-test="manual-source-select"] option').map((o) => o.attributes('value'))).toEqual(
+      expect.arrayContaining(['ecytt', 'costuan', 'synth-beta'])
+    );
+    expect((queuePanel.get('[data-test="manual-source-select"]').element as HTMLSelectElement).value).toBe('synth-beta');
+
+    // End-to-end UpstreamStagingView wiring: fetches registered sources and threads them into StagingUnpackEnvModal!
+    apiMocks.fetchUpstreamSources.mockResolvedValue({
+      sources: [
+        makeSource({ source: 'ecytt', displayName: 'Synth Ecytt' }),
+        makeSource({ source: 'synth-gamma', displayName: 'Synth Gamma' })
+      ]
+    });
+    const { wrapper: stagingWrapper } = await mountStaging();
+    expect(apiMocks.fetchUpstreamSources).toHaveBeenCalled();
+    await stagingWrapper.get('[data-test="open-staging-env-btn"]').trigger('click');
+    await flushPromises();
+    const viewEnvOptions = stagingWrapper
+      .findAll('[data-test="vault-source-select"] option')
+      .map((o) => o.attributes('value'));
+    expect(viewEnvOptions).toEqual(expect.arrayContaining(['ecytt', 'costuan', 'synth-gamma']));
   });
 });

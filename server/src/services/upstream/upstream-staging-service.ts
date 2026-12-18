@@ -97,7 +97,8 @@ export class UpstreamStagingError extends Error {
   constructor(
     message: string,
     readonly code: string,
-    readonly status = 400
+    readonly status = 400,
+    readonly details?: Record<string, unknown>
   ) {
     super(message);
     this.name = 'UpstreamStagingError';
@@ -499,7 +500,7 @@ export const bridgeClaimSchema = z
     workerId: z.string().trim().min(1).max(120),
     batchId: z.string().trim().regex(batchIdPattern).optional(),
     source: z.string().trim().min(1).max(60).optional(),
-    sources: z.array(z.string().trim().min(1).max(60)).min(1).max(20).optional(),
+    sources: z.array(z.string().trim().min(1).max(60)).max(20).optional(),
     limit: z.coerce.number().int().min(1).max(MAX_BRIDGE_BATCH_ITEMS).default(MAX_BRIDGE_BATCH_ITEMS)
   })
   .strict();
@@ -1113,9 +1114,10 @@ export class UpstreamStagingService {
         .get(seed.subscription_id) as DeliveryRow | undefined;
 
       const activeDomain = this.resolveActiveDomainForSource(subRow.source);
-      const collectionUrl =
-        getUpstreamAdapter(subRow.source)?.buildCollectionUrl(activeDomain, subRow.source_collection_id) ??
-        buildMirrorPostUrl(activeDomain, subRow.source_collection_id);
+      const sourceAdapter = getUpstreamAdapter(subRow.source);
+      const collectionUrl = sourceAdapter
+        ? sourceAdapter.buildCollectionUrl(activeDomain, subRow.source_collection_id)
+        : buildMirrorPostUrl(activeDomain, subRow.source_collection_id);
 
       invalidateUpstreamRadarCache();
 
@@ -1765,7 +1767,10 @@ export class UpstreamStagingService {
   private assertSourceSupportsAutomatedStaging(source: string): void {
     const normalized = source.trim().toLowerCase();
     const adapter = getUpstreamAdapter(normalized);
-    if (adapter && !adapter.supportsAutomatedStaging) {
+    if (!adapter) {
+      throw new UpstreamStagingError(`不支持的上游资源站适配器：${source}`, 'UNSUPPORTED_SOURCE', 404);
+    }
+    if (!adapter.supportsAutomatedStaging) {
       throw new UpstreamStagingError(
         `上游源「${adapter.defaultDisplayName}（${normalized}）」暂未开放自动转存，请先通过原帖下载并在「转存与解包」手动解包入库。`,
         'SOURCE_AUTOMATED_STAGING_UNSUPPORTED',
@@ -1857,9 +1862,15 @@ export class UpstreamStagingService {
         }
       }
 
-      const validatedIds: number[] = [];
+      const lookupById = new Map<number, (typeof lookupRows)[number]>();
       for (const row of lookupRows) {
-        const entryId = Number(row.entry_id);
+        lookupById.set(Number(row.entry_id), row);
+      }
+
+      const validatedIds: number[] = [];
+      for (const entryId of resolvedEntryIds) {
+        const row = lookupById.get(entryId);
+        if (!row) continue;
         let hasIgnoredAt = false;
         if (row.metadata_json) {
           try {
@@ -1884,11 +1895,18 @@ export class UpstreamStagingService {
           `SELECT id, creator_id, source FROM upstream_subscriptions WHERE id IN (${input.subscriptionIds.map(() => '?').join(',')}) AND is_active = 1`
         )
         .all(...input.subscriptionIds) as Array<{ id: number; creator_id: number; source: string }>;
+      const subById = new Map<number, (typeof subRows)[number]>();
       for (const sub of subRows) {
+        subById.set(Number(sub.id), sub);
+      }
+      const orderedSubs = [...new Set(input.subscriptionIds)]
+        .map((id) => subById.get(id))
+        .filter((sub): sub is (typeof subRows)[number] => sub !== undefined);
+      for (const sub of orderedSubs) {
         this.assertSourceSupportsAutomatedStaging(sub.source);
       }
       const collected: number[] = [];
-      for (const sub of subRows) {
+      for (const sub of orderedSubs) {
         const rec = radar.getCreatorReconciliation(sub.creator_id, sub.source, { subscriptionId: sub.id });
         for (const item of rec.buckets.netMissing) {
           if (!item.stagingStatus && !item.isUpstreamPlaceholder) {
@@ -1920,7 +1938,7 @@ export class UpstreamStagingService {
         metadata_json: string | null;
       };
 
-      const candidateEntries: CandidateEntry[] = [];
+      const candidateById = new Map<number, CandidateEntry>();
       for (const chunk of chunkArray(resolvedEntryIds, SQLITE_IN_CHUNK_SIZE)) {
         const ph = chunk.map(() => '?').join(',');
         const rows = this.db
@@ -1933,7 +1951,15 @@ export class UpstreamStagingService {
              WHERE e.id IN (${ph}) AND e.is_active = 1 AND s.is_active = 1 AND c.is_active = 1`
           )
           .all(...chunk) as CandidateEntry[];
-        candidateEntries.push(...rows);
+        for (const row of rows) {
+          candidateById.set(Number(row.entry_id), row);
+        }
+      }
+      // Preserve caller's resolvedEntryIds order so intra-request cross-site dedup is deterministic.
+      const candidateEntries: CandidateEntry[] = [];
+      for (const id of resolvedEntryIds) {
+        const row = candidateById.get(id);
+        if (row) candidateEntries.push(row);
       }
 
       if (candidateEntries.length === 0) {
@@ -1983,77 +2009,10 @@ export class UpstreamStagingService {
       const nonOccupiedCandidates = nonIgnoredCandidates.filter((c) => !occupiedByEntry.has(c.entry_id));
       const skippedActiveCount = nonIgnoredCandidates.length - nonOccupiedCandidates.length;
 
-      // Soft cross-site duplicate guard (2-A): skip entries whose cross-site peer is already in-flight
-      // in DB or already accepted earlier in this same batch request, unless allowPeerDuplicate=true.
-      let eligibleCandidates = nonOccupiedCandidates;
-      const skippedPeerInFlightEntries: SkippedPeerInFlightEntry[] = [];
-      if (!input.allowPeerDuplicate && peerMatchesByCandidateEntryId.size > 0 && nonOccupiedCandidates.length > 0) {
-        const allPeerIds = new Set<number>();
-        for (const cand of nonOccupiedCandidates) {
-          for (const pm of peerMatchesByCandidateEntryId.get(cand.entry_id) ?? []) {
-            allPeerIds.add(pm.entryId);
-          }
-        }
-        const occupiedPeerByEntry =
-          allPeerIds.size > 0
-            ? loadOccupiedStagingTasksByEntryId(this.db, { entryIds: [...allPeerIds] })
-            : new Map<number, { taskId: number; entryId: number; batchId: string; status: string }>();
-
-        const acceptedInRequestEntryIds = new Set<number>();
-        const kept: CandidateEntry[] = [];
-        for (const cand of nonOccupiedCandidates) {
-          const peerList = peerMatchesByCandidateEntryId.get(cand.entry_id);
-          if (!peerList || peerList.length === 0) {
-            kept.push(cand);
-            acceptedInRequestEntryIds.add(cand.entry_id);
-            continue;
-          }
-          const activePeers = peerList
-            .map((pm) => {
-              const live = occupiedPeerByEntry.get(pm.entryId);
-              if (live) {
-                return {
-                  source: pm.source,
-                  subscriptionId: pm.subscriptionId,
-                  entryId: pm.entryId,
-                  sourceOrderLabel: pm.sourceOrderLabel,
-                  stagingStatus: live.status,
-                  stagingBatchId: live.batchId
-                };
-              }
-              if (acceptedInRequestEntryIds.has(pm.entryId)) {
-                return {
-                  source: pm.source,
-                  subscriptionId: pm.subscriptionId,
-                  entryId: pm.entryId,
-                  sourceOrderLabel: pm.sourceOrderLabel,
-                  stagingStatus: 'pending',
-                  stagingBatchId: input.batchId ?? null
-                };
-              }
-              return null;
-            })
-            .filter((item): item is NonNullable<typeof item> => item !== null);
-
-          if (activePeers.length > 0) {
-            skippedPeerInFlightEntries.push({
-              entryId: Number(cand.entry_id),
-              creatorId: Number(cand.creator_id),
-              creatorName: cand.creator_name,
-              source: cand.source.toLowerCase(),
-              sourceOrder: cand.source_order == null ? null : Number(cand.source_order),
-              cleanTitle: cand.clean_title,
-              peerMatches: activePeers
-            });
-            continue;
-          }
-          kept.push(cand);
-          acceptedInRequestEntryIds.add(cand.entry_id);
-        }
-        eligibleCandidates = kept;
-      }
-
-      let targetBatchId = input.batchId ?? this.generateBatchId();
+      // Resolve target batch & existing batch tasks FIRST so same-batch filename collision screening
+      // completes BEFORE intra-request cross-site peer dedup (preventing rejected colliding entries
+      // from falsely suppressing valid peer entries, and supplying the concrete targetBatchId).
+      const targetBatchId = input.batchId ?? this.generateBatchId();
       let topologyMode: UpstreamTopologyMode = input.topologyMode ?? 'batch_flat_source';
       let maxCreators = input.maxCreators ?? DEFAULT_BATCH_MAX_CREATORS;
       const cloudRootPath = input.cloudRootPath ? normalizeCloudRootPath(input.cloudRootPath) : defaultCloudRoot;
@@ -2106,13 +2065,68 @@ export class UpstreamStagingService {
         }
       }
 
-      // §4.3: Detect same-batch target filename collisions (e.g. dual NO.263 entries collapsing onto "263").
-      // Block ambiguous colliding entries while allowing all non-colliding entries in the request to proceed.
+      // 1) Filter entries whose cross-site peer is ALREADY in-flight in DB before computing same-request filename groups
+      //    (a skipped DB-peer entry should never cause an unrelated entry in the same request to collide with it).
+      const dbPeerSkippedEntries: SkippedPeerInFlightEntry[] = [];
+      let afterDbPeerFilter = nonOccupiedCandidates;
+      const occupiedPeerByEntry = new Map<number, { taskId: number; entryId: number; batchId: string; status: string }>();
+      if (!input.allowPeerDuplicate && peerMatchesByCandidateEntryId.size > 0 && nonOccupiedCandidates.length > 0) {
+        const allPeerIds = new Set<number>();
+        for (const cand of nonOccupiedCandidates) {
+          for (const pm of peerMatchesByCandidateEntryId.get(cand.entry_id) ?? []) {
+            allPeerIds.add(pm.entryId);
+          }
+        }
+        if (allPeerIds.size > 0) {
+          for (const [k, v] of loadOccupiedStagingTasksByEntryId(this.db, { entryIds: [...allPeerIds] }).entries()) {
+            occupiedPeerByEntry.set(k, v);
+          }
+        }
+        const keptAfterDbPeer: CandidateEntry[] = [];
+        for (const cand of nonOccupiedCandidates) {
+          const peerList = peerMatchesByCandidateEntryId.get(cand.entry_id);
+          if (!peerList || peerList.length === 0) {
+            keptAfterDbPeer.push(cand);
+            continue;
+          }
+          const activeDbPeers = peerList
+            .map((pm) => {
+              const live = occupiedPeerByEntry.get(pm.entryId);
+              if (!live) return null;
+              return {
+                source: pm.source,
+                subscriptionId: pm.subscriptionId,
+                entryId: pm.entryId,
+                sourceOrderLabel: pm.sourceOrderLabel,
+                stagingStatus: live.status,
+                stagingBatchId: live.batchId
+              };
+            })
+            .filter((item): item is NonNullable<typeof item> => item !== null);
+          if (activeDbPeers.length > 0) {
+            dbPeerSkippedEntries.push({
+              entryId: Number(cand.entry_id),
+              creatorId: Number(cand.creator_id),
+              creatorName: cand.creator_name,
+              source: cand.source.toLowerCase(),
+              sourceOrder: cand.source_order == null ? null : Number(cand.source_order),
+              cleanTitle: cand.clean_title,
+              peerMatches: activeDbPeers
+            });
+            continue;
+          }
+          keptAfterDbPeer.push(cand);
+        }
+        afterDbPeerFilter = keptAfterDbPeer;
+      }
+
+      // 2) §4.3: Detect same-batch target filename collisions (e.g. dual NO.263 entries collapsing onto "263")
+      //    BEFORE intra-request cross-site dedup so rejected colliding entries never suppress valid cross-site peers.
       type PreparedCandidate = CandidateEntry & {
         expectedFilename: string;
         filenameKey: string;
       };
-      const preparedCandidates: PreparedCandidate[] = eligibleCandidates.map((entry) => {
+      const preparedCandidates: PreparedCandidate[] = afterDbPeerFilter.map((entry) => {
         const expectedFilename = deriveExpectedRemoteFilename(entry.source, entry.source_order, entry.entry_key);
         return {
           ...entry,
@@ -2128,7 +2142,7 @@ export class UpstreamStagingService {
         requestGroupsByFilename.set(candidate.filenameKey, group);
       }
 
-      const toInsert: PreparedCandidate[] = [];
+      const collisionFreeCandidates: PreparedCandidate[] = [];
       const skippedAmbiguousTargets: SkippedAmbiguousStagingTarget[] = [];
 
       for (const candidate of preparedCandidates) {
@@ -2159,7 +2173,49 @@ export class UpstreamStagingService {
           });
           continue;
         }
-        toInsert.push(candidate);
+        collisionFreeCandidates.push(candidate);
+      }
+
+      // 3) Intra-request cross-site dedup strictly over collision-free entries (preserving caller's entryIds order
+      //    and reporting the concrete targetBatchId).
+      const skippedPeerInFlightEntries: SkippedPeerInFlightEntry[] = [...dbPeerSkippedEntries];
+      const toInsert: PreparedCandidate[] = [];
+      if (!input.allowPeerDuplicate && peerMatchesByCandidateEntryId.size > 0 && collisionFreeCandidates.length > 0) {
+        const acceptedInRequestEntryIds = new Set<number>();
+        for (const cand of collisionFreeCandidates) {
+          const peerList = peerMatchesByCandidateEntryId.get(cand.entry_id);
+          if (!peerList || peerList.length === 0) {
+            toInsert.push(cand);
+            acceptedInRequestEntryIds.add(cand.entry_id);
+            continue;
+          }
+          const inRequestPeers = peerList
+            .filter((pm) => acceptedInRequestEntryIds.has(pm.entryId))
+            .map((pm) => ({
+              source: pm.source,
+              subscriptionId: pm.subscriptionId,
+              entryId: pm.entryId,
+              sourceOrderLabel: pm.sourceOrderLabel,
+              stagingStatus: 'pending',
+              stagingBatchId: targetBatchId
+            }));
+          if (inRequestPeers.length > 0) {
+            skippedPeerInFlightEntries.push({
+              entryId: Number(cand.entry_id),
+              creatorId: Number(cand.creator_id),
+              creatorName: cand.creator_name,
+              source: cand.source.toLowerCase(),
+              sourceOrder: cand.source_order == null ? null : Number(cand.source_order),
+              cleanTitle: cand.clean_title,
+              peerMatches: inRequestPeers
+            });
+            continue;
+          }
+          toInsert.push(cand);
+          acceptedInRequestEntryIds.add(cand.entry_id);
+        }
+      } else {
+        toInsert.push(...collisionFreeCandidates);
       }
 
       const projectedCreators = new Set<number>(existingCreatorIds);
@@ -2183,14 +2239,20 @@ export class UpstreamStagingService {
         );
       }
 
-      if (!existingBatch && toInsert.length === 0 && skippedPeerInFlightEntries.length > 0) {
+      // Throw 409 regardless of whether creating a new batch or appending to an existing batch
+      // whenever cross-site peer dedup leaves 0 entries to insert (aligned with collision guard above).
+      if (toInsert.length === 0 && skippedPeerInFlightEntries.length > 0) {
         const peerSources = [
           ...new Set(skippedPeerInFlightEntries.flatMap((item) => item.peerMatches.map((m) => m.source)))
         ].join(' / ');
         throw new UpstreamStagingError(
           `所选条目均已在其他上游源（${peerSources}）的活跃暂存批次中，已自动防重跳过；若确需重复排批，可选择「仍强制加入批次」。`,
           'PEER_SOURCE_ALREADY_IN_FLIGHT',
-          409
+          409,
+          {
+            skippedPeerInFlightCount: skippedPeerInFlightEntries.length,
+            skippedPeerInFlightEntries
+          }
         );
       }
 

@@ -5,6 +5,7 @@ export { EcyttUpstreamAdapter } from './ecytt-adapter.js';
 export {
   getUpstreamAdapter,
   listRegisteredUpstreamAdapters,
+  onUpstreamAdapterRegistryChanged,
   registerUpstreamAdapter,
   unregisterUpstreamAdapter
 } from './upstream-adapter-registry.js';

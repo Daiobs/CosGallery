@@ -380,11 +380,13 @@ export class ResourceCatalogBuilder {
       const sourcesByWork = new Map<number, ResourceCatalogSource[]>();
       for (const source of sourceRows) {
         const list = sourcesByWork.get(source.workId) ?? [];
-        let resolvedMirrorDomain = source.activeMirrorDomain;
+        let resolvedMirrorDomain = source.activeMirrorDomain?.trim() || null;
         if (!resolvedMirrorDomain && source.mirrorDomainsJson) {
           try {
             const parsed = JSON.parse(source.mirrorDomainsJson);
-            if (Array.isArray(parsed) && typeof parsed[0] === 'string') resolvedMirrorDomain = parsed[0];
+            if (Array.isArray(parsed) && typeof parsed[0] === 'string' && parsed[0].trim()) {
+              resolvedMirrorDomain = parsed[0].trim();
+            }
           } catch {
             // ignore malformed mirror list
           }
