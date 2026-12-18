@@ -42,7 +42,7 @@ const DIRECTORY_HEADING_CORE_RE =
   /^(?:资源|作品|合集|图集|套图|更新|完整|全部|最新|以下)?目录(?:列表|清单|一览|索引|如下)?$/u;
 
 const DIRECTORY_HEADING_SUFFIX_TOKEN_RE =
-  /^(?:\s*[:：\-–—]\s*(?:共\s*\d+\s*[套期部集]|持续更新中?|更新至[^\s，,。]{0,20}|20\d{2}[-./年]\d{1,2}[-./月]\d{1,2}日?\s*(?:最新)?(?:更新|新增)?)?|\s*[\[【(（][^\]】)）]{0,28}[\]】)）])/u;
+  /^(?:\s*(?:[:：\-–—]\s*)?(?:共\s*\d+\s*[套期部集]|持续更新中?|更新至[^\s，,。]{0,20}|20\d{2}[-./年]\d{1,2}[-./月]\d{1,2}日?\s*(?:最新)?(?:更新|新增)?)|\s*[:：\-–—]+|\s*[\[【(（][^\]】)）]{0,28}[\]】)）])/u;
 
 /**
  * Sub-headings inside or after the directory that definitely mark non-directory footer/download sections.
@@ -173,14 +173,15 @@ function isDirectoryHeadingText(rawText: string): boolean {
 }
 
 /**
- * Strips HTML comments, `<script>`, and `<style>` blocks upfront so commented-out headings,
- * `#download-box` markers, or `<del>` tags cannot hijack directory scoping or balanced stripping.
+ * Strips HTML comments, `<script>`, and `<style>` blocks upfront in a single left-to-right pass
+ * so a literal `'<!--'` inside `<script>` cannot swallow the directory body, and commented-out
+ * headings / `#download-box` / `<del>` tags cannot hijack scoping or balanced stripping.
  */
 function stripHtmlCommentsAndScripts(html: string): string {
-  return String(html ?? '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '');
+  return String(html ?? '').replace(
+    /<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script\s*>|<style\b[^>]*>[\s\S]*?<\/style\s*>/gi,
+    ''
+  );
 }
 
 /**
@@ -265,31 +266,69 @@ function isYearMonthPair(first: number, second: number): boolean {
   return isCalendarYearNumber(first) && Number.isInteger(second) && second >= 1 && second <= 12;
 }
 
+const RANGE_SUMMARY_KEYWORD_ANYWHERE_RE =
+  /(?:合集|全集|打包|归档|汇总|目录|历史|旧作|早期|往期|倒序|套|期|部|集)/u;
+
 /**
  * Classifies bare numeric ranges (without explicit NO/VOL) anywhere in `workText`.
- * Runs regardless of whether a media bracket is present so ranges like `001-010 [320P]`
- * or `早期作品 001-010 汇总` NEVER downgrade into `ord:10`, while preserving calendar ranges
- * like `2021-2023 历年精选 [100P]` and dates like `2025-12 圣诞私房 [40P]` as unnumbered works.
+ * Runs regardless of whether a media bracket is present so ranges like `001-010 [320P]`,
+ * `001-010合集`, `001-010(合集)`, `050-010倒序合集`, or `早期作品 001-010 汇总` NEVER
+ * downgrade into `ord:1` / `ord:10` / `ord:50`, while preserving calendar ranges (`2021-2023`),
+ * `YYYY-MM` dates (`2025-12`), `001 - 2025 圣诞`, and mid-title `MM-DD` dates (`001 05-01 劳动节 [30P]`).
  */
-function inspectBareNumericRange(workText: string): 'none' | 'valid_range' | 'malformed_range' {
+function inspectBareNumericRange(workText: string, hasMedia: boolean): 'none' | 'valid_range' | 'malformed_range' {
   // Lines carrying an explicit NO/VOL token are governed by explicit range & numbering rules
   if (EXPLICIT_NO_VOL_TOKEN_RE.test(workText)) {
     return 'none';
   }
-  const scanner = /(?:^|[\s(（\[【])(\d{1,4})\s*([-–—~～至])\s*(\d{1,4})(?=\s|$|[\])）】套期部集，,。！!]|[-–—~～至])/gu;
+  const leadingOrderMatch = /^(\d{3,4})\s+(?![-–—~～至])/u.exec(workText);
+  const leadingIsValidOrder = Boolean(leadingOrderMatch && !isCalendarYearNumber(Number(leadingOrderMatch[1])));
+
+  const scanner =
+    /(?:^|[\s(（\[【])(\d{1,4})\s*([-–—~～至])\s*(\d{1,4})(?=\s|$|[\])）】(（\[【:：、/|.;；，,。！!]|[-–—~～至]|(?:合集|全集|打包|归档|汇总|倒序|早期|往期|套|期|部|集))/gu;
   let validCount = 0;
   let match: RegExpExecArray | null;
   while ((match = scanner.exec(workText)) !== null) {
-    const first = Number(match[1]);
+    const firstDigits = match[1]!;
+    const first = Number(firstDigits);
     const sep = match[2]!;
-    const second = Number(match[3]);
+    const secondDigits = match[3]!;
+    const second = Number(secondDigits);
     const afterMatch = workText.slice(match.index + match[0].length);
+    const isDashSep = sep === '-' || sep === '–' || sep === '—';
 
-    // Ignore calendar year ranges (e.g. "2021-2023 历年精选") and year-month dates (e.g. "2025-12 圣诞")
+    // 1. Ignore calendar year ranges (e.g. "2021-2023 历年精选") and YYYY-MM dates (e.g. "2025-12 圣诞")
     if (isCalendarYearNumber(first) && isCalendarYearNumber(second) && second > first) {
       continue;
     }
-    if ((sep === '-' || sep === '–' || sep === '—') && isYearMonthPair(first, second)) {
+    if (isDashSep && isYearMonthPair(first, second)) {
+      continue;
+    }
+    // 2. Preserve leading order followed by spaced 4-digit calendar year title (e.g. "001 - 2025 圣诞 [30P]")
+    if (
+      isDashSep &&
+      !isCalendarYearNumber(first) &&
+      isCalendarYearNumber(second) &&
+      afterMatch.trim().length > 0 &&
+      !RANGE_SUMMARY_KEYWORD_ANYWHERE_RE.test(afterMatch)
+    ) {
+      continue;
+    }
+    // 3. Preserve mid-title MM-DD month-day dates when line already starts with a clear 3-4 digit collection order + media
+    //    (e.g. "001 05-01 劳动节 [30P]", "001 12-25 圣诞 [30P]")
+    if (
+      leadingIsValidOrder &&
+      hasMedia &&
+      match.index > 0 &&
+      isDashSep &&
+      firstDigits.length === 2 &&
+      secondDigits.length === 2 &&
+      first >= 1 &&
+      first <= 12 &&
+      second >= 1 &&
+      second <= 31 &&
+      !RANGE_SUMMARY_KEYWORD_ANYWHERE_RE.test(afterMatch)
+    ) {
       continue;
     }
 
@@ -309,26 +348,36 @@ function inspectBareNumericRange(workText: string): 'none' | 'valid_range' | 'ma
 }
 
 /**
- * Detects real single-set works formatted as `NO.<n> - <digit-led title>` (e.g. `NO.001 - 2B女仆 [30P]`,
- * `NO.001 - 2025圣诞 [30P]`, `NO.001 - 18岁生日 [40P]`, `NO.001 - 02 国家队 [40P]`) so they are NOT
- * misclassified by `parseCostuanNumberRange` as numeric ranges or thrown as malformed ranges.
- * Still strictly preserves real valid & malformed ranges (`NO.001-NO.010`, `NO.011~020`, `NO.026-018`,
- * `NO.018-VOL.026`, `NO.018-`, `NO.018-NO.`, `NO.018-026 NO.030-035`).
+ * Detects real single-set works formatted as `[prefix] NO.<n> - <digit-led title>` (e.g. `NO.001 - 2B女仆 [30P]`,
+ * `UnknownCreator NO.001 - 2B女仆 [30P]`, `NO.001 - 2025 圣诞`, `NO.001 - 18岁生日 [40P]`, `NO.004 - 02 国家队 [40P]`)
+ * so they are NOT misclassified by `parseCostuanNumberRange` as numeric ranges or thrown as malformed ranges.
+ * Strictly refuses spaced-dash real/malformed ranges (`NO.001 - 010 早期合集`, `NO.026 - 018 倒序`,
+ * `NO.001 - 010 共10套`, `NO.001 - 010 (合集)`, `NO.000 - 010 零起点`) so Step 4b handles them accurately.
  */
 function parseExplicitNumberDashNumericTitle(
   workText: string,
   hasMedia: boolean
-): { scheme: 'NO' | 'VOL'; order: number; canonicalLabel: string; tailRaw: string } | null {
-  const m = /^(NO|VOL)[\s._]*(\d{1,4})(\s*[-–—]\s*)(\d+)([\s\S]*)$/iu.exec(workText);
+): { beforeRaw: string; scheme: 'NO' | 'VOL'; order: number; canonicalLabel: string; tailRaw: string } | null {
+  const m =
+    /^(?:([^\s，。！？；,!?:：][^，。！？；,!?:：]{0,30}?)\s+)?(NO|VOL)[\s._]*(\d{1,4})(\s*[-–—]\s*)(\d+)([\s\S]*)$/iu.exec(
+      workText
+    );
   if (!m) return null;
-  const scheme = m[1]!.toUpperCase() as 'NO' | 'VOL';
-  const order = Number(m[2]);
-  if (!Number.isSafeInteger(order) || order < 0) return null;
-  const sep = m[3]!;
-  const secondDigits = m[4]!;
-  const afterSecond = m[5] ?? '';
+  const beforeRaw = m[1] ?? '';
+  if (beforeRaw && EXPLICIT_NO_VOL_TOKEN_RE.test(beforeRaw)) return null;
 
-  // Never exempt multi-range or a subsequent NO/VOL range later on the same line
+  const scheme = m[2]!.toUpperCase() as 'NO' | 'VOL';
+  const firstDigits = m[3]!;
+  const order = Number(firstDigits);
+  const sep = m[4]!;
+  const secondDigits = m[5]!;
+  const secondNum = Number(secondDigits);
+  const afterSecond = m[6] ?? '';
+
+  // Reject invalid endpoints (e.g. NO.000 - 010) and multi/chained ranges
+  if (!Number.isSafeInteger(order) || order < 1 || !Number.isSafeInteger(secondNum) || secondNum < 1) {
+    return null;
+  }
   if (/(?:NO|VOL)[\s._]*\d+\s*[-–—~～至]/iu.test(afterSecond)) return null;
   if (/^\s*[-–—~～至]\s*(?:\d|NO\b|VOL\b)/iu.test(afterSecond)) return null;
 
@@ -336,18 +385,25 @@ function parseExplicitNumberDashNumericTitle(
   const isAlnumTitleToken = /^[A-Za-z]/u.test(afterSecond); // e.g. 2B女仆, 9S, 3D, 1st
   const isAgeOrCalendarYearTitle =
     /^(?:岁|年|月|日|%|℃|小时|分钟)/u.test(afterSecond) ||
-    (/^(?:19|20)\d{2}$/.test(secondDigits) && /^[\p{Script=Han}]/u.test(afterSecond));
+    (isCalendarYearNumber(secondNum) &&
+      /^\s*[\p{Script=Han}]/u.test(afterSecond) &&
+      !RANGE_SUMMARY_KEYWORD_ANYWHERE_RE.test(afterSecond));
+  const looksLikeRangeEndpoint =
+    (secondDigits.length >= 3 && !isCalendarYearNumber(secondNum)) ||
+    (secondDigits.length === firstDigits.length && firstDigits.startsWith('0') && secondDigits.startsWith('0'));
   const isSpacedDashMediaTitle =
     hasSpacedDash &&
     hasMedia &&
     afterSecond.trim().length > 0 &&
-    !/^\s*(?:套|期|部|集|合集|打包|归档|汇总|目录|历史|旧作)/u.test(afterSecond);
+    !looksLikeRangeEndpoint &&
+    !RANGE_SUMMARY_KEYWORD_ANYWHERE_RE.test(afterSecond);
 
   if (!isAlnumTitleToken && !isAgeOrCalendarYearTitle && !isSpacedDashMediaTitle) {
     return null;
   }
 
   return {
+    beforeRaw,
     scheme,
     order,
     canonicalLabel: `${scheme}.${String(order).padStart(3, '0')}`,
@@ -360,7 +416,7 @@ function hasValidExplicitNumberBoundary(after: string): boolean {
     after === '' ||
     /^\s/.test(after) ||
     /^[-_–—:：.、/|]/.test(after) ||
-    /^[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF【\[（(《「『]/u.test(after)
+    /^[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF【\[（(《「『】\]）)》」』]/u.test(after)
   );
 }
 
@@ -441,6 +497,22 @@ function extractEmbeddedVol(text: string): string | null {
   return match[1]!.replace(/\s+/g, '').toUpperCase();
 }
 
+const WRAPPER_BRACKET_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['【', '】'],
+  ['[', ']'],
+  ['（', '）'],
+  ['(', ')'],
+  ['《', '》'],
+  ['「', '」'],
+  ['『', '』']
+];
+
+function isExactCreatorName(candidate: string, creatorNames: readonly string[]): boolean {
+  const normCandidate = candidate.normalize('NFKC').trim().toLocaleLowerCase('en-US');
+  if (!normCandidate) return false;
+  return creatorNames.some((name) => name.normalize('NFKC').trim().toLocaleLowerCase('en-US') === normCandidate);
+}
+
 function buildCleanEntryTitle(options: {
   beforeRaw?: string;
   tailRaw: string;
@@ -449,12 +521,27 @@ function buildCleanEntryTitle(options: {
   creatorNames: readonly string[];
   fallbackLabel: string;
 }): string {
-  const beforeCleanRaw = (options.beforeRaw ?? '').replace(/[\s\-_–—:：.、/|]+$/u, '').trim();
-  const beforeClean = beforeCleanRaw
-    ? stripOptionalLeadingCreator(beforeCleanRaw, options.creatorNames) || beforeCleanRaw
-    : '';
+  // Unwrap matching bracket pairs that directly wrapped the extracted NO/VOL token
+  // (e.g. "【NO.005】原神 甘雨", "[NO.005] 原神 甘雨", "原神 甘雨 (NO.005)")
+  let rawBefore = options.beforeRaw ?? '';
+  let rawTail = options.tailRaw;
+  for (const [openB, closeB] of WRAPPER_BRACKET_PAIRS) {
+    const trimmedB = rawBefore.trimEnd();
+    const trimmedT = rawTail.trimStart();
+    if (trimmedB.endsWith(openB) && trimmedT.startsWith(closeB)) {
+      rawBefore = trimmedB.slice(0, -openB.length);
+      rawTail = trimmedT.slice(closeB.length);
+      break;
+    }
+  }
 
-  const strippedTail = options.tailRaw.replace(/^[\s\-_–—:：.、/|]+/u, '').trim();
+  const beforeCleanRaw = rawBefore.replace(/[\s\-_–—:：.、/|]+$/u, '').trim();
+  const beforeClean =
+    !beforeCleanRaw || isExactCreatorName(beforeCleanRaw, options.creatorNames)
+      ? ''
+      : stripOptionalLeadingCreator(beforeCleanRaw, options.creatorNames) || beforeCleanRaw;
+
+  const strippedTail = rawTail.replace(/^[\s\-_–—:：.、/|]+/u, '').trim();
   let body = strippedTail;
   if (options.sourceOrder !== null) {
     const dupOrderMatch = /^(\d{1,6})[\s\-_–—:：.、/|]+(.+)$/u.exec(body);
@@ -628,6 +715,7 @@ export function parseCostuanCollectionHtml(
     if (dashNumericTitle) {
       const contentHash = shortHash8(normalizedEffective);
       const cleanTitle = buildCleanEntryTitle({
+        beforeRaw: dashNumericTitle.beforeRaw,
         tailRaw: dashNumericTitle.tailRaw,
         sourceOrder: dashNumericTitle.order,
         qualifier: null,
@@ -673,8 +761,8 @@ export function parseCostuanCollectionHtml(
       continue;
     }
 
-    // 4c. Bare numeric range guard (runs with OR without media, anywhere in workText; skips calendar year ranges & YYYY-MM)
-    const bareRangeStatus = inspectBareNumericRange(workText);
+    // 4c. Bare numeric range guard (runs with OR without media, anywhere in workText; skips calendar year ranges & dates)
+    const bareRangeStatus = inspectBareNumericRange(workText, Boolean(media));
     if (bareRangeStatus === 'valid_range') {
       rangeLinesSkipped += 1;
       continue;
@@ -827,15 +915,27 @@ export function parseCostuanCollectionHtml(
 
     // 6. Conservative leading bare 2-4 digit number fallback with space/dot/colon/dash separators
     //    (e.g. "01 校园写真 [25P]", "01-校园写真 [25P]", "001-校园写真 [25P]", "01 - 校园写真 [25P]")
-    const bareNumberMatch = /^(\d{2,4})(?:[\s._、：:]+(?:\s*[-–—]\s*)?|\s*[-–—]\s*)(.+)$/u.exec(workText);
+    const bareNumberMatch = /^(\d{2,4})([\s._、：:]+(?:\s*[-–—]\s*)?|\s*[-–—]\s*)(.+)$/u.exec(workText);
     if (bareNumberMatch) {
       const orderStr = bareNumberMatch[1]!;
-      const rawAfterSep = bareNumberMatch[2]!.trim();
+      const sepStr = bareNumberMatch[2]!;
+      const rawAfterSep = bareNumberMatch[3]!.trim();
       const restRaw = rawAfterSep.replace(/^[\s\-–—]+/u, '').trim();
       const sourceOrder = Number(orderStr);
+      const sepHasDash = /[-–—]/.test(sepStr);
+      const dashDigitLooksLikeRange =
+        sepHasDash &&
+        /^\d+/.test(restRaw) &&
+        !(
+          /^\d+[A-Za-z]/u.test(restRaw) ||
+          /^\d+(?:岁|年|月|日|%|℃|小时|分钟)/u.test(restRaw) ||
+          (/^(?:19|20)\d{2}(?:\s*[\p{Script=Han}]|\s|$)/u.test(restRaw) &&
+            !RANGE_SUMMARY_KEYWORD_ANYWHERE_RE.test(restRaw))
+        );
       const isValidBareOrder =
         !/^(?:19|20)\d{2}$/.test(orderStr) &&
         !/^[-–—~～至]\s*\d/u.test(rawAfterSep) &&
+        !dashDigitLooksLikeRange &&
         !UNIT_OR_CALENDAR_SUFFIX_RE.test(restRaw) &&
         (media || (restRaw.length >= 2 && !INSTRUCTION_START_RE.test(restRaw)));
 

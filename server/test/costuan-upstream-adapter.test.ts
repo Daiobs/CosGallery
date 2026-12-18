@@ -475,7 +475,8 @@ describe('Phase 3B: Costuan B2 directory parser & title parser (pure unit matrix
     for (const heading of [
       '<h2>[作品目录]</h2>',
       '<h2>资源目录[持续更新]</h2>',
-      '<h2>资源目录 - 共189套</h2 >'
+      '<h2>资源目录 - 共189套</h2 >',
+      '<h2>【资源目录】持续更新</h2>'
     ]) {
       const scoped = parseCostuanCollectionHtml(
         `<p>顶部无关长篇介绍文案不应污染目录</p>${heading}<p>NO.001 单套作品 [20P]</p>`
@@ -483,6 +484,113 @@ describe('Phase 3B: Costuan B2 directory parser & title parser (pure unit matrix
       expect(scoped.unparsedLines).toEqual([]);
       expect(scoped.entries.map((e) => e.sourceOrder)).toEqual([1]);
     }
+  });
+
+  it('Round 3 [R2-P1-1..3, R2-P2-1..2, R2-P3-1..2]: locks spaced-dash range rejection, glued bare ranges, bracketed NO/VOL, script literal comment, MM-DD/spaced-year bare orders, and glued creator stripping', () => {
+    // R2-P1-1: spaced-dash real/malformed ranges MUST NOT be fabricated as single works; prefixed numeric titles preserved
+    const r2P11Ranges = parseCostuanCollectionHtml(`
+      <h2>资源目录</h2>
+      <p>NO.001 - 010 早期合集 [320P-1.2GB]</p>
+      <p>NO.026 - 018 倒序 [100P]</p>
+      <p>NO.001 - 010 共10套 [320P-1.2GB]</p>
+      <p>NO.001 - 010 (合集) [320P]</p>
+      <p>NO.000 - 010 零起点 [100P]</p>
+    `);
+    expect(r2P11Ranges.entries).toEqual([]);
+    expect(r2P11Ranges.rangeLinesSkipped).toBe(3);
+    expect(r2P11Ranges.unparsedLines).toEqual([
+      'NO.026 - 018 倒序 [100P]',
+      'NO.000 - 010 零起点 [100P]'
+    ]);
+
+    const r2P11Works = parseCostuanCollectionHtml(`
+      <h2>资源目录</h2>
+      <p>UnknownCreator NO.001 - 2B女仆 [30P]</p>
+      <p>UnknownCreator NO.002 - 2025圣诞 [30P]</p>
+      <p>NO.003 - 2025 圣诞</p>
+      <p>NO.004 - 02 国家队 [40P]</p>
+    `);
+    expect(r2P11Works.unparsedLines).toEqual([]);
+    expect(r2P11Works.rangeLinesSkipped).toBe(0);
+    expect(r2P11Works.entries.map((e) => ({ order: e.sourceOrder, title: e.cleanTitle }))).toEqual([
+      { order: 1, title: 'UnknownCreator 2B女仆' },
+      { order: 2, title: 'UnknownCreator 2025圣诞' },
+      { order: 3, title: '2025 圣诞' },
+      { order: 4, title: '02 国家队' }
+    ]);
+
+    // R2-P1-2: glued & punctuated bare numeric ranges NEVER fabricate ord:1/ord:50 via Step 6; numeric title dashes still pass
+    const r2P12Ranges = parseCostuanCollectionHtml(`
+      <h2>资源目录</h2>
+      <p>001-010合集 [320P-1.2GB]</p>
+      <p>001-010合集</p>
+      <p>050-010倒序合集 [100P]</p>
+      <p>001-010(合集) [320P]</p>
+      <p>001-010【早期】[320P]</p>
+      <p>001-010：早期合集 [320P]</p>
+      <p>001-010/早期 [320P]</p>
+      <p>01-2B女仆 [30P]</p>
+      <p>002-18岁生日 [40P]</p>
+      <p>003-2025圣诞 [30P]</p>
+    `);
+    expect(r2P12Ranges.rangeLinesSkipped).toBe(6);
+    expect(r2P12Ranges.unparsedLines).toEqual(['050-010倒序合集 [100P]']);
+    expect(r2P12Ranges.entries.map((e) => ({ order: e.sourceOrder, title: e.cleanTitle }))).toEqual([
+      { order: 1, title: '2B女仆' },
+      { order: 2, title: '18岁生日' },
+      { order: 3, title: '2025圣诞' }
+    ]);
+
+    // R2-P1-3: bracket-wrapped 【NO.005】 / [NO.005] / (NO.005) / 【VOL.002】 parse cleanly with wrapper brackets stripped
+    const r2P13Brackets = parseCostuanCollectionHtml(`
+      <h2>资源目录</h2>
+      <p>【NO.005】原神 甘雨 [40P]</p>
+      <p>[NO.006] 原神 刻晴 [40P]</p>
+      <p>(NO.007) 原神 申鹤 [40P]</p>
+      <p>原神 雷电将军 (NO.008) [40P]</p>
+      <p>【VOL.002】女仆装 [30P]</p>
+      <p>【NO.009】无媒体尾作品</p>
+    `);
+    expect(r2P13Brackets.unparsedLines).toEqual([]);
+    expect(r2P13Brackets.entries.map((e) => ({ order: e.sourceOrder, label: e.sourceOrderLabel, title: e.cleanTitle }))).toEqual([
+      { order: 5, label: 'NO.005', title: '原神 甘雨' },
+      { order: 6, label: 'NO.006', title: '原神 刻晴' },
+      { order: 7, label: 'NO.007', title: '原神 申鹤' },
+      { order: 8, label: 'NO.008', title: '原神 雷电将军' },
+      { order: 2, label: 'VOL.002', title: '女仆装' },
+      { order: 9, label: 'NO.009', title: '无媒体尾作品' }
+    ]);
+
+    // R2-P2-1: literal '<!--' inside <script> MUST NOT swallow the directory body
+    const r2P21Script = parseCostuanCollectionHtml(
+      `<script>const x='<!--';</script><h2>资源目录</h2><p>NO.001 作品 [20P]</p><!-- end -->`
+    );
+    expect(r2P21Script.unparsedLines).toEqual([]);
+    expect(r2P21Script.entries.map((e) => ({ order: e.sourceOrder, title: e.cleanTitle }))).toEqual([
+      { order: 1, title: '作品' }
+    ]);
+
+    // R2-P2-2: spaced 4-digit year after bare order & mid-title MM-DD dates after bare order are preserved
+    const r2P22Dates = parseCostuanCollectionHtml(`
+      <h2>资源目录</h2>
+      <p>001 - 2025 圣诞 [30P]</p>
+      <p>002 05-01 劳动节 [30P]</p>
+      <p>003 12-25 圣诞 [30P]</p>
+    `);
+    expect(r2P22Dates.rangeLinesSkipped).toBe(0);
+    expect(r2P22Dates.unparsedLines).toEqual([]);
+    expect(r2P22Dates.entries.map((e) => ({ order: e.sourceOrder, title: e.cleanTitle }))).toEqual([
+      { order: 1, title: '2025 圣诞' },
+      { order: 2, title: '05-01 劳动节' },
+      { order: 3, title: '12-25 圣诞' }
+    ]);
+
+    // R2-P3-1: exact known creator name glued directly before NO. is stripped cleanly from cleanTitle
+    const r2P31Glued = parseCostuanCollectionHtml(`<h2>资源目录</h2><p>测试博主NO.050 甘雨 [40P]</p>`, {
+      creatorNames: ['测试博主']
+    });
+    expect(r2P31Glued.entries).toHaveLength(1);
+    expect(r2P31Glued.entries[0]).toMatchObject({ sourceOrder: 50, cleanTitle: '甘雨' });
   });
 });
 
