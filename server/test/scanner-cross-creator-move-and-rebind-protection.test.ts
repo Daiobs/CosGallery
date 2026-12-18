@@ -122,7 +122,6 @@ describe.sequential('§5.2 cross-creator move isolation & §5.3 rebind protectio
     const { watcherService } = await import('../src/services/watcher-service.js');
     const { ArchiveCatalogService, CatalogReconcileSafetyError } = await import('../src/services/archive-catalog-service.js');
     const { ArchiveCatalogPipelineService } = await import('../src/services/archive-catalog-pipeline-service.js');
-    const { ArchiveDownloadTaskService } = await import('../src/services/archive-download-task-service.js');
     const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
     const { ResourceCatalogBuilder } = await import('../src/services/resource-catalog-builder.js');
     const { LIBRARY_IDENTITY_FILE_NAME } = await import('../src/services/library-identity-service.js');
@@ -169,7 +168,6 @@ describe.sequential('§5.2 cross-creator move isolation & §5.3 rebind protectio
       ArchiveCatalogService,
       CatalogReconcileSafetyError,
       ArchiveCatalogPipelineService,
-      ArchiveDownloadTaskService,
       ManagedCreatorService,
       ResourceCatalogBuilder,
       LIBRARY_IDENTITY_FILE_NAME,
@@ -795,9 +793,14 @@ describe.sequential('§5.2 cross-creator move isolation & §5.3 rebind protectio
       env.conn.prepare('UPDATE archive_catalog_works SET primary_local_work_id = ? WHERE id = ?').run(lwRows[0]!.id, work1Id);
       env.conn.prepare('UPDATE archive_catalog_works SET primary_local_work_id = ? WHERE id = ?').run(lwRows[1]!.id, work2Id);
 
-      // Re-run download planner baseline -> 0 pending tasks for CreatorMove
-      const tasksBefore = new env.ArchiveDownloadTaskService(env.conn).list({ creatorId: creatorMove.id, limit: 20 });
-      expect(tasksBefore.total).toBe(0);
+      // Baseline -> 0 download tasks for CreatorMove
+      const tasksBefore = env.conn.prepare(
+        `SELECT COUNT(*) AS cnt FROM archive_catalog_download_tasks t
+         JOIN archive_catalog_source_works s ON s.id = t.source_work_id
+         JOIN archive_catalog_works w ON w.id = s.work_id
+         WHERE w.creator_id = ?`
+      ).get(creatorMove.id) as { cnt: number };
+      expect(tasksBefore.cnt).toBe(0);
 
       return { env, creatorMove, creatorDeleteMe, creatorV2, lcfMove, lwRows, work1Id, work2Id };
     }
@@ -892,8 +895,13 @@ describe.sequential('§5.2 cross-creator move isolation & §5.3 rebind protectio
         expect(env.repositories.canonicalCreatorGalleryRepository.countVisibleWorks(creatorMove.id)).toBe(visibleCountBefore);
 
         // Missing download planning MUST NOT create spurious download tasks for CreatorMove!
-        const tasksAfter = new env.ArchiveDownloadTaskService(env.conn).list({ creatorId: creatorMove.id, limit: 20 });
-        expect(tasksAfter.total).toBe(0);
+        const tasksAfter = env.conn.prepare(
+          `SELECT COUNT(*) AS cnt FROM archive_catalog_download_tasks t
+           JOIN archive_catalog_source_works s ON s.id = t.source_work_id
+           JOIN archive_catalog_works w ON w.id = s.work_id
+           WHERE w.creator_id = ?`
+        ).get(creatorMove.id) as { cnt: number };
+        expect(tasksAfter.cnt).toBe(0);
       };
 
       assertAllProtectedInvariantsIntact();

@@ -28,10 +28,8 @@ import {
 import { LocalAdmissionWebService } from '../src/services/local-admission-web-service.js';
 import {
   assertArchiveListingSafe,
-  assertSafeArchiveEntry,
-  LocalIngestService
-} from '../src/services/local-ingest-service.js';
-import type { LocalIngestSettingsService } from '../src/services/local-ingest-settings-service.js';
+  assertSafeArchiveEntry
+} from '../src/utils/archive-safety.js';
 import { LocalReviewWebService } from '../src/services/local-review-web-service.js';
 import { readFirstZipTextFile } from '../src/services/place-service.js';
 import {
@@ -753,105 +751,6 @@ describe('DiskSpaceGuard (NEW-13)', () => {
       ).rejects.toMatchObject({ code: 'RECOVERY_NO_SPACE' });
     } finally {
       vi.unstubAllEnvs();
-    }
-  });
-
-  it('fails local ingest cleanly with recoverable INSUFFICIENT_DISK_SPACE before extraction', async () => {
-    const root = await makeTempDir('cosgallery-ingest-low-disk-');
-    const libraryRoot = path.join(root, 'library');
-    const inboxRoot = path.join(root, 'inbox');
-    const processingRoot = path.join(root, 'processing');
-    const creatorName = 'Creator LowDisk';
-    await Promise.all([libraryRoot, inboxRoot, processingRoot].map((d) => fsPromises.mkdir(d, { recursive: true })));
-    const sourcePath = path.join(inboxRoot, creatorName, '001.7z');
-    await fsPromises.mkdir(path.dirname(sourcePath), { recursive: true });
-    await fsPromises.writeFile(sourcePath, 'synthetic archive');
-
-    const db = new DatabaseSync(':memory:');
-    db.exec(schemaSql);
-    const now = new Date().toISOString();
-    db.prepare(
-      `INSERT INTO archive_catalog_creators (
-         id, canonical_name, normalized_name, preference, effective_rating,
-         seed_source, seed_source_creator_id, created_at, updated_at
-       ) VALUES (1, ?, ?, 'liked', 'R15', 'test', 'c1', ?, ?)`
-    ).run(creatorName, 'creatorlowdisk', now, now);
-    db.prepare(
-      `INSERT INTO archive_catalog_collections (
-         id, creator_id, source, source_collection_id, title, observed_at,
-         is_active, created_at, updated_at
-       ) VALUES (1, 1, 'costuan', 'col1', 'Col', ?, 1, ?, ?)`
-    ).run(now, now, now);
-    db.prepare(
-      `INSERT INTO archive_catalog_works (id, creator_id, display_title, created_at, updated_at)
-       VALUES (1, 1, 'Work 001', ?, ?)`
-    ).run(now, now);
-    db.prepare(
-      `INSERT INTO archive_catalog_source_works (
-         id, work_id, collection_id, source, source_work_id, source_order,
-         source_order_label, source_title, raw_title, media_summary, is_active,
-         first_seen_at, last_seen_at
-       ) VALUES (1, 1, 1, 'costuan', 'sw1', 1, 'NO.001', 'Work 001', 'Work 001', '1P', 1, ?, ?)`
-    ).run(now, now);
-    db.prepare(
-      `INSERT INTO archive_catalog_download_tasks (
-         id, source_work_id, provider, target_root, target_relative_directory,
-         target_filename, status, created_at, updated_at
-       ) VALUES (1, 1, 'baidu', 'inbox', ?, '001.7z', 'staged', ?, ?)`
-    ).run(creatorName, now, now);
-
-    const settings = {
-      get: () => ({
-        libraryRoot,
-        inboxRoot,
-        processingRoot,
-        sevenZipPath: 'synthetic-7z',
-        fileStableSeconds: 1,
-        recycleAfterIngest: false,
-        maxExtractionDepth: 2 as const,
-        allowlist: [creatorName],
-        archivePasswordConfigured: true
-      }),
-      getArchivePassword: () => 'pw'
-    } as unknown as LocalIngestSettingsService;
-
-    let clock = Date.now();
-    let extractCalled = false;
-    const lowDiskGuard = new DiskSpaceGuard({
-      defaultReserveBytes: 2 * 1024 * 1024 * 1024,
-      statfs: async () => ({ bavail: 100 * 1024, bsize: 4096 }) // ~400 MiB
-    });
-    const service = new LocalIngestService(
-      db,
-      settings,
-      { recycle: vi.fn(), smokeTest: vi.fn() } as unknown as RecycleBinAdapter,
-      async () => undefined,
-      {
-        now: () => new Date(clock),
-        expectedGalleryRoot: libraryRoot,
-        diskSpaceGuard: lowDiskGuard,
-        runCommand: async (_cmd, args) => {
-          if (args[0] === 'l') {
-            return { code: 0, stdout: '----------\nPath = 001.7zz\nSize = 104857600\n', stderr: '' };
-          }
-          if (args[0] === 't') return { code: 0, stdout: '', stderr: '' };
-          extractCalled = true;
-          return { code: 0, stdout: '', stderr: '' };
-        }
-      }
-    );
-
-    try {
-      await service.scanInbox();
-      clock += 2_000;
-      const discovery = await service.scanInbox();
-      const job = await service.runJob(discovery.jobs[0]!.id);
-      expect(extractCalled).toBe(false);
-      expect(job.status).toBe('failed');
-      expect(job.errorCode).toBe('INSUFFICIENT_DISK_SPACE');
-      expect(job.errorDetail).not.toContain(root);
-    } finally {
-      db.close();
     }
   });
 });

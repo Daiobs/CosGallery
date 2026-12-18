@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { schemaSql } from '../src/db/schema.js';
 import { ArchiveCatalogService } from '../src/services/archive-catalog-service.js';
-import { ArchiveDownloadTaskService } from '../src/services/archive-download-task-service.js';
 import {
   ArchiveLocalFulfillmentService,
   acquisitionHeldSql,
@@ -21,9 +20,7 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
   let db: DatabaseSync;
   let root: string;
   let galleryRoot: string;
-  let inboxRoot: string;
   let catalog: ArchiveCatalogService;
-  let tasks: ArchiveDownloadTaskService;
   let creatorId: number;
   let seq = 0;
 
@@ -33,9 +30,7 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
     db.exec(schemaSql);
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'empty-dir-fulfillment-guard-'));
     galleryRoot = path.join(root, 'gallery');
-    inboxRoot = path.join(root, 'inbox');
     await fs.mkdir(galleryRoot, { recursive: true });
-    await fs.mkdir(inboxRoot, { recursive: true });
     const resolvedGallery = path.resolve(galleryRoot);
     db.prepare(
       `UPDATE storage_volumes
@@ -43,7 +38,6 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
        WHERE id = 1 AND root_path = '__PENDING_PRIMARY_BOOTSTRAP__'`
     ).run(resolvedGallery, resolvedGallery.toLowerCase());
     catalog = new ArchiveCatalogService(db);
-    tasks = new ArchiveDownloadTaskService(db);
     seedCreators(db, [{ name: 'Synthetic', preference: 'liked', rating: 'R15' }]);
     creatorId = (
       db.prepare("SELECT id FROM archive_catalog_creators WHERE canonical_name = 'Synthetic'").get() as { id: number }
@@ -55,54 +49,37 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
     await fs.rm(root, { recursive: true, force: true });
   });
 
-  function importSourceWorks(labels: string[]) {
-    catalog.importCostuanRecord({
-      creatorName: 'Synthetic',
-      costuan: {
-        postId: 'guard-col',
-        title: `Synthetic COSPLAY写真合集[${labels.length}套][持续更新]`,
-        works: labels.map((label, index) => ({
-          order: index + 1,
-          sourceOrder: `NO.${String(index + 1).padStart(3, '0')}`,
-          label
-        }))
-      },
-      baidu: {
-        sourceFolderName: 'guard-col',
-        destinationPath: '我的网盘/cos图集',
-        status: 'saved'
-      }
+  function importSourceWorks(labels: string[], postId = 'guard-col') {
+    const now = '2026-09-01T00:00:00.000Z';
+    const collectionId = Number(
+      db.prepare(
+        `INSERT INTO archive_catalog_collections (
+           creator_id, source, source_collection_id, title, observed_at, is_active, created_at, updated_at
+         ) VALUES (?, 'costuan', ?, ?, ?, 1, ?, ?)`
+      ).run(creatorId, postId, `Synthetic COSPLAY写真合集[${labels.length}套][持续更新]`, now, now, now).lastInsertRowid
+    );
+    const insertWork = db.prepare(
+      `INSERT INTO archive_catalog_works (creator_id, display_title, created_at, updated_at)
+       VALUES (?, ?, ?, ?)`
+    );
+    const insertSource = db.prepare(
+      `INSERT INTO archive_catalog_source_works (
+         work_id, collection_id, source, source_work_id, source_order, source_order_label,
+         source_title, raw_title, is_active, first_seen_at, last_seen_at
+       ) VALUES (?, ?, 'costuan', ?, ?, ?, ?, ?, 1, ?, ?)`
+    );
+    labels.forEach((label, index) => {
+      const order = index + 1;
+      const sourceOrder = `NO.${String(order).padStart(3, '0')}`;
+      const workId = Number(insertWork.run(creatorId, label, now, now).lastInsertRowid);
+      insertSource.run(workId, collectionId, `${postId}:${sourceOrder}`, order, sourceOrder, label, `Synthetic ${sourceOrder} ${label}`, now, now);
     });
     return db.prepare(
       `SELECT id, work_id, source_order, source_title
        FROM archive_catalog_source_works
+       WHERE collection_id = ?
        ORDER BY source_order`
-    ).all() as Array<{ id: number; work_id: number; source_order: number; source_title: string }>;
-  }
-
-  function insertDownloadTask(
-    sourceWorkId: number,
-    order: number,
-    status: 'pending' | 'claimed' | 'failed' | 'staged',
-    extra: { claimedBy?: string | null; claimedAt?: string | null; lastError?: string | null } = {}
-  ): number {
-    const filename = `${String(order).padStart(3, '0')}.7z`;
-    return Number(
-      db.prepare(
-        `INSERT INTO archive_catalog_download_tasks (
-           source_work_id, provider, target_root, target_relative_directory, target_filename,
-           status, claimed_by, claimed_at, last_error, created_at, updated_at
-         ) VALUES (?, 'baidu', ?, 'Synthetic', ?, ?, ?, ?, ?, '2026-09-01T00:00:00.000Z', '2026-09-01T00:00:00.000Z')`
-      ).run(
-        sourceWorkId,
-        inboxRoot,
-        filename,
-        status,
-        extra.claimedBy ?? null,
-        extra.claimedAt ?? null,
-        extra.lastError ?? null
-      ).lastInsertRowid
-    );
+    ).all(collectionId) as Array<{ id: number; work_id: number; source_order: number; source_title: string }>;
   }
 
   function insertIndexedPostAndMedia(options: {
@@ -235,16 +212,6 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
       ).run(localFolderId, s.work_id, dirName, path.join(galleryRoot, 'Synthetic', dirName), dirName);
     }
 
-    const pendingTaskId = insertDownloadTask(sources[0].id, 1, 'pending');
-    const claimedTaskId = insertDownloadTask(sources[1].id, 2, 'claimed', {
-      claimedBy: 'worker-live',
-      claimedAt: '2026-09-01T01:00:00.000Z'
-    });
-    const failedTaskId = insertDownloadTask(sources[2].id, 3, 'failed', {
-      lastError: 'network timeout 504'
-    });
-    const tasksBefore = db.prepare('SELECT * FROM archive_catalog_download_tasks ORDER BY id').all();
-
     for (const s of sources) {
       expect(evalSourceFlags(s.id)).toEqual({
         legacy_covered: 0,
@@ -253,54 +220,13 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
       });
     }
 
-    // planMissing must NEITHER reconcile pending/claimed/failed to ingested NOR create a blind redownload for Delta.
-    expect(tasks.planMissing({ targetRoot: inboxRoot })).toMatchObject({
-      created: 0,
-      reconciledLocal: 0,
-      removedOutOfScope: 0
+    // Add a genuinely missing control work (no empty LocalWork) to verify hold stays scoped to empty dirs.
+    const [controlSource] = importSourceWorks(['Control Missing Work'], 'control-col');
+    expect(evalSourceFlags(controlSource.id)).toEqual({
+      legacy_covered: 0,
+      needs_acquisition: 1,
+      acquisition_held: 0
     });
-    expect(db.prepare('SELECT * FROM archive_catalog_download_tasks ORDER BY id').all()).toEqual(tasksBefore);
-
-    // Verify claimer and error remain intact and surfaced as review_required.
-    expect(tasks.get(pendingTaskId)).toMatchObject({ status: 'pending', acquisitionState: 'review_required' });
-    expect(tasks.get(claimedTaskId)).toMatchObject({
-      status: 'claimed',
-      claimedBy: 'worker-live',
-      claimedAt: '2026-09-01T01:00:00.000Z',
-      acquisitionState: 'review_required'
-    });
-    expect(tasks.get(failedTaskId)).toMatchObject({
-      status: 'failed',
-      lastError: 'network timeout 504',
-      acquisitionState: 'review_required'
-    });
-
-    // Claiming must not blindly redownload or reconcile these held tasks;
-    // add a genuinely missing control work to prove claim() itself is unblocked.
-    catalog.importCostuanRecord({
-      creatorName: 'Synthetic',
-      costuan: {
-        postId: 'control-col',
-        title: 'Synthetic COSPLAY写真合集[1套][持续更新]',
-        works: [{ order: 1, sourceOrder: 'NO.001', label: 'Control Missing Work' }]
-      },
-      baidu: {
-        sourceFolderName: 'control-col',
-        destinationPath: '我的网盘/cos图集',
-        status: 'saved'
-      }
-    });
-    const controlSource = db.prepare(
-      "SELECT id FROM archive_catalog_source_works WHERE source_title = 'Control Missing Work'"
-    ).get() as { id: number };
-    expect(tasks.planMissing({ targetRoot: inboxRoot })).toMatchObject({ created: 1, reconciledLocal: 0 });
-    const claimedControl = tasks.claim({ workerId: 'worker-2', limit: 10 });
-    expect(claimedControl.map((task) => task.sourceWorkId)).toEqual([controlSource.id]);
-    expect(() => tasks.claim({ workerId: 'worker-2', seedTaskId: pendingTaskId })).toThrow(/复核/);
-    expect(() => tasks.reconcileReviewedLocalTask(pendingTaskId, creatorId)).toThrow();
-    expect(
-      db.prepare('SELECT * FROM archive_catalog_download_tasks WHERE source_work_id <> ? ORDER BY id').all(controlSource.id)
-    ).toEqual(tasksBefore);
 
     // Reconciliation report must also treat empty directories as missing rather than matched/fulfilled
     // (4 empty-dir source works + 1 control missing source work = 5 missing, 0 matched).
@@ -314,9 +240,6 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
     const dir2 = path.join(galleryRoot, 'Synthetic', 'Synthetic NO.002 Fresh Empty NoTask');
     await fs.mkdir(dir1, { recursive: true });
     await fs.mkdir(dir2, { recursive: true });
-
-    const pendingTaskId = insertDownloadTask(s1.id, 1, 'pending');
-    const tasksBefore = db.prepare('SELECT * FROM archive_catalog_download_tasks ORDER BY id').all();
 
     expect(await catalog.reconcileLocalRoot(galleryRoot)).toMatchObject({
       matchedWorks: 0,
@@ -332,10 +255,6 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
 
     expect(evalSourceFlags(s1.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
     expect(evalSourceFlags(s2.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
-    expect(tasks.planMissing({ targetRoot: inboxRoot })).toMatchObject({ created: 0, reconciledLocal: 0 });
-    expect(db.prepare('SELECT * FROM archive_catalog_download_tasks ORDER BY id').all()).toEqual(tasksBefore);
-    expect(tasks.get(pendingTaskId)).toMatchObject({ status: 'pending', acquisitionState: 'review_required' });
-    expect(tasks.claim({ workerId: 'worker-empty', limit: 10 })).toEqual([]);
 
     // Once real media is placed in dir1 and indexed, reconciliation resolves cleanly and fulfills s1.
     await fs.writeFile(path.join(dir1, '01.jpg'), 'real-media');
@@ -343,8 +262,6 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
     expect(await catalog.reconcileLocalRoot(galleryRoot)).toMatchObject({ matchedWorks: 1, ambiguousWorks: 1 });
     expect(evalSourceFlags(s1.id)).toEqual({ legacy_covered: 1, needs_acquisition: 0, acquisition_held: 0 });
     expect(evalSourceFlags(s2.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
-    expect(tasks.planMissing({ targetRoot: inboxRoot })).toMatchObject({ created: 0, reconciledLocal: 1 });
-    expect(tasks.get(pendingTaskId)?.status).toBe('ingested');
   });
 
   it('does NOT auto-fulfill attachment-only directories (.txt/.nfo, 0 media) and prevents blind redownload', async () => {
@@ -371,19 +288,8 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
       post_id: null
     });
 
-    const failedTaskId = insertDownloadTask(s1.id, 1, 'failed', { lastError: 'checksum mismatch' });
-    const before = db.prepare('SELECT * FROM archive_catalog_download_tasks ORDER BY id').all();
-
     expect(evalSourceFlags(s1.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
     expect(evalSourceFlags(s2.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
-    expect(tasks.planMissing({ targetRoot: inboxRoot })).toMatchObject({ created: 0, reconciledLocal: 0 });
-    expect(db.prepare('SELECT * FROM archive_catalog_download_tasks ORDER BY id').all()).toEqual(before);
-    expect(tasks.get(failedTaskId)).toMatchObject({
-      status: 'failed',
-      lastError: 'checksum mismatch',
-      acquisitionState: 'review_required'
-    });
-    expect(tasks.claim({ workerId: 'worker-x', limit: 10 })).toEqual([]);
   });
 
   it('does NOT auto-fulfill when the last indexed media was moved to trash (is_deleted=1 / deleted_at / is_trashed=1)', async () => {
@@ -437,19 +343,9 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
     await catalog.reconcileLocalRoot(galleryRoot);
     db.prepare('UPDATE archive_catalog_local_works SET post_id = ? WHERE work_id = ?').run(explicit.postId, sExplicitDeleted.work_id);
 
-    const t1 = insertDownloadTask(sExplicitDeleted.id, 1, 'pending');
-    const t2 = insertDownloadTask(sLegacyTrashed.id, 2, 'claimed', { claimedBy: 'worker-trash' });
-    // Leave sDeletedAtOnly without an existing task to verify no blind auto-redownload.
-    const before = db.prepare('SELECT * FROM archive_catalog_download_tasks ORDER BY id').all();
-
     for (const s of [sExplicitDeleted, sLegacyTrashed, sDeletedAtOnly]) {
       expect(evalSourceFlags(s.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
     }
-    expect(tasks.planMissing({ targetRoot: inboxRoot })).toMatchObject({ created: 0, reconciledLocal: 0 });
-    expect(db.prepare('SELECT * FROM archive_catalog_download_tasks ORDER BY id').all()).toEqual(before);
-    expect(tasks.get(t1)?.status).toBe('pending');
-    expect(tasks.get(t2)).toMatchObject({ status: 'claimed', claimedBy: 'worker-trash' });
-    expect(tasks.claim({ workerId: 'worker-other', limit: 10 })).toEqual([]);
   });
 
   it('does NOT auto-fulfill an unindexed directory (files on disk, LocalWork active, not yet indexed in posts/images)', async () => {
@@ -465,15 +361,8 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
       db.prepare('SELECT image_count, post_id, match_status FROM archive_catalog_local_works WHERE work_id = ?').get(s1.work_id)
     ).toEqual({ image_count: 1, post_id: null, match_status: 'matched' });
 
-    const taskId = insertDownloadTask(s1.id, 1, 'pending');
-    const before = db.prepare('SELECT * FROM archive_catalog_download_tasks ORDER BY id').all();
-
     expect(evalSourceFlags(s1.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
     expect(evalSourceFlags(s2.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
-    expect(tasks.planMissing({ targetRoot: inboxRoot })).toMatchObject({ created: 0, reconciledLocal: 0 });
-    expect(db.prepare('SELECT * FROM archive_catalog_download_tasks ORDER BY id').all()).toEqual(before);
-    expect(tasks.get(taskId)).toMatchObject({ status: 'pending', acquisitionState: 'review_required' });
-    expect(() => tasks.reconcileReviewedLocalTask(taskId, creatorId)).toThrow();
     expect(catalog.buildReconciliationReport(galleryRoot).summary).toMatchObject({
       remoteWorks: 2,
       matchedWorks: 0,
@@ -529,10 +418,6 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
       { work_id: sPrefixed.work_id, post_id: null }
     ]);
 
-    const t1 = insertDownloadTask(sImage.id, 1, 'pending');
-    const t2 = insertDownloadTask(sVideo.id, 2, 'staged', { claimedBy: 'worker-1' });
-    const t3 = insertDownloadTask(sPrefixed.id, 3, 'pending');
-
     expect(evalSourceFlags(sImage.id)).toEqual({ legacy_covered: 1, needs_acquisition: 0, acquisition_held: 0 });
     expect(evalSourceFlags(sVideo.id)).toEqual({ legacy_covered: 1, needs_acquisition: 0, acquisition_held: 0 });
     expect(evalSourceFlags(sPrefixed.id)).toEqual({ legacy_covered: 1, needs_acquisition: 0, acquisition_held: 0 });
@@ -542,13 +427,6 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
     db.prepare('UPDATE archive_catalog_local_creator_folders SET gallery_folder_id = NULL').run();
     expect(evalSourceFlags(sImage.id)).toEqual({ legacy_covered: 1, needs_acquisition: 0, acquisition_held: 0 });
     expect(evalSourceFlags(sPrefixed.id)).toEqual({ legacy_covered: 1, needs_acquisition: 0, acquisition_held: 0 });
-
-    // Reconciling settles all three tasks cleanly.
-    expect(tasks.reconcileReviewedLocalTask(t2, creatorId)).toBe(1);
-    expect(tasks.get(t2)?.status).toBe('ingested');
-    expect(tasks.planMissing({ targetRoot: inboxRoot })).toMatchObject({ created: 0, reconciledLocal: 2 });
-    expect(tasks.get(t1)?.status).toBe('ingested');
-    expect(tasks.get(t3)?.status).toBe('ingested');
   });
 
   it('STILL recognizes legitimate explicit replicas (post_id=<id> with active non-deleted media, including partial trash with remaining active media)', async () => {
@@ -588,13 +466,8 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
     db.prepare('UPDATE archive_catalog_local_works SET post_id = ? WHERE work_id = ?').run(indexed1.postId, s1.work_id);
     db.prepare('UPDATE archive_catalog_local_works SET post_id = ? WHERE work_id = ?').run(indexed2.postId, s2.work_id);
 
-    const t1 = insertDownloadTask(s1.id, 1, 'pending');
-    const t2 = insertDownloadTask(s2.id, 2, 'pending');
     expect(evalSourceFlags(s1.id)).toEqual({ legacy_covered: 1, needs_acquisition: 0, acquisition_held: 0 });
     expect(evalSourceFlags(s2.id)).toEqual({ legacy_covered: 1, needs_acquisition: 0, acquisition_held: 0 });
-    expect(tasks.planMissing({ targetRoot: inboxRoot })).toMatchObject({ created: 0, reconciledLocal: 2 });
-    expect(tasks.get(t1)?.status).toBe('ingested');
-    expect(tasks.get(t2)?.status).toBe('ingested');
   });
 
   it('does NOT auto-fulfill ambiguous historical post_id=NULL (duplicate Posts on same path, wrong volume, wrong image volume, wrong creator, or already-owned Post)', async () => {
@@ -688,23 +561,9 @@ describe('archive empty-dir / attachment-only / trashed / unindexed LocalWork fu
 
     await catalog.reconcileLocalRoot(galleryRoot);
 
-    const tDup = insertDownloadTask(sDup.id, 1, 'pending');
-    const tWrongVol = insertDownloadTask(sWrongVol.id, 2, 'claimed', { claimedBy: 'worker-v' });
-    const tWrongCreator = insertDownloadTask(sWrongCreator.id, 3, 'failed', { lastError: 'err-c' });
-    const tOwned = insertDownloadTask(sOwnedPost.id, 4, 'pending');
-    const tWrongImgVol = insertDownloadTask(sWrongImgVol.id, 5, 'pending');
-    const before = db.prepare('SELECT * FROM archive_catalog_download_tasks ORDER BY id').all();
-
     for (const s of [sDup, sWrongVol, sWrongCreator, sOwnedPost, sWrongImgVol]) {
       expect(evalSourceFlags(s.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
     }
-    expect(tasks.planMissing({ targetRoot: inboxRoot })).toMatchObject({ created: 0, reconciledLocal: 0 });
-    expect(db.prepare('SELECT * FROM archive_catalog_download_tasks ORDER BY id').all()).toEqual(before);
-    expect(tasks.get(tDup)?.status).toBe('pending');
-    expect(tasks.get(tWrongVol)).toMatchObject({ status: 'claimed', claimedBy: 'worker-v' });
-    expect(tasks.get(tWrongCreator)).toMatchObject({ status: 'failed', lastError: 'err-c' });
-    expect(tasks.get(tOwned)?.status).toBe('pending');
-    expect(tasks.get(tWrongImgVol)?.status).toBe('pending');
   });
 
   it('[PR54-P1-1] uses index-backed SQLite plans (zero O(M^2) table/folder scans) and stays fast on 500 post_id=NULL works for one creator, with exact single-pass hold truth table', () => {

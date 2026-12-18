@@ -5,7 +5,6 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { schemaSql } from '../src/db/schema.js';
 import { ArchiveCatalogService } from '../src/services/archive-catalog-service.js';
-import { ArchiveCatalogPipelineService } from '../src/services/archive-catalog-pipeline-service.js';
 import { ManagedCreatorService } from '../src/services/managed-creator-service.js';
 
 describe('single-work local ledger reconciliation', () => {
@@ -30,12 +29,28 @@ describe('single-work local ledger reconciliation', () => {
     database.exec(schemaSql);
     service = new ArchiveCatalogService(database);
     creatorId = new ManagedCreatorService(database, galleryRoot).create({ name: creatorName }).id;
-    service.importCostuanRecord({ creatorName, costuan: {
-      postId: 'work-scope', title: 'Scoped collection', works: [
-        { order: 1, sourceOrder: 'NO.001', label: 'First' },
-        { order: 2, sourceOrder: 'NO.002', label: 'Second' }
-      ]
-    } });
+    const now = new Date().toISOString();
+    const collectionId = Number(
+      database.prepare(
+        `INSERT INTO archive_catalog_collections (
+           creator_id, source, source_collection_id, title, observed_at, is_active, created_at, updated_at
+         ) VALUES (?, 'costuan', 'work-scope', 'Scoped collection', ?, 1, ?, ?)`
+      ).run(creatorId, now, now, now).lastInsertRowid
+    );
+    for (const [order, sourceOrder, label] of [[1, 'NO.001', 'First'], [2, 'NO.002', 'Second']] as const) {
+      const workId = Number(
+        database.prepare(
+          `INSERT INTO archive_catalog_works (creator_id, display_title, created_at, updated_at)
+           VALUES (?, ?, ?, ?)`
+        ).run(creatorId, label, now, now).lastInsertRowid
+      );
+      database.prepare(
+        `INSERT INTO archive_catalog_source_works (
+           work_id, collection_id, source, source_work_id, source_order, source_order_label,
+           source_title, raw_title, is_active, first_seen_at, last_seen_at
+         ) VALUES (?, ?, 'costuan', ?, ?, ?, ?, ?, 1, ?, ?)`
+      ).run(workId, collectionId, `work-scope-${order}`, order, sourceOrder, label, `${creatorName} ${sourceOrder} ${label}`, now, now);
+    }
     for (const name of [first, second]) {
       await fs.mkdir(workPath(name), { recursive: true });
       await fs.writeFile(path.join(workPath(name), '01.jpg'), 'synthetic');
@@ -77,17 +92,6 @@ describe('single-work local ledger reconciliation', () => {
     expect(result).toMatchObject({ localWorks: 1, matchedWorks: 0, ambiguousWorks: 1 });
     expect(rows().slice(0, 2)).toEqual(before);
     expect(rows()[2]).toMatchObject({ work_id: null, match_status: 'ambiguous' });
-  });
-
-  it('passes the chosen work through creator pipeline refresh', async () => {
-    const before = rows();
-    await fs.rename(workPath(second), path.join(tempRoot, 'absent-sibling'));
-    const result = await new ArchiveCatalogPipelineService(database).refreshAfterCreatorGalleryScan({
-      galleryRoot, creatorId, creatorFolderName: creatorName, workFolderName: first,
-      defaultInboxRoot: path.join(tempRoot, 'inbox')
-    });
-    expect(result.local).toMatchObject({ localWorks: 1, matchedWorks: 1 });
-    expect(rows()[1]).toEqual(before[1]);
   });
 
   it('rejects unsafe, absent, non-directory and multi-creator targets without ledger mutation', async () => {

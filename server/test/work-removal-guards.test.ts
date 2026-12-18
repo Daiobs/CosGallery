@@ -8,9 +8,7 @@ import {
   WorkIdentityService,
   type LocalIdentityInput,
 } from '../src/services/work-identity-service.js';
-import { ArchiveDownloadTaskService } from '../src/services/archive-download-task-service.js';
 import { LocalFolderAdmissionService } from '../src/services/local-folder-admission-service.js';
-import { LocalIngestService } from '../src/services/local-ingest-service.js';
 import {
   assertPathNotRemoved,
   assertWorkNotRemoved,
@@ -105,17 +103,10 @@ describe('removed Work acquisition barriers', () => {
       db.prepare('SELECT COUNT(*) n FROM archive_catalog_local_works').get(),
     ).toEqual({ n: 1 });
   });
-  it('holds existing download retries, seed claims and planning without rewriting the task history', () => {
-    const tasks = new ArchiveDownloadTaskService(db),
-      history = db
-        .prepare('SELECT * FROM archive_catalog_download_tasks')
-        .all();
-    expect(tasks.get(1)?.acquisitionState).toBe('review_required');
-    expect(
-      tasks.planMissing({ targetRoot: '/inbox', creatorIds: [1] }).created,
-    ).toBe(0);
-    expect(() => tasks.claim({ workerId: 'test', seedTaskId: 1 })).toThrow();
-    expect(() => tasks.update(1, { status: 'pending' })).toThrow();
+  it('marks removed Work source coverage as not needing acquisition without rewriting task history', () => {
+    const history = db
+      .prepare('SELECT * FROM archive_catalog_download_tasks')
+      .all();
     expect(
       db
         .prepare(
@@ -164,27 +155,6 @@ describe('removed Work acquisition barriers', () => {
     };
     await expect(admission.verifyUnstarted(plan)).rejects.toThrow(/目标目录/);
   });
-  it.each(['source', 'path'])(
-    'rejects archived-ingest replay by %s before claiming or modifying the job',
-    async (mode) => {
-      db.prepare(
-        `INSERT INTO local_ingest_jobs(id,creator_id,source_work_id,archive_download_task_id,
-   source_archive_path,source_archive_name,source_archive_size,source_archive_mtime,source_archive_sha256,status,target_path)
-   VALUES(1,1,?,?,'/synthetic/inbox/a.7z','a.7z',1,1,'synthetic','failed',?)`,
-      ).run(
-        mode === 'source' ? 1 : null,
-        mode === 'source' ? 1 : null,
-        mode === 'path' ? input.absolutePath : null,
-      );
-      const before = db.prepare('SELECT * FROM local_ingest_jobs').all();
-      await expect(new LocalIngestService(db).runJob(1)).rejects.toThrow(
-        /回收站/,
-      );
-      expect(db.prepare('SELECT * FROM local_ingest_jobs').all()).toEqual(
-        before,
-      );
-    },
-  );
 
   it('clears resource_catalog_state retry errors on work_removals insert, update, and delete', () => {
     const readState = () =>

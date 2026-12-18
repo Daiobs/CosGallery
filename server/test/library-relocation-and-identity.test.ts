@@ -173,10 +173,10 @@ async function bootModulesForWorkspace(
   const { scannerService } = await import('../src/services/scanner-service.js');
   const { galleryService } = await import('../src/services/gallery-service.js');
   const { ArchiveCatalogService } = await import('../src/services/archive-catalog-service.js');
-  const { ArchiveDownloadTaskService } = await import('../src/services/archive-download-task-service.js');
   const {
     ArchiveLocalFulfillmentService,
     captureMediaAdjustment,
+    fulfillmentValidSql,
     recordMediaAdjustment
   } = await import('../src/services/archive-local-fulfillment-service.js');
   const { ResourceCatalogBuilder } = await import('../src/services/resource-catalog-builder.js');
@@ -198,9 +198,9 @@ async function bootModulesForWorkspace(
     scannerService,
     galleryService,
     ArchiveCatalogService,
-    ArchiveDownloadTaskService,
     ArchiveLocalFulfillmentService,
     captureMediaAdjustment,
+    fulfillmentValidSql,
     recordMediaAdjustment,
     ResourceCatalogBuilder,
     runWriteLibraryIdentityCli,
@@ -1118,10 +1118,20 @@ describe.sequential('W2-S1C: Cross-Restart Library Identity & Non-Destructive Tw
       );
       expect(rcGenerationAfter).toBeGreaterThan(rcGenerationBefore);
 
-      // Verify BOTH new relative-path AND legacy absolute-path fulfillments stay 'local_satisfied' (NOT stale/review_required)!
-      const downloadTasks = new env.current.ArchiveDownloadTaskService(db);
-      expect(downloadTasks.get(task1Id)?.acquisitionState).toBe('local_satisfied');
-      expect(downloadTasks.get(task2Id)?.acquisitionState).toBe('local_satisfied');
+      // Verify BOTH new relative-path AND legacy absolute-path fulfillments stay satisfied (NOT stale/review_required)!
+      const isTaskSatisfied = (taskId: number) =>
+        (
+          db
+            .prepare(
+              `SELECT ${env.current.fulfillmentValidSql('s')} AS ok
+               FROM archive_catalog_download_tasks t
+               JOIN archive_catalog_source_works s ON s.id = t.source_work_id
+               WHERE t.id = ?`
+            )
+            .get(taskId) as { ok: number }
+        ).ok;
+      expect(isTaskSatisfied(task1Id)).toBe(1);
+      expect(isTaskSatisfied(task2Id)).toBe(1);
 
       // Verify ResourceCatalogBuilder still preserves retainedOriginalCount from unmodified completed local_ingest_jobs!
       const catalogSnapshot = new env.current.ResourceCatalogBuilder(db).generate(creatorId);

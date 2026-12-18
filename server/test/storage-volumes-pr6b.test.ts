@@ -122,7 +122,6 @@ describe.sequential('Wave 6 PR #6B: per-volume scan, safety gates, watcher shiel
     const { isRemovedPath } = await import('../src/services/work-removal-guards.js');
     const { ArchiveCatalogService } = await import('../src/services/archive-catalog-service.js');
     const { ArchiveCatalogPipelineService } = await import('../src/services/archive-catalog-pipeline-service.js');
-    const { LocalSourceReuseService } = await import('../src/services/local-source-reuse-service.js');
     const { derivativeMigrationService } = await import('../src/services/derivative-migration-service.js');
     const { volumeRegistryService } = await import('../src/services/volume-registry-service.js');
     const { libraryIdentityService, LIBRARY_IDENTITY_FILE_NAME } = await import(
@@ -175,7 +174,6 @@ describe.sequential('Wave 6 PR #6B: per-volume scan, safety gates, watcher shiel
       isRemovedPath,
       ArchiveCatalogService,
       ArchiveCatalogPipelineService,
-      LocalSourceReuseService,
       derivativeMigrationService,
       volumeRegistryService,
       libraryIdentityService,
@@ -597,48 +595,12 @@ describe.sequential('Wave 6 PR #6B: per-volume scan, safety gates, watcher shiel
       .prepare('UPDATE storage_volumes SET root_path = ? WHERE id = 2')
       .run(env.normalizeVolumeRootPath(env.dirs.VOL2_ROOT));
 
-    // Prepare an already-accepted automatic LocalSourceReuse fulfillment for WorkKeep on Vol 2
-    const collectionId = Number(
-      env.conn
-        .prepare(
-          `INSERT INTO archive_catalog_collections
-             (creator_id, source, source_collection_id, title, is_active, observed_at, created_at, updated_at)
-           VALUES (?, 'costuan', 'col-v2-1', 'CreatorV2 Collection', 1, ?, ?, ?)`
-        )
-        .run(creatorV2Id, now, now, now).lastInsertRowid
-    );
     const localKeepRow = env.conn
       .prepare("SELECT id FROM archive_catalog_local_works WHERE local_creator_folder_id = ? AND relative_path = 'WorkKeep'")
       .get(localFolderV2.id) as { id: number };
     env.conn
       .prepare("UPDATE archive_catalog_works SET primary_local_work_id = ? WHERE id = ?")
       .run(localKeepRow.id, workKeepId);
-    env.conn
-      .prepare(`UPDATE archive_catalog_local_works SET provenance_json = '{"acceptExistingVersion":true}' WHERE id = ?`)
-      .run(localKeepRow.id);
-    env.conn
-      .prepare(
-        `INSERT INTO archive_catalog_work_decisions
-           (decision_key, kind, work_id, local_work_id, reason, payload_json, state, created_at)
-         VALUES ('test:same_work:keep', 'same_work', ?, ?, 'test', '{}', 'active', ?)`
-      )
-      .run(workKeepId, localKeepRow.id, now);
-    const reuseSvc = new env.LocalSourceReuseService(env.conn);
-    const initialReuse = reuseSvc.evaluate(creatorV2Id, 'col-v2-1', [{ sourceOrder: 'NO.001', label: 'WorkKeep' }]);
-    expect(initialReuse[0]?.status).toBe('reuse');
-    const sourceWorkId = Number(
-      env.conn
-        .prepare(
-          `INSERT INTO archive_catalog_source_works
-             (work_id, collection_id, source, source_work_id, source_order, source_order_label, source_title, is_active, first_seen_at, last_seen_at)
-           VALUES (?, ?, 'costuan', 'NO.001', 1, 'NO.001', 'WorkKeep', 1, ?, ?)`
-        )
-        .run(workKeepId, collectionId, now, now).lastInsertRowid
-    );
-    reuseSvc.accept(sourceWorkId, initialReuse[0]!);
-    expect(
-      env.conn.prepare("SELECT state FROM archive_catalog_local_fulfillments WHERE source_work_id = ?").get(sourceWorkId)
-    ).toEqual({ state: 'active' });
 
     // Subtest 8b: Seed uncataloged standalone Posts on Vol 1 & Vol 2, then test Vol 2 legacy single-Post interrupted 2PC
     // -> unplug Vol 2 -> startup deferral -> Vol 1 independent delete -> 5-layer GC -> replug -> prioritized recovery
@@ -725,14 +687,6 @@ describe.sequential('Wave 6 PR #6B: per-volume scan, safety gates, watcher shiel
     );
     expect(mediaTrashRes.status).toBe(503);
     expect(mediaTrashRes.body).toMatchObject({ code: 'VOLUME_OFFLINE' });
-
-    // 5) LocalSourceReuseService preserves already-accepted automatic fulfillment on offline Vol 2 (NEVER turns 'stale'!)
-    const offlineReuse = reuseSvc.evaluate(creatorV2Id, 'col-v2-1', [{ sourceOrder: 'NO.001', label: 'WorkKeep' }]);
-    expect(offlineReuse[0]).toMatchObject({ status: 'existing', satisfied: true });
-    reuseSvc.accept(sourceWorkId, offlineReuse[0]!);
-    expect(
-      env.conn.prepare('SELECT state FROM archive_catalog_local_fulfillments WHERE source_work_id = ?').get(sourceWorkId)
-    ).toEqual({ state: 'active' });
 
     // 6) With retained catalog/removal identities present, rebuildLibraryIndex still protects retained identities (400),
     //    while libraries without retained identities fail closed 503 REBUILD_REQUIRES_ALL_ENABLED_VOLUMES_ONLINE (verified in MV-05).

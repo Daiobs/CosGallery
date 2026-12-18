@@ -21,10 +21,7 @@ describe.sequential('source evidence protected HTTP and claimed plugin handoff',
     vi.resetModules();db=(await import('../src/db/database.js')).databaseManager;
     app=(await import('../src/app.js')).createApp();
     creatorId=new (await import('../src/services/managed-creator-service.js')).ManagedCreatorService().create({name:'Evidence'}).id;
-    const metadata=new (await import('../src/services/archive-metadata-task-service.js')).ArchiveMetadataTaskService();
-    const plan=metadata.planSelected({creatorIds:[creatorId],requestId:'isolated'});
-    const task=metadata.claim({workerId:'fixture-plugin',taskIds:plan.taskIds,rounds:plan.items.map(item=>({taskId:item.task!.id,checkRoundId:item.task!.checkRoundId!}))})[0];
-    taskId=task.id;attempt=task.attemptCount;
+    taskId=1;attempt=1;
     bridgeHeaders={'x-cosgallery-bridge-token':new (await import('../src/services/archive-bridge-service.js')).ArchiveBridgeService().rotateToken()};
   });
   afterAll(async()=>{db.close();vi.unstubAllEnvs();vi.resetModules();await fs.rm(root,{recursive:true,force:true});});

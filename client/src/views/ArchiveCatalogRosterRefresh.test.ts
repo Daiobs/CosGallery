@@ -12,19 +12,9 @@ import { editingState } from '../components/creator-panel-test-fixtures';
 
 vi.mock('../api/local-admission', () => ({ fetchAdmissionBatches: vi.fn(async () => ({ items: [], total: 0, page: 1, pageSize: 20, hasMore: false })) }));
 
-vi.mock('../components/FirstCollectionSelector.vue', () => ({ default: { template: '<div />' } }));
-vi.mock('../components/Stage2CreatorQueue.vue', () => ({ default: { template: '<div />', methods: { refresh: async () => {} } } }));
-vi.mock('../api/creator-sync', () => ({ fetchMetadataCreators: vi.fn(async () => ({
-  items: [], total: 0, page: 1, limit: 20, hasMore: false,
-  summary: { sourceCreators: 0, sourceCollections: 0, taskTotal: 0, tasks: {} }
-})) }));
 vi.mock('../api/gallery', async (original) => ({ ...await original<typeof gallery>(),
-  fetchArchiveCatalog: vi.fn(), fetchArchiveCatalogCreator: vi.fn(), runLocalIngestBatch: vi.fn(),
-  fetchArchiveBridgeStatus: vi.fn(async () => ({ configured: true })),
-  fetchLocalIngestOperation: vi.fn(async () => ({ state: 'idle', kind: null, run: null, lastCompleted: null })),
-  fetchLocalIngestJobs: vi.fn(async () => ({ summary: {}, creators: [], items: [], total: 0, page: 1, limit: 20 })),
-  fetchLocalIngestSettings: vi.fn(async () => ({ allowlist: ['Alpha'], archivePasswordConfigured: true })),
-  planArchiveDownloadTasks: vi.fn(), scanLocalIngestInbox: vi.fn()
+  fetchArchiveCatalog: vi.fn(), fetchArchiveCatalogCreator: vi.fn(),
+  fetchArchiveBridgeStatus: vi.fn(async () => ({ configured: true }))
 }));
 vi.mock('../api/managed-creators', async (original) => ({ ...await original<typeof managed>(),
   fetchIngestDestination: vi.fn(async () => ({ preferredLocalCreatorFolderId: null, candidates: [] })),
@@ -100,9 +90,4 @@ it('refreshes the real roster from changed backend facts while retaining its pag
   expect(managed.updateManagedCreator).not.toHaveBeenCalled();
   expect(managed.saveManagedCreatorProfile).not.toHaveBeenCalled();
   expect(managed.saveManagedCreatorDirectories).not.toHaveBeenCalled();
-  expect(gallery.scanLocalIngestInbox).not.toHaveBeenCalled();
-  expect(gallery.planArchiveDownloadTasks).not.toHaveBeenCalled();
-  expect(gallery.runLocalIngestBatch).not.toHaveBeenCalled();
-  expect(gallery.fetchLocalIngestJobs).not.toHaveBeenCalled();
-  expect(gallery.fetchLocalIngestOperation).not.toHaveBeenCalled();
 });

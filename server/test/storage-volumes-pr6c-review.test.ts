@@ -136,7 +136,6 @@ describe.sequential('Wave 6 PR #23 Independent Deep Review Remediation (C6-01 ..
     const { createApp } = await import('../src/app.js');
     const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
     const { LocalFolderAdmissionService } = await import('../src/services/local-folder-admission-service.js');
-    const { ArchiveDownloadTaskService } = await import('../src/services/archive-download-task-service.js');
     const { creatorVolumeRebindService } = await import('../src/services/creator-volume-rebind-service.js');
     const {
       preflightVolumeRebind,
@@ -178,7 +177,6 @@ describe.sequential('Wave 6 PR #23 Independent Deep Review Remediation (C6-01 ..
       scannerService,
       ManagedCreatorService,
       LocalFolderAdmissionService,
-      ArchiveDownloadTaskService,
       creatorVolumeRebindService,
       preflightVolumeRebind,
       commitVolumeRebind,
@@ -682,122 +680,6 @@ describe.sequential('Wave 6 PR #23 Independent Deep Review Remediation (C6-01 ..
     expect(cleanPre.canCommit).toBe(true);
     const committed = await env.commitVolumeRebind({ volumeId: 1, newRootPath: vol1Moved, planDigest: cleanPre.planDigest }, env.db);
     expect(committed.ok).toBe(true);
-  });
-
-  it('C6-05: Download Task claim() succeeds on online writable volume (positive control) and blocks disabled, read_only_archive, offline_preserved, and identity_mismatch_blocked across both auto-claim and seedTaskId', async () => {
-    const env = await initIsolatedEnv({ DERIVATIVE_MODE: 'eager' });
-    await writeJpeg(env.dirs.VOL2_ROOT, 'DlCreator/Set01/d1.jpg', tinyJpegA);
-    const vol2Id = await addSecondaryVolume(env);
-    await env.scannerService.scanAllAndRefreshCatalog('manual', { repairUnchangedDerivatives: false });
-
-    const nowIso = new Date().toISOString();
-    const creatorId = new env.ManagedCreatorService(env.db, env.dirs.GALLERY_ROOT).create({
-      name: 'DlCreator',
-      rating: 'R15',
-      preference: 'liked'
-    }).id;
-    env.db
-      .prepare(
-        `INSERT INTO archive_catalog_local_creator_folders
-           (creator_id, root_path, relative_path, absolute_path, folder_name, match_status, match_method, is_active, volume_id, scanned_at, created_at, updated_at)
-         VALUES (?, ?, 'DlCreator', ?, 'DlCreator', 'matched', 'manual', 1, ?, ?, ?, ?)
-         ON CONFLICT DO NOTHING`
-      )
-      .run(creatorId, env.dirs.VOL2_ROOT, path.join(env.dirs.VOL2_ROOT, 'DlCreator'), vol2Id, nowIso, nowIso, nowIso);
-    env.db
-      .prepare(
-        `UPDATE archive_catalog_local_creator_folders
-         SET creator_id = ?, volume_id = ?, is_active = 1
-         WHERE relative_path = 'DlCreator'`
-      )
-      .run(creatorId, vol2Id);
-
-    const colId = Number(
-      env.db
-        .prepare(
-          `INSERT INTO archive_catalog_collections (creator_id, source, source_collection_id, title, observed_at, created_at, updated_at)
-           VALUES (?, 'synthetic', 'c605-col', 'Col', ?, ?, ?)`
-        )
-        .run(creatorId, nowIso, nowIso, nowIso).lastInsertRowid
-    );
-    const workId = Number(
-      env.db
-        .prepare(`INSERT INTO archive_catalog_works (creator_id, display_title, created_at, updated_at) VALUES (?, 'Remote Work', ?, ?)`)
-        .run(creatorId, nowIso, nowIso).lastInsertRowid
-    );
-    const srcWorkId = Number(
-      env.db
-        .prepare(
-          `INSERT INTO archive_catalog_source_works (work_id, collection_id, source, source_work_id, source_order, source_title, is_active, first_seen_at, last_seen_at)
-           VALUES (?, ?, 'synthetic', 'c605-sw', 1, 'Remote Work', 1, ?, ?)`
-        )
-        .run(workId, colId, nowIso, nowIso).lastInsertRowid
-    );
-    const taskId = Number(
-      env.db
-        .prepare(
-          `INSERT INTO archive_catalog_download_tasks (source_work_id, provider, target_root, target_relative_directory, target_filename, status, created_at, updated_at)
-           VALUES (?, 'baidu', ?, 'DlCreator', '001.zip', 'pending', ?, ?)`
-        )
-        .run(srcWorkId, env.dirs.INBOX_PRIMARY, nowIso, nowIso).lastInsertRowid
-    );
-    env.db
-      .prepare(
-        `INSERT INTO archive_catalog_deliveries
-           (collection_id, provider, delivery_key, delivery_type, status, source_folder_name, destination_path, first_seen_at, last_seen_at)
-         VALUES (?, 'baidu', 'c605-del', 'owned-folder', 'saved', 'DlCreator', '/cos/DlCreator', ?, ?)`
-      )
-      .run(colId, nowIso, nowIso);
-
-    const downloadService = new env.ArchiveDownloadTaskService(env.db);
-    const resetPending = () => {
-      env.db
-        .prepare("UPDATE archive_catalog_download_tasks SET status = 'pending', claimed_by = NULL, claimed_at = NULL WHERE id = ?")
-        .run(taskId);
-    };
-    const assertBlocked = () => {
-      resetPending();
-      expect(downloadService.claim({ workerId: 'w-auto', limit: 5 })).toHaveLength(0);
-      expect(() => downloadService.claim({ workerId: 'w-seed', seedTaskId: taskId, limit: 5 })).toThrow(/不能领取下载任务/);
-    };
-
-    // Positive controls FIRST: online + writable MUST claim via both auto-claim and seedTaskId!
-    const autoPos = downloadService.claim({ workerId: 'w-pos-auto', limit: 5 });
-    expect(autoPos.map((t) => t.id)).toEqual([taskId]);
-    resetPending();
-    const seedPos = downloadService.claim({ workerId: 'w-pos-seed', seedTaskId: taskId, limit: 5 });
-    expect(seedPos.map((t) => t.id)).toEqual([taskId]);
-
-    // Negative 1: disabled (is_enabled = 0)
-    await requestTestApp(env.app, 'PATCH', `/api/admin/storage/volumes/${vol2Id}`, adminHeaders, { isEnabled: false });
-    assertBlocked();
-    await requestTestApp(env.app, 'PATCH', `/api/admin/storage/volumes/${vol2Id}`, adminHeaders, { isEnabled: true });
-
-    // Negative 2: read_only_archive
-    await requestTestApp(env.app, 'PATCH', `/api/admin/storage/volumes/${vol2Id}`, adminHeaders, { accessMode: 'read_only_archive' });
-    assertBlocked();
-    await requestTestApp(env.app, 'PATCH', `/api/admin/storage/volumes/${vol2Id}`, adminHeaders, { accessMode: 'read_write' });
-
-    // Negative 3: offline_preserved (unplug Vol 2)
-    const unpluggedVol2 = path.join(root, 'vol-2-unplugged');
-    await fs.rename(env.dirs.VOL2_ROOT, unpluggedVol2);
-    env.volumeRegistryService.invalidateCache();
-    assertBlocked();
-
-    // Negative 4: identity_mismatch_blocked (wrong/foreign disk mounted at Vol 2 path)
-    await fs.mkdir(env.dirs.VOL2_ROOT, { recursive: true });
-    await fs.writeFile(
-      path.join(env.dirs.VOL2_ROOT, '.cosgallery-library-identity.json'),
-      JSON.stringify({
-        version: 2,
-        libraryId: 'foreign-library-id-00000000',
-        volumeUuid: 'foreign-volume-uuid-00000000',
-        createdAt: nowIso
-      }),
-      'utf8'
-    );
-    env.volumeRegistryService.invalidateCache();
-    assertBlocked();
   });
 
   it('C6-06: createVolume compensates and deletes newly inserted row + restores default target when identity-file write fails, allowing clean retry', async () => {

@@ -94,7 +94,7 @@ export default defineConfig(async ({ command, mode }) => {
   const isVitestUnitRun = isVitest && mode === 'test';
   const resolvedDevClientPort = command === 'serve' && !isVitest ? await resolveDevClientPort(devClientPort, devHost) : devClientPort;
   const nodeEnvironmentTestGlobs = [
-    'src/api/{companion-grants,creator-sync,first-collection,http,local-admission,managed-creators,source-evidence}.test.ts',
+    'src/api/{companion-grants,http,local-admission,managed-creators,source-evidence}.test.ts',
     'src/stores/{auth,feed,folders,folder-stories,moments,moments-initialization,places,reels,trash,viewer}.test.ts',
     'src/utils/{admission-repreview,admission-triage,caption,cos-gallery-titles,folder-titles,justified-grid,library-navigation,scan-progress,system-health-display,video-mute}.test.ts'
   ];

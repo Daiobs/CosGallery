@@ -7,7 +7,7 @@ const chineseMessageStart = /^\s*[“「（【]?\s*[\u3400-\u9fff]/;
 const reviewPhases: Record<string, string> = {
   inspecting: '正在检查本项文件', ready: '审核预览已就绪，尚未执行', submitted: '已提交，等待处理',
   resuming: '正在恢复原审核', verifying: '正在核对文件与原审核记录', preserving_files: '正在按确认选择保留或移出文件',
-  resuming_original_job: '正在继续原入库任务', resuming_original_plan: '正在继续原入库计划',
+  resuming_original_plan: '正在继续原入库计划',
   completed: '本项审核处理已完成', interrupted: '处理已中断，原范围保留', failed: '处理失败，原现场保留'
 };
 

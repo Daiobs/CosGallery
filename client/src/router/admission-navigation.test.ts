@@ -71,6 +71,23 @@ describe('creator admission routing compatibility', () => {
     expect(router.currentRoute.value.path).toBe('/creator-admission/radar');
     expect(router.currentRoute.value.query).toEqual({});
     expect(router.currentRoute.value.hash).toBe('');
+    // Duplicate array query params containing retired stage3 or Costuan workspaces must degrade safely to upstream-radar
+    for (const duplicateUrl of [
+      '/local-review?kind=admission&kind=stage3&planId=p1&itemKey=k1&creatorId=17#frag',
+      '/local-review?kind=stage3&kind=admission&planId=p1&itemKey=k1&creatorId=17',
+      '/creator-admission?kind=admission&kind=stage3&planId=p1&creatorId=17#frag',
+      '/creator-admission?workspace=ingest&workspace=other&creatorId=17',
+      '/archive-catalog?workspace=other&workspace=source&creatorId=17#tab'
+    ]) {
+      await router.push(duplicateUrl);
+      expect(router.currentRoute.value.name, duplicateUrl).toBe('upstream-radar');
+      expect(router.currentRoute.value.path, duplicateUrl).toBe('/creator-admission/radar');
+      expect(router.currentRoute.value.query, duplicateUrl).toEqual({});
+      expect(router.currentRoute.value.hash, duplicateUrl).toBe('');
+    }
+    // Repeated planId array must not match local-review (aligns with LocalReviewView exact single-string target check)
+    await router.push('/creator-admission?kind=admission&planId=p1&planId=p2');
+    expect(router.currentRoute.value.name).toBe('upstream-radar');
     await router.push('/creator-admission/staging');
     expect(router.currentRoute.value.name).toBe('upstream-staging');
     expect(router.currentRoute.value.meta.admission).toBe(true);

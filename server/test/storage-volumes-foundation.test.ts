@@ -1373,7 +1373,6 @@ describe.sequential('Wave 6 PR #6A: StorageVolume foundation, 000034 migration &
     const { permanentDeletionService } = await import('../src/services/permanent-deletion-service.js');
     const { WorkRemovalService } = await import('../src/services/work-removal-service.js');
     const { LocalFolderAdmissionService } = await import('../src/services/local-folder-admission-service.js');
-    const { LocalIngestService } = await import('../src/services/local-ingest-service.js');
     const { ArchiveCatalogService } = await import('../src/services/archive-catalog-service.js');
 
     const vol2Root = path.join(root, 'vol-2-gov3');
@@ -1441,13 +1440,11 @@ describe.sequential('Wave 6 PR #6A: StorageVolume foundation, 000034 migration &
     const preview = await workRemoval.preview(workId, 'trash');
     expect(preview.work.id).toBe(workId);
 
-    // 2. PR #6C unlocks multi-volume local folder admission & local ingest (no longer fenced with MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A).
+    // 2. PR #6C unlocks multi-volume local folder admission (no longer fenced with MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A).
     const admission = new LocalFolderAdmissionService(conn, env.dirs.GALLERY_ROOT);
     await expect(
       admission.preview({ creatorId, inputRoot: path.join(root, 'fake-waiting'), directories: ['Work02'] })
     ).rejects.not.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
-    const ingest = new LocalIngestService(conn);
-    await expect(ingest.scanInbox()).rejects.not.toMatchObject({ code: 'MULTI_VOLUME_OPERATION_UNSUPPORTED_IN_6A' });
 
     // 3. Seed two Vol 2 removal_operations ('executing' and 'committed'), then unplug Vol 2:
     //    deletion/work-removal fail closed with 503 VOLUME_OFFLINE (never 500)

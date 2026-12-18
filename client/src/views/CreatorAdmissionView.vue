@@ -78,7 +78,7 @@ import {
   UPSTREAM_RADAR_UPDATED_EVENT,
   updateSharedAdmissionPipelineState
 } from '../utils/admission-pipeline-events';
-import { admissionModule } from '../utils/creator-admission-navigation';
+import { admissionModule, isExactSingleQueryToken } from '../utils/creator-admission-navigation';
 
 const route = useRoute();
 const module = computed(() => admissionModule(route));
@@ -165,8 +165,13 @@ onUnmounted(() => {
 watch(() => route.fullPath, () => {
   if (!route.matched.some(record => record.name === 'creator-admission')) return;
   if (module.value === 'local') {
-    const rawKind = Array.isArray(route.query.kind) ? route.query.kind[0] : route.query.kind;
-    if (route.name === 'local-review' && rawKind !== 'admission') return;
+    if (
+      route.name === 'local-review' &&
+      (!isExactSingleQueryToken(route.query.kind, 'admission') ||
+        (route.query.planId !== undefined && typeof route.query.planId !== 'string'))
+    ) {
+      return;
+    }
     localLocation.value = route.fullPath;
   }
   else if (module.value === 'radar') radarLocation.value = route.fullPath;

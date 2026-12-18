@@ -69,13 +69,15 @@ Use locked dependencies, Node24, production builds and one consistent database
 copy. Never point the benchmark at production4141 or a production data/cache root.
 Private copied databases, endpoint bodies and manifests remain Git-ignored.
 
-- `scripts/perf/catalog-read-benchmark.mjs`: launches the actual built server
+> Note (Phase 2B retirement): `scripts/perf/catalog-read-benchmark.mjs` and `scripts/perf/catalog-browser.mjs` targeted the retired `/creator-sync/*` and `/api/admin/local-ingest/*` endpoints and were removed after Phase 2A/2B retirement. The measurements below remain preserved as historical records for the baseline commit noted in Results.
+
+- `scripts/perf/catalog-read-benchmark.mjs` (retired in Phase 2B): launches the actual built server
   entry in a marked isolated fixture; one warmup and three fresh-process starts,
   then bounded GET reads. Stops only its own child process. Set `PERF_CREATOR_ID`
   for the fixture's task-page sample. Send `stop` on stdin after browser checks.
 - `scripts/perf/startup-check-probe.mjs`: optional preload measurement of the
   original SQLite FK/integrity calls; it executes, rather than mocks, each call.
-- `scripts/perf/catalog-browser.mjs`: GET-only isolated browser requests and
+- `scripts/perf/catalog-browser.mjs` (retired in Phase 2B): GET-only isolated browser requests and
   four-workspace read interactions; baseline slow combination only once, after
   warmup plus three measured loads. DOM readiness is not reported as FCP.
 

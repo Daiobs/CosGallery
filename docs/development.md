@@ -44,7 +44,7 @@ Verify 也在 Node 24 执行一次文档构建；它不会部署文档。每个�
 | `pnpm migrate` | 单独应用待执行迁移；会改变所配置数据库，不是只读诊断。 |
 | `pnpm rescan` | 显式图库重扫，会更新索引/派生数据，不是健康检查。 |
 
-维护 CLI 仍存在，例如 `pnpm --dir server local-folder-admission --help`、`pnpm --dir server local-ingest --help`。它们与网页复用服务，但**普通网页入库不要求调用 CLI**；不能把从别处复制来的 scope、plan 或 JSON 当作当前范围的授权。
+维护 CLI 仍存在，例如 `pnpm --dir server local-folder-admission --help`。它与网页复用服务，但**普通网页入库不要求调用 CLI**；不能把从别处复制来的 scope、plan 或 JSON 当作当前范围的授权。
 
 根目录命令请从 `pnpm run <script>`（或表中的 pnpm 简写）执行。工作区转发器使用调用方的 `npm_execpath`，并沿用当前 Node 执行包管理器；不要脱离包管理器上下文直接运行该内部脚本。此方式避免 Windows `node --run` 在含中文的工作目录中查找 `package.json` 失败。启动 pnpm 前应确认当前终端 `node --version` 符合项目支持范围；仅用绝对 Node 路径启动 pnpm，并不会自动替换终端 PATH 中另一个旧 Node。转发器仅给子进程前置当前 Node 目录，不修改系统 PATH。退出码与终止信号继续向上传递。
 
@@ -75,7 +75,7 @@ pnpm test:client -- src/components/GalleryStatistics.test.ts -t "real empty gall
 | `pnpm test:workspace-runner` | 工作区命令参数、Node/包管理器上下文及退出行为，以及测试入口的文件选择和无匹配失败回归。 |
 | `pnpm test:dev-security` | 合成环境中的 Vite 文件访问、HMR 和代理边界；不是浏览器端到端测试。 |
 
-客户端常规测试使用 jsdom；Verify 的独立 Chromium smoke 只覆盖合成目录编辑/分享、博主搜索及偏好筛选，不代表所有浏览器场景通过。它禁用 service worker，拦截外域、API 与 WebSocket，Vite 热更新尝试被拦截；不连接应用服务或真实浏览器配置。Windows 独立任务只验证工作区命令和合成发布工具，不是全量 Windows 矩阵。其他 `client/test/*-browser.mjs`、`server/test/fixtures/*-browser.cjs` 和 `scripts/perf/*-browser.mjs` 仍需另行准备隔离环境并显式运行，不包含在常规 `pnpm test` 或这一 smoke 中。旧 `client/test/catalog-browser.mjs` 在本轮首次重跑时失败：它使用已过期的 `/catalog` 测试路由和表格结构，后续 Stage 1/3 页面也已迁移；这些旧断言保留，未计为通过或由新 smoke 覆盖。平台或能力条件造成的 skip、`-t` 过滤掉的测试，以及根本没有执行的独立专项，应分别记录原因和范围，不合并成“全部通过”。
+客户端常规测试使用 jsdom；Verify 的独立 Chromium smoke 只覆盖合成目录编辑/分享、博主搜索及偏好筛选，不代表所有浏览器场景通过。它禁用 service worker，拦截外域、API 与 WebSocket，Vite 热更新尝试被拦截；不连接应用服务或真实浏览器配置。Windows 独立任务只验证工作区命令、合成发布工具与 Windows 核心安全回归。其他手工 `scripts/perf/*-browser.mjs` 仍需另行准备隔离环境并显式运行，不包含在常规 `pnpm test` 或这一 smoke 中。平台或能力条件造成的 skip、`-t` 过滤掉的测试，以及根本没有执行的独立专项，应分别记录原因和范围，不合并成“全部通过”。
 
 ## 开发端口与隔离
 
@@ -85,13 +85,13 @@ Vite 开发前端及静态预览默认监听 `127.0.0.1`，可通过 `DEV_CLIENT
 
 端口分开**不代表数据已经隔离**。独立工作树/进程还必须有自己的数据库、图库、等待区、处理中目录、缩略图、预览目录及明确的 `BACKUP_ROOT`。不要让测试脚本、CLI 或第二个 Worker 指向真实实例的数据。特别检查从 `.env.example` 复制的显式路径值，避免只改 `DATA_ROOT` 却仍复用旧路径。服务端的 `APP_ENV_FILE` 不会自动切换客户端 Vite 的环境文件，两个工作区的有效配置分别核对。
 
-服务端 Vitest 配置及 `roster-first-runtime.mjs`、`unified-creator-sync-runtime.mjs` 两个可选端到端运行入口共用 `scripts/test-environment.mjs`：在导入应用模块前，将数据目录及其别名、数据库、图库、缩略图、预览、恢复点、环境文件和运行配置文件显式指向各自的夹具根目录，覆盖从 IDE 或终端继承的对应路径；同时关闭自动备份和入库启动补偿扫描，并清空继承的解压密码。测试仍可显式设置自己的合成夹具，其他手工脚本和客户端 Vite 不因此自动获得隔离。环境隔离回归位于 `server/test/test-environment.test.ts`，包含在常规 `pnpm test:server` 中。
+服务端 Vitest 配置复用 `scripts/test-environment.mjs`：在导入应用模块前，将数据目录及其别名、数据库、图库、缩略图、预览、恢复点、环境文件和运行配置文件显式指向各自的夹具根目录，覆盖从 IDE 或终端继承的对应路径；同时关闭自动备份和入库启动补偿扫描，并清空继承的解压密码。测试仍可显式设置自己的合成夹具，其他手工脚本和客户端 Vite 不因此自动获得隔离。环境隔离回归位于 `server/test/test-environment.test.ts`，包含在常规 `pnpm test:server` 中。
 
 ## 正常启动链路
 
 服务端 `dev` 脚本先用 tsx 执行迁移，再由 tsx watch 启动源码入口；`start` 先执行编译迁移脚本再运行 `dist/index.js`。数据库连接初始化也调用迁移检查并完成必要校验。两进程脚本与直接编译入口的耗时不能混为同一种样本，见[启动配置说明](/configuration)。
 
-服务本体在监听前处理必要恢复与图库启动判定，监听后处理 Stage3 中断状态恢复/可选补偿扫描，随后启动资源目录 Worker。完整校验中的结构、关系、外键、integrity 不能用此前另一进程的“已通过”替代；升级需要的变更后检查也不能被变更前检查代替。
+服务本体在监听前完成必要恢复（含永久删除恢复、扫描中断恢复与多源解包中断状态恢复）及图库启动判定；监听后启动自动恢复点调度、上游追更雷达调度与资源目录 Worker。完整校验中的结构、关系、外键、integrity 不能用此前另一进程的“已通过”替代；升级需要的变更后检查也不能被变更前检查代替。
 
 资源目录是可重建读取模型，不是第二套作品主数据。其 Worker 读取数据库事实并发布完整代次；普通目录读取不应重新扫描全库媒体。相关实现见[读取模型说明](/resource-catalog-read-model-performance)和[失效范围](/resource-catalog-invalidation)。
 

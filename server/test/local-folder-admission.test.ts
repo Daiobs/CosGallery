@@ -314,15 +314,20 @@ describe.sequential('actual local directory admission and recovery',()=>{
   const result=spawnSync(process.execPath,['--input-type=module','-e',`import {DatabaseSync} from 'node:sqlite';const d=new DatabaseSync(process.argv[1],{readOnly:true});console.log(JSON.stringify(d.prepare('SELECT id,work_id FROM archive_catalog_local_works ORDER BY id').all()));d.close();`,path.join(root,'db','gallery.sqlite')],{encoding:'utf8'});
   expect(result.status,result.stderr).toBe(0);expect(JSON.parse(result.stdout)).toEqual(before);
  });
- it('keeps source-first explicit foreign numbering through actual scan, source refresh and a new-process scan',async()=>{
-  const {ArchiveCatalogService}=await import('../src/services/archive-catalog-service.js');
-  const catalog=new ArchiveCatalogService(manager.connection);
-  const record=(label:string)=>({creatorName:'Synthetic Creator',costuan:{postId:'synthetic-source',title:'Synthetic collection',works:[{order:30,sourceOrder:'NO.030',label}]}});
-  catalog.importCostuanRecord(record('Nurse'));
-  const source=manager.connection.prepare('SELECT id,work_id FROM archive_catalog_source_works').get() as {id:number;work_id:number};
+ it('keeps source-first explicit foreign numbering through actual scan and a new-process scan',async()=>{
+  const now='2026-09-01T00:00:00.000Z';
+  const colId=Number(manager.connection.prepare(
+    "INSERT INTO archive_catalog_collections(creator_id,source,source_collection_id,title,observed_at,is_active,created_at,updated_at) VALUES(?,'costuan','synthetic-source','Synthetic collection',?,1,?,?)"
+  ).run(creator,now,now,now).lastInsertRowid);
+  const workId=Number(manager.connection.prepare(
+    'INSERT INTO archive_catalog_works(creator_id,display_title,created_at,updated_at) VALUES(?,?,?,?)'
+  ).run(creator,'Nurse',now,now).lastInsertRowid);
+  const sourceId=Number(manager.connection.prepare(
+    "INSERT INTO archive_catalog_source_works(work_id,collection_id,source,source_work_id,source_order,source_order_label,source_title,raw_title,is_active,first_seen_at,last_seen_at) VALUES(?,?,'costuan','NO.030',30,'NO.030','Nurse','Synthetic Creator NO.030 Nurse',1,?,?)"
+  ).run(workId,colId,now,now).lastInsertRowid);
+  const source={id:sourceId,work_id:workId};
   const p=await plan('NO.032 Nurse');p.items[0].identity={kind:'existing',sourceWorkId:source.id} as any;p.items[0].displayTitle='Nurse';
   const admitted=await service.apply(p);expect(admitted.items[0].work_id).toBe(source.work_id);
-  catalog.importCostuanRecord(record('External retitled Nurse'));
   expect(manager.connection.prepare('SELECT display_title FROM archive_catalog_works WHERE id=?').get(source.work_id)?.display_title).toBe('Nurse');
   const before=manager.connection.prepare('SELECT id,work_id,post_id FROM archive_catalog_local_works ORDER BY id').all();manager.close();
   const result=spawnSync(process.execPath,['--import','./node_modules/tsx/dist/loader.mjs','test/fixtures/local-admission-restart.ts',String(creator),'Synthetic Creator',p.items[0].sourceRelativePath],{encoding:'utf8',env:process.env,cwd:fileURLToPath(new URL('../',import.meta.url))});
@@ -345,8 +350,16 @@ describe.sequential('actual local directory admission and recovery',()=>{
  it('refuses active acquisition at registration and again at resume without clearing claim history',async()=>{
   const {ManagedCreatorService}=await import('../src/services/managed-creator-service.js');
   const other=new ManagedCreatorService(manager.connection,gallery).create({name:'Recovery Claim Owner',rating:'R15',preference:'liked'});
-  const {ArchiveCatalogService}=await import('../src/services/archive-catalog-service.js');
-  new ArchiveCatalogService(manager.connection).importCostuanRecord({creatorName:'Recovery Claim Owner',costuan:{postId:'recovery-claim-source',title:'Synthetic collection',works:[{order:1,sourceOrder:'NO.001',label:'Claim Theme'}]}});
+  const now='2026-09-01T00:00:00.000Z';
+  const colId=Number(manager.connection.prepare(
+    "INSERT INTO archive_catalog_collections(creator_id,source,source_collection_id,title,observed_at,is_active,created_at,updated_at) VALUES(?,'costuan','recovery-claim-source','Synthetic collection',?,1,?,?)"
+  ).run(other.id,now,now,now).lastInsertRowid);
+  const claimWorkId=Number(manager.connection.prepare(
+    'INSERT INTO archive_catalog_works(creator_id,display_title,created_at,updated_at) VALUES(?,?,?,?)'
+  ).run(other.id,'Claim Theme',now,now).lastInsertRowid);
+  manager.connection.prepare(
+    "INSERT INTO archive_catalog_source_works(work_id,collection_id,source,source_work_id,source_order,source_order_label,source_title,raw_title,is_active,first_seen_at,last_seen_at) VALUES(?,?,'costuan','NO.001',1,'NO.001','Claim Theme','Recovery Claim Owner NO.001 Claim Theme',1,?,?)"
+  ).run(claimWorkId,colId,now,now);
   const source=manager.connection.prepare('SELECT s.id FROM archive_catalog_source_works s JOIN archive_catalog_collections c ON c.id=s.collection_id WHERE c.creator_id=?').get(other.id)!;
   const name='Claim Theme';const dir=await make(name);await fs.writeFile(path.join(dir,'bad.jpg'),'');
   const preview=await service.preview({creatorId:other.id,inputRoot:input,directories:[name]});const p={...preview,confirmed:true,items:preview.items.map(i=>({...i,reason:'Explicit source mapping',displayTitle:'Claim Theme',identity:{kind:'existing',sourceWorkId:Number(source.id)}}))};

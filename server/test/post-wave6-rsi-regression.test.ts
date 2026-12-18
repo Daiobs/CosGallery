@@ -112,7 +112,6 @@ describe.sequential('Post-Wave 6 Cross-PR RSI Regression & Concurrency Suite (R2
     const { volumeManagementService } = await import('../src/services/volume-management-service.js');
     const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
     const { LocalAdmissionWebService } = await import('../src/services/local-admission-web-service.js');
-    const { LocalSourceReuseService } = await import('../src/services/local-source-reuse-service.js');
     const { MediaTrashService } = await import('../src/services/media-trash-service.js');
     const { scannerService } = await import('../src/services/scanner-service.js');
     const { permanentDeletionService } = await import('../src/services/permanent-deletion-service.js');
@@ -140,7 +139,6 @@ describe.sequential('Post-Wave 6 Cross-PR RSI Regression & Concurrency Suite (R2
       volumeManagementService,
       ManagedCreatorService,
       LocalAdmissionWebService,
-      LocalSourceReuseService,
       MediaTrashService,
       scannerService,
       permanentDeletionService
@@ -702,7 +700,12 @@ describe.sequential('Post-Wave 6 Cross-PR RSI Regression & Concurrency Suite (R2
 
     it('keeps migration 000036 materialized source-reuse triggers resilient to malformed JSON and fully reversible (down -> up)', async () => {
       const env = await initIsolatedEnv();
-      const { readSourceReuse } = await import('../src/routes/source-reuse-read.js');
+      const queryMaterializedReuse = () =>
+        env.db
+          .prepare(
+            "SELECT json_extract(entry_json, '$.sourceOrder') AS source_order FROM archive_catalog_source_reuse_entries ORDER BY entry_index ASC"
+          )
+          .all() as Array<{ source_order: string }>;
       const creator = new env.ManagedCreatorService(env.db, env.dirs.GALLERY_ROOT).create({
         name: 'JsonResilienceCreator',
         rating: 'R15',
@@ -754,9 +757,8 @@ describe.sequential('Post-Wave 6 Cross-PR RSI Regression & Concurrency Suite (R2
 
       // Update malformed JSON -> valid -> malformed -> delete
       env.db.prepare('UPDATE archive_catalog_collections SET metadata_json = ? WHERE id = ?').run('{still-broken', c2);
-      const page = readSourceReuse(env.db, 1, 20);
-      expect(page.total).toBe(2);
-      expect(page.items.map((item) => item.sourceOrder)).toEqual(['001', '003']);
+      const initialRows = queryMaterializedReuse();
+      expect(initialRows.map((row) => row.source_order)).toEqual(['001', '003']);
 
       // 2. Verify migration 000036 down -> up reversibility + backfill parity
       const sqlFile = path.resolve(
@@ -769,18 +771,19 @@ describe.sequential('Post-Wave 6 Cross-PR RSI Regression & Concurrency Suite (R2
       expect(downPart).toBeTruthy();
 
       env.db.exec(downPart!);
-      // Fallback path (without materialized table) must return IDENTICAL output!
-      const fallbackPage = readSourceReuse(env.db, 1, 20);
-      expect(fallbackPage).toEqual(page);
+      expect(
+        env.db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='archive_catalog_source_reuse_entries'")
+          .get()
+      ).toBeUndefined();
 
       // Re-apply up migration (backfill must handle malformed JSON safely & match exact rows)
       env.db.exec(upPart!.replace('-- migrate:up', ''));
-      const rebuiltPage = readSourceReuse(env.db, 1, 20);
-      expect(rebuiltPage).toEqual(page);
+      expect(queryMaterializedReuse()).toEqual(initialRows);
 
       // Delete collection cascades via trigger
       env.db.prepare('DELETE FROM archive_catalog_collections WHERE id = ?').run(c1);
-      expect(readSourceReuse(env.db, 1, 20).total).toBe(0);
+      expect(queryMaterializedReuse()).toEqual([]);
     }, 30_000);
   });
 });

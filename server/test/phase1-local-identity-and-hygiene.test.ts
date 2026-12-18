@@ -746,14 +746,30 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
       seedVolume(db, 1, root, 'primary');
       seedCreator(db, 1, 'Alpha');
       const catalog = new ArchiveCatalogService(db);
-      catalog.importCostuanRecord({
-        creatorName: 'Alpha',
-        costuan: {
-          postId: 'col-regen',
-          title: 'Alpha Col',
-          works: [{ order: 50, sourceOrder: 'NO.050', label: 'Summer' }]
-        }
-      });
+      const now = '2026-09-01T00:00:00.000Z';
+      const colId = Number(
+        db
+          .prepare(
+            `INSERT INTO archive_catalog_collections (
+               creator_id, source, source_collection_id, title, observed_at, is_active, created_at, updated_at
+             ) VALUES (1, 'costuan', 'col-regen', 'Alpha Col', ?, 1, ?, ?)`
+          )
+          .run(now, now, now).lastInsertRowid
+      );
+      const regenWorkId = Number(
+        db
+          .prepare(
+            `INSERT INTO archive_catalog_works (creator_id, display_title, created_at, updated_at)
+             VALUES (1, 'Summer', ?, ?)`
+          )
+          .run(now, now).lastInsertRowid
+      );
+      db.prepare(
+        `INSERT INTO archive_catalog_source_works (
+           work_id, collection_id, source, source_work_id, source_order, source_order_label,
+           source_title, raw_title, is_active, first_seen_at, last_seen_at
+         ) VALUES (?, ?, 'costuan', 'NO.050', 50, 'NO.050', 'Summer', 'Alpha NO.050 Summer', 1, ?, ?)`
+      ).run(regenWorkId, colId, now, now);
 
       // 1. Before gallery Post exists -> matched safely with post_id=NULL (fail-closed, never fabricates post_id)
       await catalog.reconcileLocalCreators({ rootPath: root, creators: [{ creatorId: 1, folderName: 'Alpha' }] });

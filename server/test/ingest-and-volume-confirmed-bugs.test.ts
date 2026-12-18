@@ -3,8 +3,6 @@ import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { crc32 } from 'node:zlib';
 
 import express from 'express';
 import sharp from 'sharp';
@@ -13,22 +11,6 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { requestTestApp } from './http-test-utils.js';
 
 let tinyJpeg!: Buffer;
-
-function sha256Hex(bytes: Buffer): string {
-  return createHash('sha256').update(bytes).digest('hex').toUpperCase();
-}
-
-function buildSltListing(files: Record<string, Buffer>): string {
-  return (
-    'Path = sample.7z\nType = 7z\n\n----------\n'
-    + Object.entries(files)
-      .map(
-        ([name, bytes]) =>
-          `Path = ${name}\nSize = ${bytes.length}\nCRC = ${crc32(bytes).toString(16).padStart(8, '0').toUpperCase()}\nAttributes = A\n\n`
-      )
-      .join('')
-  );
-}
 
 async function writeFileEnsuringDir(targetPath: string, content: Buffer | string): Promise<void> {
   await fs.mkdir(path.dirname(targetPath), { recursive: true });
@@ -145,156 +127,6 @@ describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', (
     });
 
     return { dirs, db, app: createApp(), storageService, volumeRegistryService, volumeManagementService };
-  }
-
-  async function createStage3Fixture(extraMembers: Record<string, Buffer>) {
-    const fixtureRoot = path.join(root, `stage3-${Math.random().toString(16).slice(2, 8)}`);
-    const gallery = path.join(fixtureRoot, 'gallery');
-    const inbox = path.join(fixtureRoot, 'inbox');
-    const processing = path.join(fixtureRoot, 'processing');
-    await Promise.all([
-      fs.mkdir(gallery, { recursive: true }),
-      fs.mkdir(path.join(inbox, 'Sample Creator'), { recursive: true }),
-      fs.mkdir(processing, { recursive: true })
-    ]);
-
-    const source = path.join(inbox, 'Sample Creator', '007.7z');
-    const outerBytes = Buffer.from('outer synthetic archive');
-    const innerBytes = Buffer.from('inner synthetic archive');
-    await fs.writeFile(source, outerBytes);
-
-    const db = new DatabaseSync(path.join(fixtureRoot, 'db.sqlite'));
-    closers.push(() => db.close());
-
-    const [{ schemaSql }, { localReviewWebSchemaSql }, { LocalIngestService }, { LocalReviewWebService }, { createLocalReviewRouter }] =
-      await Promise.all([
-        import('../src/db/schema.js'),
-        import('../src/db/local-review-web-schema.js'),
-        import('../src/services/local-ingest-service.js'),
-        import('../src/services/local-review-web-service.js'),
-        import('../src/routes/local-review-routes.js')
-      ]);
-
-    db.exec(schemaSql);
-    db.exec(localReviewWebSchemaSql);
-    db.exec(`
-      INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id)
-      VALUES(1,'Sample Creator','samplecreator','liked','R15','test','s3-test');
-      INSERT INTO archive_catalog_collections(id,creator_id,source,source_collection_id,title,observed_at,is_active)
-      VALUES(1,1,'costuan','post-7','Sample Creator Collection','2026-01-01',1);
-      INSERT INTO archive_catalog_works(id,creator_id,display_title)
-      VALUES(1,1,'Sample Work');
-      INSERT INTO archive_catalog_source_works(id,work_id,collection_id,source,source_work_id,source_order,source_order_label,source_title,raw_title,media_summary,is_active,first_seen_at,last_seen_at)
-      VALUES(1,1,1,'costuan','NO.007',7,'NO.007','Sample Work','NO.007 Sample Work','2P',1,'2026-01-01','2026-01-01');
-      INSERT INTO archive_catalog_download_tasks(id,source_work_id,provider,target_root,target_relative_directory,target_filename,status,claimed_by,attempt_count)
-      VALUES(1,1,'baidu','inbox','Sample Creator','007.7z','staged','worker',1);
-    `);
-
-    const members: Record<string, Buffer> = { '01-valid.jpg': tinyJpeg, ...extraMembers };
-    const settings = {
-      get: () => ({
-        libraryRoot: gallery,
-        inboxRoot: inbox,
-        processingRoot: processing,
-        sevenZipPath: 'synthetic-7z',
-        fileStableSeconds: 1,
-        recycleAfterIngest: false,
-        maxExtractionDepth: 2 as const,
-        allowlist: ['Sample Creator'],
-        archivePasswordConfigured: true
-      }),
-      getArchivePassword: () => 'synthetic-pass'
-    } as unknown as import('../src/services/local-ingest-settings-service.js').LocalIngestSettingsService;
-
-    let clock = Date.now();
-    const listCallOptions: Array<unknown> = [];
-    const command: NonNullable<import('../src/services/local-ingest-service.js').LocalIngestRuntimeDependencies['runCommand']> = async (
-      _exe,
-      args,
-      _timeoutMs,
-      runOptions
-    ) => {
-      if (args[0] === 'l') {
-        listCallOptions.push(runOptions);
-        return {
-          code: 0,
-          stdout: buildSltListing(args.at(-1) === source ? { '007.7zz': innerBytes } : members),
-          stderr: ''
-        };
-      }
-      if (args[0] === 't') return { code: 0, stdout: '', stderr: '' };
-      const output = args.find((arg) => arg.startsWith('-o'))!.slice(2);
-      await fs.mkdir(output, { recursive: true });
-      const payload = path.basename(output) === 'level-1' ? { '007.7zz': innerBytes } : members;
-      for (const [name, bytes] of Object.entries(payload)) {
-        await writeFileEnsuringDir(path.join(output, name), bytes);
-      }
-      return { code: 0, stdout: '', stderr: '' };
-    };
-
-    const scan = async () => {
-      const row = db.prepare('SELECT target_path,summary_json FROM local_ingest_jobs WHERE id=1').get()!;
-      const target = String(row.target_path);
-      const summary = JSON.parse(String(row.summary_json));
-      const relative = path.relative(await fs.realpath(gallery), await fs.realpath(target)).split(path.sep).join('/');
-      db.prepare("INSERT OR IGNORE INTO folders(id,slug,name,folder_path,role) VALUES(10,'sample','sample',?,'carousel_source')").run(
-        relative
-      );
-      db.prepare("INSERT OR IGNORE INTO posts(id,folder_id,source_path,post_type,sort_timestamp) VALUES(11,10,?,'carousel',1700000000000)").run(
-        relative
-      );
-      const files = (await fs.readdir(target)).filter((name) => /\.(jpg|jpeg|webp)$/i.test(name));
-      for (const [index, name] of files.sort().entries()) {
-        const filename = path.join(target, name);
-        const bytes = await fs.readFile(filename);
-        const stat = await fs.stat(filename);
-        const meta = await sharp(filename).metadata();
-        db.prepare(
-          `INSERT OR IGNORE INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
-           VALUES(?,10,?,?,?,?,?,?,?,'image/jpeg',?,?,'2026-01-01',1700000000000,?,?)`
-        ).run(
-          20 + index,
-          name,
-          path.extname(name),
-          `${relative}/${name}`,
-          filename,
-          bytes.length,
-          meta.width!,
-          meta.height!,
-          sha256Hex(bytes),
-          stat.mtimeMs,
-          `t${index}`,
-          `p${index}`
-        );
-        db.prepare('INSERT OR IGNORE INTO post_items(post_id,image_id,position) VALUES(11,?,?)').run(20 + index, index + 1);
-      }
-      db.prepare(
-        `INSERT OR IGNORE INTO archive_catalog_local_creator_folders(id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,is_active,scanned_at)
-         VALUES(30,1,?,'Sample Creator',?,'Sample Creator','matched','test',1,'2026-01-01')`
-      ).run(gallery, path.join(gallery, 'Sample Creator'));
-      db.prepare(
-        `INSERT OR IGNORE INTO archive_catalog_local_works(id,local_creator_folder_id,work_id,post_id,relative_path,absolute_path,folder_name,parsed_source_order,image_count,video_count,total_bytes,match_status,match_method,is_active,scanned_at)
-         VALUES(31,30,1,11,?,?,?,7,?,0,?,'matched','test',1,'2026-01-01')`
-      ).run(relative, target, path.basename(target), summary.imageCount, summary.totalBytes);
-      db.exec("UPDATE archive_catalog_works SET primary_local_work_id=31 WHERE id=1; UPDATE archive_catalog_download_tasks SET status='ingested' WHERE id=1;");
-      return { scanRunId: 1, scanStatus: 'completed', scanError: null };
-    };
-
-    const ingest = new LocalIngestService(db, settings, undefined, scan, {
-      now: () => new Date(clock),
-      expectedGalleryRoot: gallery,
-      runCommand: command
-    });
-    await ingest.scanInbox();
-    clock += 1100;
-    await ingest.scanInbox();
-    const outcome = await ingest.runJob(1);
-    const web = new LocalReviewWebService(db, { galleryRoot: gallery });
-    const app = express();
-    app.use(express.json());
-    app.use('/review', createLocalReviewRouter(web));
-
-    return { fixtureRoot, db, gallery, inbox, processing, source, ingest, web, app, outcome, listCallOptions };
   }
 
   async function createAdmissionReviewFixture(extraMembers: Record<string, Buffer>) {
@@ -443,113 +275,6 @@ describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', (
       const okRes = await requestTestApp(env.app, 'POST', '/api/admin/storage/volumes/1/scan', adminHeaders, {});
       expect(okRes.status).toBe(200);
       expect(okRes.body).toMatchObject({ ok: true });
-    }, 30_000);
-  });
-
-  describe('P1-1: LocalSourceReuseService runs zero volume probes / lstatSync inside BEGIN IMMEDIATE', () => {
-    it('precomputes local availability outside BEGIN IMMEDIATE with includeIndexedCounts=false and fails closed on concurrent DB drift', async () => {
-      const env = await initIsolatedEnv();
-      const [{ ArchiveCatalogService }, { LocalSourceReuseService }] = await Promise.all([
-        import('../src/services/archive-catalog-service.js'),
-        import('../src/services/local-source-reuse-service.js')
-      ]);
-
-      const creatorDir = path.join(env.dirs.GALLERY_ROOT, 'Reuse Creator');
-      const workDir = path.join(creatorDir, 'NO.001 Moonlit Set');
-      const imgFile = path.join(workDir, '01.jpg');
-      await writeFileEnsuringDir(imgFile, tinyJpeg);
-      const imgStat = await fs.stat(imgFile);
-
-      env.db.prepare(
-        `INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id)
-         VALUES(1,'Reuse Creator','reusecreator','liked','R15','test','p1-1')`
-      ).run();
-      env.db.prepare(
-        `INSERT INTO folders(id,slug,name,folder_path,volume_id,role)
-         VALUES(1,'reuse-work','NO.001 Moonlit Set','Reuse Creator/NO.001 Moonlit Set',1,'carousel_source')`
-      ).run();
-      env.db.prepare(
-        `INSERT INTO posts(id,folder_id,source_path,post_type,sort_timestamp)
-         VALUES(1,1,'Reuse Creator/NO.001 Moonlit Set','carousel',1700000000000)`
-      ).run();
-      env.db.prepare(
-        `INSERT INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
-         VALUES(1,1,'01.jpg','.jpg','Reuse Creator/NO.001 Moonlit Set/01.jpg',?,?,16,16,'image/jpeg','fp-1',?,'2026-01-01',1700000000000,'t1','p1')`
-      ).run(imgFile, imgStat.size, imgStat.mtimeMs);
-      env.db.prepare('INSERT INTO post_items(post_id,image_id,position) VALUES(1,1,1)').run();
-      env.db.prepare(
-        `INSERT INTO archive_catalog_local_creator_folders(id,volume_id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,is_active,scanned_at)
-         VALUES(1,1,1,?,'Reuse Creator',?,'Reuse Creator','matched','manual',1,'2026-01-01')`
-      ).run(env.dirs.GALLERY_ROOT, creatorDir);
-      env.db.prepare(
-        `INSERT INTO archive_catalog_works(id,creator_id,display_title,primary_local_work_id)
-         VALUES(1,1,'Moonlit Set',NULL)`
-      ).run();
-      env.db.prepare(
-        `INSERT INTO archive_catalog_local_works(id,local_creator_folder_id,work_id,post_id,relative_path,absolute_path,folder_name,parsed_source_order,image_count,video_count,total_bytes,match_status,match_method,identity_policy,provenance_json,is_active,scanned_at)
-         VALUES(1,1,1,1,'NO.001 Moonlit Set',?,'NO.001 Moonlit Set',1,1,0,?,'matched','manual','auto',?,1,'2026-01-01')`
-      ).run(workDir, imgStat.size, JSON.stringify({ acceptExistingVersion: true }));
-      env.db.prepare('UPDATE archive_catalog_works SET primary_local_work_id=1 WHERE id=1').run();
-      env.db.prepare(
-        `INSERT INTO archive_catalog_work_decisions(decision_key,kind,work_id,local_work_id,reason,payload_json,state,created_at)
-         VALUES('p1-1-identity','manual',1,1,'Synthetic local work identity','{}','active','2026-01-01')`
-      ).run();
-
-      // Warm volumeIndexedCountsCache first so we can prove import does not evict it via tx-time probes.
-      env.volumeRegistryService.probeSnapshot(env.db, { includeIndexedCounts: true });
-
-      const probeCalls: Array<{ inTx: boolean; options: unknown }> = [];
-      const fullSnapshotSpy = vi.spyOn(env.volumeRegistryService, 'probeSnapshot');
-      const origProbeById = env.volumeRegistryService.probeVolumeById.bind(env.volumeRegistryService);
-      vi.spyOn(env.volumeRegistryService, 'probeVolumeById').mockImplementation((dbArg, volumeId, opts) => {
-        probeCalls.push({ inTx: (dbArg ?? env.db).isTransaction, options: opts });
-        return origProbeById(dbArg, volumeId, opts);
-      });
-
-      const catalog = new ArchiveCatalogService(env.db);
-      const importOutcome = catalog.importCostuanRecord({
-        creatorName: 'Reuse Creator',
-        aliases: [],
-        costuan: {
-          postId: 'costuan-p1-1',
-          title: 'Reuse Creator 合集[1套]',
-          works: [{ sourceOrder: 'NO.001', label: 'Moonlit Set' }]
-        }
-      });
-
-      expect(importOutcome.matchedCreators).toBe(1);
-      expect(importOutcome.importedWorks).toBe(1);
-      expect(fullSnapshotSpy).not.toHaveBeenCalled();
-      expect(probeCalls.length).toBeGreaterThan(0);
-      expect(probeCalls.every((call) => call.inTx === false)).toBe(true);
-      expect(
-        probeCalls.every(
-          (call) =>
-            (call.options as { includeIndexedCounts?: boolean; includeBackupProbe?: boolean })?.includeIndexedCounts === false
-            && (call.options as { includeIndexedCounts?: boolean; includeBackupProbe?: boolean })?.includeBackupProbe === false
-        )
-      ).toBe(true);
-
-      // Verify TOCTOU drift fail-closed inside a write transaction without calling probeSnapshot.
-      const reuseService = new LocalSourceReuseService(env.db);
-      const precomputed = reuseService.prepareLocalAvailabilityForCreator(1);
-      expect(precomputed.get(1)?.availability).toBe('online_usable');
-
-      probeCalls.length = 0;
-      env.db.exec('BEGIN IMMEDIATE');
-      try {
-        env.db.prepare('UPDATE archive_catalog_local_works SET image_count = 99 WHERE id = 1').run();
-        const drifted = reuseService.evaluate(
-          1,
-          'costuan-p1-1-drift',
-          [{ sourceOrder: 'NO.001', label: 'Moonlit Set' }],
-          precomputed
-        );
-        expect(drifted[0].status).toBe('review');
-        expect(probeCalls).toHaveLength(0);
-      } finally {
-        env.db.exec('ROLLBACK');
-      }
     }, 30_000);
   });
 
@@ -856,118 +581,14 @@ describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', (
       expect(baseline.quarantineRoot).not.toContain('old-vol2-absent');
     }, 30_000);
 
-    it('stops NESTED_DEPTH_EXCEEDED in legacy LocalIngestService and rejects retired kind=stage3 review sessions in Phase 2A', async () => {
-      const fixture = await createStage3Fixture({ 'bonus-inner.zip': Buffer.from('PK-synthetic-nested-archive') });
-      expect(fixture.outcome.status).toBe('awaiting_review');
-      expect(fixture.outcome.errorCode).toBe('NESTED_DEPTH_EXCEEDED');
-
+    it('rejects retired kind=stage3 review sessions fail-closed with 400 in Phase 2A/2B', async () => {
+      const fixture = await createAdmissionReviewFixture({});
       const rejected = await requestTestApp(fixture.app, 'POST', '/review/sessions', {}, {
         target: { kind: 'stage3', jobId: 1 },
-        creatorId: 1,
+        creatorId: fixture.creatorId,
         requestKey: 'open-nested-retired'
       });
       expect(rejected.status).toBe(400);
-    });
-  });
-
-  describe('P1-4: 7-Zip list enforces 64 MiB abort cap and fails closed on overflow/truncation', () => {
-    it('passes SEVEN_ZIP_LIST_MAX_STDOUT_BYTES + abort and fails closed with ARCHIVE_BOMB_DETECTED', async () => {
-      const [
-        { schemaSql },
-        { LocalIngestService },
-        { ProcessOutputLimitError, SEVEN_ZIP_LIST_MAX_STDOUT_BYTES }
-      ] = await Promise.all([
-        import('../src/db/schema.js'),
-        import('../src/services/local-ingest-service.js'),
-        import('../src/utils/run-process.js')
-      ]);
-
-      async function runListScenario(mode: 'abort-error' | 'truncated-flag') {
-        const caseDir = path.join(root, `p1-4-${mode}`);
-        const gallery = path.join(caseDir, 'gallery');
-        const inbox = path.join(caseDir, 'inbox');
-        const processing = path.join(caseDir, 'processing');
-        await Promise.all([
-          fs.mkdir(gallery, { recursive: true }),
-          fs.mkdir(path.join(inbox, 'Zip Creator'), { recursive: true }),
-          fs.mkdir(processing, { recursive: true })
-        ]);
-        await fs.writeFile(path.join(inbox, 'Zip Creator', '001.7z'), Buffer.from('synthetic-archive'));
-
-        const db = new DatabaseSync(path.join(caseDir, 'db.sqlite'));
-        closers.push(() => db.close());
-        db.exec(schemaSql);
-        db.exec(`
-          INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id)
-          VALUES(1,'Zip Creator','zipcreator','liked','R15','test','p1-4');
-          INSERT INTO archive_catalog_collections(id,creator_id,source,source_collection_id,title,observed_at,is_active)
-          VALUES(1,1,'costuan','post-1','Zip Creator','2026-01-01',1);
-          INSERT INTO archive_catalog_works(id,creator_id,display_title) VALUES(1,1,'Work 1');
-          INSERT INTO archive_catalog_source_works(id,work_id,collection_id,source,source_work_id,source_order,source_order_label,source_title,raw_title,media_summary,is_active,first_seen_at,last_seen_at)
-          VALUES(1,1,1,'costuan','NO.001',1,'NO.001','Work 1','NO.001 Work 1','1P',1,'2026-01-01','2026-01-01');
-          INSERT INTO archive_catalog_download_tasks(id,source_work_id,provider,target_root,target_relative_directory,target_filename,status)
-          VALUES(1,1,'baidu','inbox','Zip Creator','001.7z','staged');
-        `);
-
-        const settings = {
-          get: () => ({
-            libraryRoot: gallery,
-            inboxRoot: inbox,
-            processingRoot: processing,
-            sevenZipPath: 'synthetic-7z',
-            fileStableSeconds: 1,
-            recycleAfterIngest: false,
-            maxExtractionDepth: 2 as const,
-            allowlist: ['Zip Creator'],
-            archivePasswordConfigured: true
-          }),
-          getArchivePassword: () => 'synthetic-pass'
-        } as unknown as import('../src/services/local-ingest-settings-service.js').LocalIngestSettingsService;
-
-        let capturedRunOptions: unknown;
-        let clock = Date.now();
-        const ingest = new LocalIngestService(db, settings, undefined, async () => undefined, {
-          now: () => new Date(clock),
-          expectedGalleryRoot: gallery,
-          runCommand: async (_exe, args, _timeoutMs, runOptions) => {
-            if (args[0] === 'l') {
-              capturedRunOptions = runOptions;
-              if (mode === 'abort-error') {
-                throw new ProcessOutputLimitError('stdout', SEVEN_ZIP_LIST_MAX_STDOUT_BYTES);
-              }
-              return {
-                code: 0,
-                stdout: buildSltListing({ '001.7zz': Buffer.from('truncated') }),
-                stderr: '',
-                stdoutTruncated: true
-              };
-            }
-            return { code: 0, stdout: '', stderr: '' };
-          }
-        });
-
-        await ingest.scanInbox();
-        clock += 1100;
-        await ingest.scanInbox();
-        const job = await ingest.runJob(1);
-        return { capturedRunOptions, job };
-      }
-
-      const abortResult = await runListScenario('abort-error');
-      expect(abortResult.capturedRunOptions).toEqual({
-        maxStdoutBytes: SEVEN_ZIP_LIST_MAX_STDOUT_BYTES,
-        overflowBehavior: 'abort'
-      });
-      expect(abortResult.job.status).toBe('awaiting_review');
-      expect(abortResult.job.errorCode).toBe('ARCHIVE_BOMB_DETECTED');
-
-      const truncatedResult = await runListScenario('truncated-flag');
-      expect(truncatedResult.capturedRunOptions).toEqual({
-        maxStdoutBytes: SEVEN_ZIP_LIST_MAX_STDOUT_BYTES,
-        overflowBehavior: 'abort'
-      });
-      expect(truncatedResult.job.status).toBe('awaiting_review');
-      expect(truncatedResult.job.errorCode).toBe('ARCHIVE_BOMB_DETECTED');
     });
   });
 
@@ -1211,12 +832,9 @@ describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', (
       }
     }, 30_000);
 
-    it('P1-2: preferIndexedGallery preserves attachment/ad counts, keeps trashed disk media count for reuse integrity, and inspects new unregistered works', async () => {
+    it('P1-2: preferIndexedGallery preserves attachment/ad counts, keeps trashed disk media count, and inspects new unregistered works', async () => {
       const env = await initIsolatedEnv();
-      const [{ ArchiveCatalogService }, { LocalSourceReuseService }] = await Promise.all([
-        import('../src/services/archive-catalog-service.js'),
-        import('../src/services/local-source-reuse-service.js')
-      ]);
+      const { ArchiveCatalogService } = await import('../src/services/archive-catalog-service.js');
 
       const gallery = env.dirs.GALLERY_ROOT;
       const existingWorkDir = path.join(gallery, 'Preserved Creator', 'NO.001 Keep Counts');
@@ -1322,12 +940,6 @@ describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', (
         total_bytes: initialRow.total_bytes
       });
 
-      // Because image_count=2 while non-trashed post media=1, LocalSourceReuseService must still block auto-reuse into review.
-      const reuseResults = new LocalSourceReuseService(env.db).evaluate(1, 'post-trash-check', [
-        { sourceOrder: 'NO.001', label: 'Keep Counts' }
-      ]);
-      expect(reuseResults[0].status).toBe('review');
-
       // Brand-new unregistered work must fall back to inspectWorkDirectory and capture real ad/other counts.
       const newStatCalls = statSpy.mock.calls.filter(([target]) => String(target).includes('NO.002 Brand New'));
       expect(newStatCalls.length).toBeGreaterThan(0);
@@ -1354,134 +966,6 @@ describe.sequential('Confirmed Backend Ingest & Multi-Volume Bug Regressions', (
         (env.db.prepare('SELECT generation FROM resource_catalog_state WHERE creator_id = 1').get() as { generation: number } | undefined)?.generation ?? 0
       );
       expect(genAfterSecond).toBe(genAfterFirst);
-    }, 30_000);
-
-    it('P2-1 & P3-1: volume disabled between pre-tx probe and BEGIN IMMEDIATE stays offline_preserved for existing accepted reuse, and >500 creator IDs chunk safely', async () => {
-      const env = await initIsolatedEnv();
-      const { LocalSourceReuseService } = await import('../src/services/local-source-reuse-service.js');
-
-      const createdVol2 = await env.volumeManagementService.createVolume(
-        {
-          displayName: 'Vol 2 Freeze Window',
-          slug: 'vol-2-freeze',
-          rootPath: env.dirs.VOL2_ROOT,
-          writeIdentityFile: true
-        },
-        env.db
-      );
-      const vol2Id = createdVol2.volume.id;
-
-      const creatorDir = path.join(env.dirs.VOL2_ROOT, 'Freeze Creator');
-      const acceptedWorkDir = path.join(creatorDir, 'NO.001 Accepted Set');
-      const newWorkDir = path.join(creatorDir, 'NO.002 Fresh Set');
-      const imgA = path.join(acceptedWorkDir, '01.jpg');
-      const imgB = path.join(newWorkDir, '01.jpg');
-      await writeFileEnsuringDir(imgA, tinyJpeg);
-      await writeFileEnsuringDir(imgB, tinyJpeg);
-      const [statA, statB] = await Promise.all([fs.stat(imgA), fs.stat(imgB)]);
-
-      env.db.prepare(
-        `INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,preference,effective_rating,seed_source,seed_source_creator_id)
-         VALUES(1,'Freeze Creator','freezecreator','liked','R15','test','p2-1')`
-      ).run();
-      env.db.prepare(
-        `INSERT INTO folders(id,slug,name,folder_path,volume_id,role)
-         VALUES(21,'freeze-a','NO.001 Accepted Set','Freeze Creator/NO.001 Accepted Set',?,'carousel_source'),
-               (22,'freeze-b','NO.002 Fresh Set','Freeze Creator/NO.002 Fresh Set',?,'carousel_source')`
-      ).run(vol2Id, vol2Id);
-      env.db.prepare(
-        `INSERT INTO posts(id,folder_id,source_path,post_type,sort_timestamp)
-         VALUES(21,21,'Freeze Creator/NO.001 Accepted Set','carousel',1700000000000),
-               (22,22,'Freeze Creator/NO.002 Fresh Set','carousel',1700000000000)`
-      ).run();
-      env.db.prepare(
-        `INSERT INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
-         VALUES(201,21,'01.jpg','.jpg','Freeze Creator/NO.001 Accepted Set/01.jpg',?,?,16,16,'image/jpeg','fpa',?,'2026-01-01',1,'ta','pa'),
-               (202,22,'01.jpg','.jpg','Freeze Creator/NO.002 Fresh Set/01.jpg',?,?,16,16,'image/jpeg','fpb',?,'2026-01-01',2,'tb','pb')`
-      ).run(imgA, statA.size, statA.mtimeMs, imgB, statB.size, statB.mtimeMs);
-      env.db.prepare('INSERT INTO post_items(post_id,image_id,position) VALUES(21,201,1),(22,202,1)').run();
-      env.db.prepare(
-        `INSERT INTO archive_catalog_local_creator_folders(id,volume_id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,match_method,is_active,scanned_at)
-         VALUES(1,?,1,?,'Freeze Creator',?,'Freeze Creator','matched','manual',1,'2026-01-01')`
-      ).run(vol2Id, env.dirs.VOL2_ROOT, creatorDir);
-      env.db.prepare(
-        `INSERT INTO archive_catalog_works(id,creator_id,display_title)
-         VALUES(1,1,'Accepted Set'),(2,1,'Fresh Set')`
-      ).run();
-      env.db.prepare(
-        `INSERT INTO archive_catalog_local_works(id,local_creator_folder_id,work_id,post_id,relative_path,absolute_path,folder_name,parsed_source_order,image_count,video_count,total_bytes,match_status,match_method,identity_policy,provenance_json,is_active,scanned_at)
-         VALUES(1,1,1,21,'NO.001 Accepted Set',?,'NO.001 Accepted Set',1,1,0,?,'matched','manual','auto',?,1,'2026-01-01'),
-               (2,1,2,22,'NO.002 Fresh Set',?,'NO.002 Fresh Set',2,1,0,?,'matched','manual','auto',?,1,'2026-01-01')`
-      ).run(
-        acceptedWorkDir,
-        statA.size,
-        JSON.stringify({ acceptExistingVersion: true }),
-        newWorkDir,
-        statB.size,
-        JSON.stringify({ acceptExistingVersion: true })
-      );
-      env.db.prepare('UPDATE archive_catalog_works SET primary_local_work_id=1 WHERE id=1').run();
-      env.db.prepare('UPDATE archive_catalog_works SET primary_local_work_id=2 WHERE id=2').run();
-      env.db.prepare(
-        `INSERT INTO archive_catalog_work_decisions(decision_key,kind,work_id,local_work_id,reason,payload_json,state,created_at)
-         VALUES('p2-1-id-1','manual',1,1,'test','{}','active','2026-01-01'),
-               ('p2-1-id-2','manual',2,2,'test','{}','active','2026-01-01')`
-      ).run();
-
-      // Establish existing accepted reuse for NO.001 while Vol 2 is online.
-      const reuseService = new LocalSourceReuseService(env.db);
-      env.db.prepare(
-        `INSERT INTO archive_catalog_collections(id,creator_id,source,source_collection_id,title,observed_at,is_active)
-         VALUES(1,1,'costuan','post-freeze','Freeze Collection','2026-01-01',1)`
-      ).run();
-      env.db.prepare(
-        `INSERT INTO archive_catalog_source_works(id,work_id,collection_id,source,source_work_id,source_order,source_order_label,source_title,is_active,first_seen_at,last_seen_at)
-         VALUES(1,1,1,'costuan','NO.001',1,'NO.001','Accepted Set',1,'2026-01-01','2026-01-01')`
-      ).run();
-      reuseService.accept(1, {
-        sourceOrder: 'NO.001',
-        rawTitle: 'Accepted Set',
-        normalizedTitle: 'acceptedset',
-        ruleVersion: 'unique-work-title-v2-review-candidates',
-        status: 'reuse',
-        reason: 'test',
-        workId: 1,
-        localWorkId: 1,
-        satisfied: true
-      });
-
-      // P3-1: Precompute with >500 creator IDs (651 total) to confirm SQLITE_IN_CHUNK_SIZE chunking works.
-      const largeCreatorIds = [1, ...Array.from({ length: 650 }, (_, idx) => idx + 10_000)];
-      const precomputed = reuseService.prepareLocalAvailabilityForCreators(largeCreatorIds);
-      expect(precomputed.get(1)?.availability).toBe('online_usable');
-      expect(precomputed.get(2)?.availability).toBe('online_usable');
-
-      // P2-1: Simulate Vol 2 disabled right before/inside BEGIN IMMEDIATE; 0 probeSnapshot calls allowed.
-      const probeSpy = vi.spyOn(env.volumeRegistryService, 'probeSnapshot');
-      env.db.exec('BEGIN IMMEDIATE');
-      try {
-        env.db.prepare('UPDATE storage_volumes SET is_enabled = 0 WHERE id = ?').run(vol2Id);
-        const results = reuseService.evaluate(
-          1,
-          'post-freeze',
-          [
-            { sourceOrder: 'NO.001', label: 'Accepted Set' },
-            { sourceOrder: 'NO.002', label: 'Fresh Set' }
-          ],
-          precomputed
-        );
-        expect(probeSpy).not.toHaveBeenCalled();
-        // Existing accepted reuse must stay satisfied under offline_preserved (NOT degraded to review).
-        expect(results[0]).toMatchObject({
-          status: 'existing',
-          satisfied: true,
-          localWorkId: 1
-        });
-        // Brand-new reuse on frozen volume still routes to review.
-        expect(results[1].status).toBe('review');
-      } finally {
-        env.db.exec('ROLLBACK');
-      }
     }, 30_000);
 
     it('P2-2: LocalReviewWebService resolves primary liveInputRoot via app_settings fallback and mount-prefix remap when waiting_root_path is NULL', async () => {
