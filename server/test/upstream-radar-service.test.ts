@@ -15,7 +15,6 @@ import {
 } from '../src/services/archive-local-fulfillment-service.js';
 import { CompanionReadService } from '../src/services/companion-read-service.js';
 import { invalidateGalleryStatisticsCache } from '../src/services/gallery-statistics-cache.js';
-import { LocalSourceReuseService } from '../src/services/local-source-reuse-service.js';
 import { inspectCreatorDeletion } from '../src/services/managed-creator-deletion.js';
 import { ResourceCatalogBuilder } from '../src/services/resource-catalog-builder.js';
 import { ResourceCatalogReadModel } from '../src/services/resource-catalog-read-model.js';
@@ -477,16 +476,6 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       expect(obs1.pageKey).toBe('post:7001');
       expect(obs2.pageKey).toBe('post:7001');
       expect(obs1.identityState).toBe('confirmed');
-
-      // 9d. LocalSourceReuseService supports parameterized source = 'ecytt'
-      const reuseResults = new LocalSourceReuseService(db).evaluate(
-        1,
-        'post:7001',
-        [{ sourceOrder: 'ord:1', label: '朝凪' }],
-        undefined,
-        'ecytt'
-      );
-      expect(reuseResults[0]).toMatchObject({ status: 'existing', workId: 10, satisfied: true });
 
       // 9e. ManagedCreatorDeletion guard blocks deletion when upstream_subscriptions exists
       db.prepare('UPDATE archive_catalog_creators SET is_active=0 WHERE id=1').run();

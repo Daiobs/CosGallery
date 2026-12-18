@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import express from 'express';
-import { ArchiveMetadataTaskError } from './services/archive-metadata-task-service.js';
 import { CatalogReconcileSafetyError } from './services/archive-catalog-service.js';
 
 import { appConfig, repositoryRoot } from './config/env.js';
@@ -159,10 +158,8 @@ export function createApp() {
     }
   }
 
-  app.use(createHttpErrorHandler(error => error instanceof ArchiveMetadataTaskError
-    ? { status: error.status, code: 'ARCHIVE_METADATA_TASK_REJECTED', message: error.message }
-    : error instanceof MediaTrashError
-      ? { status: error.status, code: error.code, message: error.message }
+  app.use(createHttpErrorHandler(error => error instanceof MediaTrashError
+    ? { status: error.status, code: error.code, message: error.message }
       : error instanceof AuthConfigCorruptError
         ? { status: error.status, code: error.code, message: error.message }
         : error instanceof StorageTopologyError

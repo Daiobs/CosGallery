@@ -118,7 +118,10 @@ describe('Phase 2A: Costuan frontend surface retirement & preservation boundarie
     for (const retiredUrl of [
       '/creator-admission/costuan?workspace=ingest&jobId=9#jobs',
       '/creator-admission?kind=stage3&jobId=42&creatorId=17',
-      '/local-review?kind=stage3&jobId=42&creatorId=17#top'
+      '/creator-admission?kind=admission&kind=stage3&planId=p1&creatorId=17#frag',
+      '/creator-admission?workspace=ingest&workspace=other&creatorId=17',
+      '/local-review?kind=stage3&jobId=42&creatorId=17#top',
+      '/local-review?kind=admission&kind=stage3&planId=p1&itemKey=k1&creatorId=17#frag'
     ]) {
       await appRouter.push(retiredUrl);
       expect(appRouter.currentRoute.value.name, retiredUrl).toBe('upstream-radar');
@@ -242,7 +245,12 @@ describe('Phase 2A: Costuan frontend surface retirement & preservation boundarie
     expect(localReviewApi.fetchLocalReviewTarget).not.toHaveBeenCalled();
     expect(wrapper.text()).toContain('请从具体未完成项的“查看并处理”进入');
     expect(wrapper.get('.review-page header a').attributes('href')).toBe('/creator-admission/local');
-    // Visiting retired /creator-admission/review?kind=stage3 must NOT poison the 本地入库 tab location
+    // Visiting retired /creator-admission/review?kind=stage3 (or duplicate kind array) must NOT poison the 本地入库 tab location
+    expect(wrapper.get('[data-test="nav-tab-local"]').attributes('href')).toBe('/creator-admission/local');
+
+    await router.push('/creator-admission/review?kind=admission&kind=stage3&planId=plan-42&itemKey=item-1&creatorId=17');
+    await flushPromises();
+    expect(localReviewApi.fetchLocalReviewTarget).not.toHaveBeenCalled();
     expect(wrapper.get('[data-test="nav-tab-local"]').attributes('href')).toBe('/creator-admission/local');
 
     await router.push('/creator-admission/review?kind=admission&planId=plan-42&itemKey=item-1&creatorId=17');

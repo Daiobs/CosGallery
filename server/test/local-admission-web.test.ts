@@ -157,8 +157,8 @@ describe.sequential('web directory admission delegates to original plans',()=>{
     await service.execute(batch.id,request(batch,{actions:[{key:batch.items[0].key,action:'existing',workId,acceptSourceIds:[sourceId]}]}));await service.waitForIdle();
     expect(service.get(batch.id).state).toBe('completed');expect(service.items(batch.id).items[0].displayTitle).toBe('精确来源规范名');
     expect(db.prepare('SELECT * FROM archive_catalog_download_tasks WHERE id=?').get(taskId)).toEqual(history);
-    const {ArchiveDownloadTaskService}=await import('../src/services/archive-download-task-service.js');
-    expect(new ArchiveDownloadTaskService(db).get(taskId)?.acquisitionState).toBe('local_satisfied');
+    const {fulfillmentValidSql}=await import('../src/services/archive-local-fulfillment-service.js');
+    expect(db.prepare(`SELECT ${fulfillmentValidSql('s')} AS fulfilled FROM archive_catalog_source_works s WHERE s.id=?`).get(sourceId)).toEqual({fulfilled:1});
   });
   it('repreview retains unchanged choices only as unconfirmed suggestions and remaps same-as keys',async()=>{
     const batch=await preview(['NO.019 已变化','NO.020 未变化主','NO.021 未变化次','NO.022 原选择复用']);

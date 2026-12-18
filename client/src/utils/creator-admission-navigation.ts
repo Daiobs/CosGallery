@@ -2,13 +2,38 @@ import type { RouteLocationNormalized, RouteLocationRaw } from 'vue-router';
 
 export const costuanStages = ['source', 'staging', 'ingest'] as const;
 export type CostuanStage = typeof costuanStages[number];
+
 export function isCostuanStage(value: unknown): value is CostuanStage {
   return typeof value === 'string' && costuanStages.some(stage => stage === value);
 }
 
+/** True when a query value (single or repeated array) contains a specific token. */
+export function hasQueryToken(value: unknown, target: string): boolean {
+  if (value === target) return true;
+  if (Array.isArray(value)) return value.includes(target);
+  return false;
+}
+
+/** True only when a query value is an exact single string matching target (rejects repeated arrays). */
+export function isExactSingleQueryToken(value: unknown, target: string): boolean {
+  return value === target;
+}
+
+/** True when workspace query (single or repeated array) includes any retired Costuan stage. */
+export function hasRetiredCostuanWorkspace(value: unknown): boolean {
+  if (isCostuanStage(value)) return true;
+  if (Array.isArray(value)) return value.some(isCostuanStage);
+  return false;
+}
+
+/** True when kind query (single or repeated array) includes retired stage3. */
+export function hasRetiredStage3Kind(value: unknown): boolean {
+  return hasQueryToken(value, 'stage3');
+}
+
 /** Smooth bookmark fallback: retired legacy Costuan catalog workspaces redirect to upstream radar. */
 export function legacyCatalogDestination(route: Pick<RouteLocationNormalized, 'query' | 'hash'>): RouteLocationRaw | null {
-  return isCostuanStage(route.query.workspace)
+  return hasRetiredCostuanWorkspace(route.query.workspace)
     ? { name: 'upstream-radar', query: {}, hash: '', replace: true }
     : null;
 }
@@ -20,18 +45,17 @@ function hasNonEmptyQueryValue(value: unknown): boolean {
 }
 
 function isFromUnpackQuery(value: unknown): boolean {
-  if (value === 'unpack') return true;
-  if (Array.isArray(value)) return value.includes('unpack');
-  return false;
+  return hasQueryToken(value, 'unpack');
 }
 
 export function admissionDefaultDestination(route: Pick<RouteLocationNormalized, 'query' | 'hash'>): RouteLocationRaw {
   const context = { query: route.query, hash: route.hash };
-  if (route.query.kind === 'admission' && route.query.planId) {
-    return { name: 'local-review', ...context };
-  }
-  if (route.query.kind === 'stage3' || isCostuanStage(route.query.workspace)) {
+  // Check retired bookmarks FIRST (including duplicate array query params like ?kind=admission&kind=stage3).
+  if (hasRetiredStage3Kind(route.query.kind) || hasRetiredCostuanWorkspace(route.query.workspace)) {
     return { name: 'upstream-radar', query: {}, hash: '', replace: true };
+  }
+  if (isExactSingleQueryToken(route.query.kind, 'admission') && hasNonEmptyQueryValue(route.query.planId)) {
+    return { name: 'local-review', ...context };
   }
   // Guardrail 1 (D1-a): Explicitly preserve legacy ?collection=<id> and ?from=unpack deep links to local workspace.
   if (hasNonEmptyQueryValue(route.query.collection) || isFromUnpackQuery(route.query.from)) {

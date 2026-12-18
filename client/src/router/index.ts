@@ -7,7 +7,11 @@ import ReelsView from '../views/ReelsView.vue';
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
 import { pinia } from '../stores/pinia';
-import { admissionDefaultDestination, legacyCatalogDestination } from '../utils/creator-admission-navigation';
+import {
+  admissionDefaultDestination,
+  hasRetiredStage3Kind,
+  legacyCatalogDestination
+} from '../utils/creator-admission-navigation';
 import type { AuthCapabilities } from '../types/api';
 
 type RouteCapability = keyof AuthCapabilities;
@@ -205,8 +209,7 @@ export const router = createRouter({
       path: '/local-review',
       meta: { requiredCapability: 'canAccessSettings' },
       redirect: to => {
-        const rawKind = Array.isArray(to.query.kind) ? to.query.kind[0] : to.query.kind;
-        if (rawKind === 'stage3') {
+        if (hasRetiredStage3Kind(to.query.kind)) {
           return { name: 'upstream-radar', query: {}, hash: '', replace: true };
         }
         return { name: 'local-review', query: to.query, hash: to.hash };

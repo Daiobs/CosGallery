@@ -299,7 +299,6 @@ describe.sequential('W2-S4B ShutdownCoordinator, draining guard & clean DB close
       const { createLocalAdmissionWebRouter } = await import('../src/routes/local-admission-web-routes.js');
       const { LocalAdmissionWebService } = await import('../src/services/local-admission-web-service.js');
       const { LocalReviewWebService } = await import('../src/services/local-review-web-service.js');
-      const { localIngestService } = await import('../src/services/local-ingest-service.js');
       const { scannerService } = await import('../src/services/scanner-service.js');
       const { permanentDeletionService } = await import('../src/services/permanent-deletion-service.js');
       const { libraryRelocationService } = await import('../src/services/library-relocation-service.js');
@@ -342,18 +341,6 @@ describe.sequential('W2-S4B ShutdownCoordinator, draining guard & clean DB close
         expect(() => reviewService.execute('session-1', {})).toThrowError(DynamicServiceShuttingDownError);
         expect(() => reviewService.retry('session-1', 'req-1')).toThrowError(DynamicServiceShuttingDownError);
 
-        await expect(localIngestService.runJob(1)).rejects.toMatchObject({
-          code: SERVICE_SHUTTING_DOWN_CODE,
-          status: 503
-        });
-        await expect(localIngestService.runBatch()).rejects.toMatchObject({
-          code: SERVICE_SHUTTING_DOWN_CODE,
-          status: 503
-        });
-        await expect(localIngestService.scanInbox()).rejects.toMatchObject({
-          code: SERVICE_SHUTTING_DOWN_CODE,
-          status: 503
-        });
         await expect(scannerService.scanAll('manual')).rejects.toMatchObject({
           code: SERVICE_SHUTTING_DOWN_CODE,
           status: 503

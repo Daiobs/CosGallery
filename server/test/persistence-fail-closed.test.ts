@@ -608,31 +608,9 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
       await fs.mkdir(dbDir, { recursive: true });
       const env = buildIsolatedProcessEnv(root);
 
-      // reconcile-costuan-numbering dry-run & apply on missing DB
-      const reconcileDry = runTsxScript(
-        'src/scripts/reconcile-costuan-numbering.ts',
-        ['--creator', 'Synthetic', '--database', dbPath],
-        env
-      );
-      expect(reconcileDry.status).not.toBe(0);
-      expect(fsSync.existsSync(dbPath)).toBe(false);
-
-      const reconcileApply = runTsxScript(
-        'src/scripts/reconcile-costuan-numbering.ts',
-        ['--creator', 'Synthetic', '--database', dbPath, '--apply', '--confirm', 'COSTUAN_NUMBERING_RECONCILIATION_V1'],
-        env
-      );
-      expect(reconcileApply.status).not.toBe(0);
-      expect(fsSync.existsSync(dbPath)).toBe(false);
-
       // rescan.ts on missing DB
       const rescanResult = runTsxScript('src/scripts/rescan.ts', [], env);
       expect(rescanResult.status).not.toBe(0);
-      expect(fsSync.existsSync(dbPath)).toBe(false);
-
-      // local-ingest.ts on missing DB
-      const ingestResult = runTsxScript('src/scripts/local-ingest.ts', ['jobs'], env);
-      expect(ingestResult.status).not.toBe(0);
       expect(fsSync.existsSync(dbPath)).toBe(false);
 
       // resource-catalog-worker.ts on missing DB
@@ -1101,7 +1079,6 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
       const { serveReelMedia } = await import('../src/routes/reel-media.js');
       const { scannerService } = await import('../src/services/scanner-service.js');
       const { derivativeMigrationService } = await import('../src/services/derivative-migration-service.js');
-      const { LocalIngestService } = await import('../src/services/local-ingest-service.js');
       const { LocalFolderAdmissionService } = await import('../src/services/local-folder-admission-service.js');
       const { LocalAdmissionWebService } = await import('../src/services/local-admission-web-service.js');
       const { LocalReviewWebService } = await import('../src/services/local-review-web-service.js');
@@ -1250,10 +1227,6 @@ describe.sequential('W1-S2A persistence fail-closed, init-db, auth state machine
         expect(() => scannerService.handleStartup('startup')).toThrow(expect.objectContaining({ code: 'DATABASE_UNAVAILABLE' }));
         await expect(scannerService.scanAll('manual')).rejects.toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
         await expect(derivativeMigrationService.cleanupStaleDerivatives()).rejects.toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
-
-        const ingest = new LocalIngestService(databaseManager.connection);
-        await expect(ingest.recoverInterruptedJobs()).rejects.toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
-        await expect(ingest.scanInbox()).rejects.toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
 
         const folderAdmission = new LocalFolderAdmissionService(databaseManager.connection, galleryRoot);
         await expect(folderAdmission.apply({})).rejects.toMatchObject({ code: 'DATABASE_UNAVAILABLE' });

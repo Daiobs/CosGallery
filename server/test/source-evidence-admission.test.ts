@@ -132,27 +132,35 @@ describe.sequential('source evidence through the real local-admission checkpoint
   });
 
   it('reuses an existing SourceWork through real admission, then retains its fulfillment and history after partial observation', async () => {
-    const { ArchiveCatalogService } = await import('../src/services/archive-catalog-service.js');
-    const { ArchiveDownloadTaskService } = await import('../src/services/archive-download-task-service.js');
+    const { fulfillmentValidSql } = await import('../src/services/archive-local-fulfillment-service.js');
     const postId = String(910000 + creatorId); const title = 'Established Work';
-    const catalog = new ArchiveCatalogService(manager.connection); catalog.importCostuanRecord(sourceRecord(title, postId), { expectedCreatorId: creatorId });
-    const source = manager.connection.prepare('SELECT s.* FROM archive_catalog_source_works s JOIN archive_catalog_collections c ON c.id=s.collection_id WHERE c.creator_id=?').get(creatorId)!;
-    const downloads = new ArchiveDownloadTaskService(manager.connection); downloads.planMissing({ creatorIds: [creatorId], targetRoot: inputRoot });
-    const task = manager.connection.prepare('SELECT id FROM archive_catalog_download_tasks WHERE source_work_id=?').get(source.id)!;
-    manager.connection.prepare("UPDATE archive_catalog_download_tasks SET status='staged',claimed_by='synthetic-history',attempt_count=2 WHERE id=?").run(task.id);
+    const now = '2026-09-01T00:00:00.000Z';
+    const colId = Number(manager.connection.prepare(
+      "INSERT INTO archive_catalog_collections(creator_id,source,source_collection_id,title,observed_at,is_active,created_at,updated_at) VALUES(?,'costuan',?,?,?,1,?,?)"
+    ).run(creatorId, postId, `${creatorName}合集`, now, now, now).lastInsertRowid);
+    const seededWorkId = Number(manager.connection.prepare(
+      'INSERT INTO archive_catalog_works(creator_id,display_title,created_at,updated_at) VALUES(?,?,?,?)'
+    ).run(creatorId, title, now, now).lastInsertRowid);
+    const seededSourceId = Number(manager.connection.prepare(
+      "INSERT INTO archive_catalog_source_works(work_id,collection_id,source,source_work_id,source_order,source_order_label,source_title,raw_title,is_active,first_seen_at,last_seen_at) VALUES(?,?,'costuan','NO.001',1,'NO.001',?,?,1,?,?)"
+    ).run(seededWorkId, colId, title, `${creatorName} NO.001 ${title}`, now, now).lastInsertRowid);
+    const source = { id: seededSourceId, work_id: seededWorkId };
+    const taskId = Number(manager.connection.prepare(
+      "INSERT INTO archive_catalog_download_tasks(source_work_id,provider,target_root,target_relative_directory,target_filename,status,claimed_by,attempt_count,created_at,updated_at) VALUES(?,'baidu',?,?,'001.7z','staged','synthetic-history',2,?,?)"
+    ).run(source.id, inputRoot, creatorName, now, now).lastInsertRowid);
     const history = rows('archive_catalog_download_tasks');
     const observation = save(`https://www.costuan.com/${postId}.html`, 'costuan', `NO.001 ${title}`);
     const p = confirm(await preview([`${creatorName} Local NO.099`], observation.id));
     Object.assign(p.items[0], { displayTitle: title, identity: { kind: 'existing', sourceWorkId: Number(source.id) },
-      acceptVersions: [{ sourceWorkId: Number(source.id), taskIds: [Number(task.id)], reason: 'Exact user acceptance, not byte equality' }] });
+      acceptVersions: [{ sourceWorkId: Number(source.id), taskIds: [taskId], reason: 'Exact user acceptance, not byte equality' }] });
     const result = await admission.apply(p); expect(result.items[0].work_id).toBe(source.work_id);
     evidence.mapEntry({ observationId: observation.id, creatorId, workId: Number(source.work_id), sourceWorkId: Number(source.id), entryKey: 'line-1', key: `precise-${creatorId}`, reason: 'Confirmed exact source identity' });
-    expect(downloads.get(Number(task.id))?.acquisitionState).toBe('local_satisfied');
+    expect(manager.connection.prepare(`SELECT ${fulfillmentValidSql('s')} AS ok FROM archive_catalog_source_works s WHERE s.id=?`).get(source.id)).toEqual({ ok: 1 });
     const preservedSources = rows('archive_catalog_source_works');
     evidence.save({ creatorId, requestId: `partial-refresh-${creatorId}`, record: { platform: 'costuan', pageUrl: observation.pageUrl,
       pageTitle: observation.pageTitle, method: 'manual', rawDirectoryText: 'Unknown extra content\nNO.018-NO.026 Bundle' } });
     expect(rows('archive_catalog_source_works')).toEqual(preservedSources); expect(rows('archive_catalog_download_tasks')).toEqual(history);
-    expect(downloads.get(Number(task.id))?.acquisitionState).toBe('local_satisfied');
+    expect(manager.connection.prepare(`SELECT ${fulfillmentValidSql('s')} AS ok FROM archive_catalog_source_works s WHERE s.id=?`).get(source.id)).toEqual({ ok: 1 });
     expect(manager.connection.prepare('SELECT COUNT(*) n FROM archive_catalog_works WHERE creator_id=?').get(creatorId)?.n).toBe(1);
   });
 });

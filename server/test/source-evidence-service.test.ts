@@ -4,7 +4,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { schemaSql } from '../src/db/schema.js';
 import { sourceEvidenceSchemaSql } from '../src/db/source-evidence-schema.js';
 import { SourceEvidenceService } from '../src/services/source-evidence-service.js';
-import { ArchiveMetadataTaskService } from '../src/services/archive-metadata-task-service.js';
 
 describe('source evidence persists independently from precise catalog and admission',()=>{
   let db:DatabaseSync,service:SourceEvidenceService;
@@ -148,21 +147,6 @@ describe('source evidence persists independently from precise catalog and admiss
     expect(service.list({creatorId:2}).total).toBe(0);
     expect(db.prepare('SELECT total_changes() n').get()).toEqual(changes);
     expect(db.prepare('EXPLAIN QUERY PLAN SELECT id FROM source_evidence_observations WHERE candidate_creator_id=? ORDER BY id DESC LIMIT ? OFFSET ?').all(1,20,0).map(row=>row.detail).join(' ')).toContain('idx_source_evidence_creator');
-  });
-  it('metadata bridge receipt keeps claim/round untouched, rejects foreign worker and old attempt',()=>{
-    const metadata=new ArchiveMetadataTaskService(db);
-    const planned=metadata.planSelected({creatorIds:[1],requestId:'round'});
-    const task=metadata.claim({workerId:'worker',taskIds:planned.taskIds,rounds:planned.items.map(item=>({taskId:item.task!.id,checkRoundId:item.task!.checkRoundId!}))})[0];
-    const input={id:task.id,workerId:'worker',expectedAttempt:task.attemptCount,canonicalCreatorId:1,requestId:'receipt',record:record({method:'plugin'})};
-    const before=business();
-    const first=metadata.recordSourceEvidence(input);
-    expect(metadata.recordSourceEvidence(input).observation.id).toBe(first.observation.id);
-    expect(business()).toEqual(before);
-    for(const change of [{workerId:'other'},{expectedAttempt:999},{canonicalCreatorId:2}])expect(()=>metadata.recordSourceEvidence({...input,...change})).toThrow();
-    metadata.report({id:task.id,workerId:'worker',expectedAttempt:task.attemptCount,status:'failed',error:'資料已記錄，精確補缺待確認'});
-    expect(()=>metadata.recordSourceEvidence(input)).toThrow();
-    expect(table('archive_catalog_works')).toHaveLength(3);
-    expect(table('archive_catalog_download_tasks')).toHaveLength(0);
   });
   it('rolling back observation or link transaction leaves no partial provenance',()=>{
     db.exec('BEGIN');create();db.exec('ROLLBACK');

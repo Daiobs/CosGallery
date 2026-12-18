@@ -9,14 +9,14 @@ import * as api from '../api/managed-creators';
 import { useAuthStore } from '../stores/auth';
 import { pinia } from '../stores/pinia';
 import { creator,payload,editingState,deferred } from '../components/creator-panel-test-fixtures';
-vi.mock('../api/gallery',()=>({fetchArchiveCatalog:vi.fn(),fetchArchiveCatalogCreator:vi.fn(),planArchiveDownloadTasks:vi.fn(),fetchLocalIngestSettings:vi.fn()}));
+vi.mock('../api/gallery',()=>({fetchArchiveCatalog:vi.fn(),fetchArchiveCatalogCreator:vi.fn()}));
 vi.mock('../api/local-admission',()=>({fetchAdmissionBatches:vi.fn()}));
 vi.mock('../api/managed-creators',()=>({fetchManagedCreatorEditingState:vi.fn(),saveManagedCreatorProfile:vi.fn(),saveManagedCreatorDirectories:vi.fn()}));
 const button=(w:ReturnType<typeof mount>,text:string)=>w.findAll('button').find(item=>item.text()===text)!;
 async function setup(query='manageCreator=1&manageTab=profile&rosterPage=2&rosterPreference=liked') {
   const router=createRouter({history:createMemoryHistory(),routes:[{path:'/archive-catalog',component:ArchiveCatalogView},{path:'/creator-admission/local/:id',component:{template:'<p>Local admission destination</p>'}}]});
   await router.push('/archive-catalog?'+query);await router.isReady();
-  const w=mount(RouterView,{global:{plugins:[router,pinia],stubs:{ResourceCatalog:{template:'<div data-test="resource-catalog" />'},FirstCollectionSelector:true,SourceEvidencePanel:true}}});await flushPromises();return{w,router};
+  const w=mount(RouterView,{global:{plugins:[router,pinia],stubs:{ResourceCatalog:{template:'<div data-test="resource-catalog" />'},SourceEvidencePanel:true}}});await flushPromises();return{w,router};
 }
 describe('management panel real router context and draft guards',()=>{
   enableAutoUnmount(afterEach);

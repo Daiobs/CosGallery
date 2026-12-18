@@ -448,6 +448,7 @@ describe.sequential('Post-PR34 Autonomous RSI regressions (Clues A, C, D, F + Ho
     //    and getImageDetail hidden-cover check matches folderAvatarImageId against mediaItems[].imageId (NOT post.id!)
     const { galleryService } = await import('../src/services/gallery-service.js');
     const { imageRepository } = await import('../src/db/repositories.js');
+    await fs.mkdir(path.join(gallery, 'AvatarFolder'), { recursive: true });
     db.prepare(
       `INSERT INTO folders(id, slug, name, folder_path, role, volume_id, avatar_image_id)
        VALUES(700, 'avatar-folder', 'AvatarFolder', 'AvatarFolder', 'normal', 1, NULL)`
@@ -498,49 +499,6 @@ describe.sequential('Post-PR34 Autonomous RSI regressions (Clues A, C, D, F + Ho
     } finally {
       hiddenCoverSpy.mockRestore();
     }
-
-    // 6. Horizontal W1: LocalSourceReuseService treats differing Windows path casing as equal
-    const { LocalSourceReuseService } = await import('../src/services/local-source-reuse-service.js');
-    const reuseFolder = path.join(gallery, 'SynthCreatorRSI', 'CaseTestWork');
-    const reuseImg = path.join(reuseFolder, '01.jpg');
-    await createSyntheticJpeg(reuseImg);
-    const imgStat = await fs.stat(reuseImg);
-
-    db.prepare(
-      `INSERT INTO folders(id, slug, name, folder_path, role, volume_id)
-       VALUES(701, 'case-folder', 'SynthCreatorRSI', 'SynthCreatorRSI', 'normal', 1)`
-    ).run();
-    db.prepare(
-      `INSERT INTO images(id, folder_id, filename, extension, relative_path, absolute_path, thumbnail_path, preview_path, width, height, file_size, mime_type, media_type, checksum_or_fingerprint, mtime_ms, first_seen_at, sort_timestamp)
-       VALUES(9051, 701, '01.jpg', '.jpg', 'SynthCreatorRSI/CaseTestWork/01.jpg', ?, 'bb/01.webp', 'bb/01-p.webp', 64, 64, ?, 'image/jpeg', 'image', 'fp-9051', ?, '2026-01-01T00:00:00Z', ?)`
-    ).run(reuseImg, imgStat.size, imgStat.mtimeMs, Math.round(imgStat.mtimeMs));
-    db.prepare(
-      `INSERT INTO posts(id, folder_id, post_type, source_path, sort_timestamp)
-       VALUES(802, 701, 'carousel', 'SynthCreatorRSI/CaseTestWork', ?)`
-    ).run(Math.round(imgStat.mtimeMs));
-    db.prepare(`INSERT INTO post_items(post_id, image_id, position) VALUES(802, 9051, 1)`).run();
-    db.prepare(
-      `INSERT INTO archive_catalog_works(id, creator_id, display_title, title_policy, created_at, updated_at)
-       VALUES(13, ?, 'CaseTestWork', 'auto', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
-    ).run(creatorId);
-    db.prepare(
-      `INSERT INTO archive_catalog_local_creator_folders(id, creator_id, root_path, relative_path, absolute_path, folder_name, match_status, is_active, scanned_at, volume_id)
-       VALUES(301, ?, ?, 'SynthCreatorRSI', ?, 'SynthCreatorRSI', 'matched', 1, '2026-01-01T00:00:00Z', 1)`
-    ).run(creatorId, gallery, path.join(gallery, 'SynthCreatorRSI'));
-    const flippedAbsPath =
-      process.platform === 'win32'
-        ? reuseFolder.replace(/^([A-Za-z]):/, (_, d: string) => `${d === d.toLowerCase() ? d.toUpperCase() : d.toLowerCase()}:`)
-        : reuseFolder;
-    db.prepare(
-      `INSERT INTO archive_catalog_local_works(id, local_creator_folder_id, work_id, post_id, folder_name, relative_path, absolute_path, image_count, video_count, total_bytes, match_status, provenance_json, is_active, scanned_at, created_at, updated_at)
-       VALUES(401, 301, 13, 802, 'CaseTestWork', 'CaseTestWork', ?, 1, 0, ?, 'matched', ?, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`
-    ).run(flippedAbsPath, imgStat.size, JSON.stringify({ acceptExistingVersion: true }));
-
-    probeSnapshotSpy.mockClear();
-    const reuseSvc = new LocalSourceReuseService(db);
-    const precomputed = reuseSvc.prepareLocalAvailabilityForCreators([creatorId]);
-    expect(probeSnapshotSpy).not.toHaveBeenCalled();
-    expect(precomputed.get(401)?.availability).toBe('online_usable');
 
     // 7. Clue C1: lazy-derivatives rejects queued generation with 503 SERVER_SHUTTING_DOWN when draining,
     //    and waitForInflightLazyGenerations / waitForInflightReelRemuxes resolve cleanly!

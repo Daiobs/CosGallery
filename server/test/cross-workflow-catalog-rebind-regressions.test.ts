@@ -123,7 +123,6 @@ describe.sequential(
       const { scannerService } = await import('../src/services/scanner-service.js');
       const { watcherService } = await import('../src/services/watcher-service.js');
       const { ArchiveCatalogService } = await import('../src/services/archive-catalog-service.js');
-      const { ArchiveDownloadTaskService } = await import('../src/services/archive-download-task-service.js');
       const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
       const { MediaTrashService } = await import('../src/services/media-trash-service.js');
       const { ResourceCatalogBuilder } = await import('../src/services/resource-catalog-builder.js');
@@ -159,18 +158,69 @@ describe.sequential(
         repositories,
         scannerService,
         ArchiveCatalogService,
-        ArchiveDownloadTaskService,
         ManagedCreatorService,
         MediaTrashService,
         ResourceCatalogBuilder
       };
     }
 
-    it('protects Vol 1->Vol 2 moved creator, guards empty/attachment-only/last-media-trashed dirs without auto-fulfillment or blind redownload, AND plans genuinely missing work cleanly in one scanAllAndRefreshCatalog pass', async () => {
+    it('protects Vol 1->Vol 2 moved creator and guards empty/attachment-only/last-media-trashed dirs without auto-fulfillment in one scanAllAndRefreshCatalog pass', async () => {
       const env = await initTwoVolumeScanEnv();
-      const catalog = new env.ArchiveCatalogService(env.conn);
-      const tasks = new env.ArchiveDownloadTaskService(env.conn);
       const managed = new env.ManagedCreatorService(env.conn, env.dirs.GALLERY_ROOT);
+
+      function seedCollection(
+        creatorId: number,
+        creatorName: string,
+        postId: string,
+        works: Array<{ order: number; sourceOrder: string; label: string }>
+      ) {
+        const now = '2026-10-01T00:00:00.000Z';
+        const collectionId = Number(
+          env.conn
+            .prepare(
+              `INSERT INTO archive_catalog_collections (
+                 creator_id, source, source_collection_id, title, observed_at, is_active, created_at, updated_at
+               ) VALUES (?, 'costuan', ?, ?, ?, 1, ?, ?)`
+            )
+            .run(creatorId, postId, `${creatorName} COSPLAY写真合集[${works.length}套][持续更新]`, now, now, now)
+            .lastInsertRowid
+        );
+        env.conn
+          .prepare(
+            `INSERT INTO archive_catalog_deliveries (
+               collection_id, provider, delivery_key, delivery_type, status, source_folder_name, destination_path, first_seen_at, last_seen_at
+             ) VALUES (?, 'baidu', ?, 'share-folder', 'saved', ?, '我的网盘/cos图集', ?, ?)`
+          )
+          .run(collectionId, creatorName, creatorName, now, now);
+        for (const work of works) {
+          const workId = Number(
+            env.conn
+              .prepare(
+                `INSERT INTO archive_catalog_works (creator_id, display_title, created_at, updated_at)
+                 VALUES (?, ?, ?, ?)`
+              )
+              .run(creatorId, work.label, now, now).lastInsertRowid
+          );
+          env.conn
+            .prepare(
+              `INSERT INTO archive_catalog_source_works (
+                 work_id, collection_id, source, source_work_id, source_order, source_order_label,
+                 source_title, raw_title, is_active, first_seen_at, last_seen_at
+               ) VALUES (?, ?, 'costuan', ?, ?, ?, ?, ?, 1, ?, ?)`
+            )
+            .run(
+              workId,
+              collectionId,
+              `${postId}:${work.sourceOrder}`,
+              work.order,
+              work.sourceOrder,
+              work.label,
+              `${creatorName} ${work.sourceOrder} ${work.label}`,
+              now,
+              now
+            );
+        }
+      }
 
       // 1. Seed baseline Vol 1 + Vol 2 media (5 stable anchor creators on Vol 1 keep R1-R4 healthy)
       await writeJpeg(env.dirs.GALLERY_ROOT, 'CreatorMoved/CreatorMoved NO.001 MoveAlpha/01.jpg', tinyJpegA);
@@ -194,24 +244,11 @@ describe.sequential(
       const creatorMixed = managed.create({ name: 'CreatorMixed', rating: 'R15', preference: 'liked' });
       managed.create({ name: 'CreatorVol2Keep', rating: 'R15', preference: 'liked' });
 
-      // Import CreatorMoved source catalog WITH a live, usable Baidu delivery (status = 'saved').
-      // If Vol 1->Vol 2 move mistakenly deactivated Vol 1 LocalWorks, planMissing WOULD plan redownloads for CreatorMoved!
-      catalog.importCostuanRecord({
-        creatorName: 'CreatorMoved',
-        costuan: {
-          postId: 'col-row2-moved',
-          title: 'CreatorMoved COSPLAY写真合集[2套][持续更新]',
-          works: [
-            { order: 1, sourceOrder: 'NO.001', label: 'MoveAlpha' },
-            { order: 2, sourceOrder: 'NO.002', label: 'MoveBeta' }
-          ]
-        },
-        baidu: {
-          sourceFolderName: 'CreatorMoved',
-          destinationPath: '我的网盘/cos图集',
-          status: 'saved'
-        }
-      });
+      // Seed CreatorMoved source catalog WITH a live, usable Baidu delivery (status = 'saved').
+      seedCollection(creatorMoved.id, 'CreatorMoved', 'col-row2-moved', [
+        { order: 1, sourceOrder: 'NO.001', label: 'MoveAlpha' },
+        { order: 2, sourceOrder: 'NO.002', label: 'MoveBeta' }
+      ]);
 
       // Baseline initial scan via real web entrypoint
       const initial = await env.scannerService.scanAllAndRefreshCatalog('initial', {
@@ -284,38 +321,17 @@ describe.sequential(
         copyCount: item.copyCount
       }));
       expect(env.repositories.canonicalCreatorGalleryRepository.countVisibleWorks(creatorMoved.id)).toBe(2);
-      expect(tasks.list({ creatorId: creatorMoved.id, limit: 20 }).total).toBe(0);
 
       // 2. Prepare combined §4.5 + §5.3 + genuine missing work state BEFORE the unified scanAllAndRefreshCatalog call:
-      // 2a. Import CreatorMixed's 7 Costuan source works with live 'saved' Baidu delivery:
-      //     NO.001 = empty dir + pending task
-      //     NO.002 = attachment-only dir (.txt/.nfo) + claimed task
-      //     NO.003 = last-media-trashed dir (via real MediaTrashService.trash) + failed task
-      //     NO.004 = empty dir + NO task (proves NO blind redownload)
-      //     NO.005 = attachment-only dir + NO task (proves NO blind redownload)
-      //     NO.006 = last-media-trashed dir + NO task (proves NO blind redownload)
-      //     NO.007 = genuinely missing dir + NO task (proves genuine planning succeeds cleanly!)
-      catalog.importCostuanRecord({
-        creatorName: 'CreatorMixed',
-        costuan: {
-          postId: 'col-row2-mixed',
-          title: 'CreatorMixed COSPLAY写真合集[7套][持续更新]',
-          works: [
-            { order: 1, sourceOrder: 'NO.001', label: 'EmptyWithPending' },
-            { order: 2, sourceOrder: 'NO.002', label: 'AttachWithClaimed' },
-            { order: 3, sourceOrder: 'NO.003', label: 'TrashedLastWithFailed' },
-            { order: 4, sourceOrder: 'NO.004', label: 'EmptyNoTask' },
-            { order: 5, sourceOrder: 'NO.005', label: 'AttachNoTask' },
-            { order: 6, sourceOrder: 'NO.006', label: 'TrashedLastNoTask' },
-            { order: 7, sourceOrder: 'NO.007', label: 'TrulyMissing' }
-          ]
-        },
-        baidu: {
-          sourceFolderName: 'CreatorMixed',
-          destinationPath: '我的网盘/cos图集',
-          status: 'saved'
-        }
-      });
+      seedCollection(creatorMixed.id, 'CreatorMixed', 'col-row2-mixed', [
+        { order: 1, sourceOrder: 'NO.001', label: 'EmptyWithPending' },
+        { order: 2, sourceOrder: 'NO.002', label: 'AttachWithClaimed' },
+        { order: 3, sourceOrder: 'NO.003', label: 'TrashedLastWithFailed' },
+        { order: 4, sourceOrder: 'NO.004', label: 'EmptyNoTask' },
+        { order: 5, sourceOrder: 'NO.005', label: 'AttachNoTask' },
+        { order: 6, sourceOrder: 'NO.006', label: 'TrashedLastNoTask' },
+        { order: 7, sourceOrder: 'NO.007', label: 'TrulyMissing' }
+      ]);
 
       const mixedSources = env.conn
         .prepare(
@@ -426,7 +442,7 @@ describe.sequential(
           )
           .get(sourceWorkId) as { legacy_covered: number; needs_acquisition: number; acquisition_held: number };
 
-      const assertCombinedInvariants = (expectedMissingTaskStatus: 'pending' | 'claimed') => {
+      const assertCombinedInvariants = () => {
         // --- §5.3 invariants for CreatorMoved ---
         expect(
           env.conn
@@ -466,8 +482,6 @@ describe.sequential(
           }))
         ).toEqual(movedResourceBefore);
         expect(env.repositories.canonicalCreatorGalleryRepository.countVisibleWorks(creatorMoved.id)).toBe(2);
-        // Zero redownload tasks planned for CreatorMoved despite live 'saved' Baidu delivery!
-        expect(tasks.list({ creatorId: creatorMoved.id, limit: 20 }).total).toBe(0);
 
         // --- §4.5 invariants for CreatorMixed NO.001..NO.006 ---
         expect(evalFlags(sEmptyPending.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
@@ -477,22 +491,17 @@ describe.sequential(
         expect(evalFlags(sAttachNoTask.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
         expect(evalFlags(sTrashedNoTask.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
 
-        expect(tasks.get(pendingTaskId)).toMatchObject({
-          status: 'pending',
-          acquisitionState: 'review_required'
-        });
-        expect(tasks.get(claimedTaskId)).toMatchObject({
-          status: 'claimed',
-          claimedBy: 'worker-row2-live',
-          claimedAt: '2026-10-01T01:00:00.000Z',
-          acquisitionState: 'review_required'
-        });
-        expect(tasks.get(failedTaskId)).toMatchObject({
-          status: 'failed',
-          lastError: 'baidu 504 gateway timeout',
-          acquisitionState: 'review_required'
-        });
-        // NO blind redownload created for empty (NO.004), attachment-only (NO.005), or last-media-trashed (NO.006) dirs!
+        expect(
+          env.conn.prepare('SELECT id, status, claimed_by, last_error FROM archive_catalog_download_tasks WHERE id IN (?, ?, ?) ORDER BY id').all(
+            pendingTaskId,
+            claimedTaskId,
+            failedTaskId
+          )
+        ).toEqual([
+          { id: pendingTaskId, status: 'pending', claimed_by: null, last_error: null },
+          { id: claimedTaskId, status: 'claimed', claimed_by: 'worker-row2-live', last_error: null },
+          { id: failedTaskId, status: 'failed', claimed_by: null, last_error: 'baidu 504 gateway timeout' }
+        ]);
         for (const noTaskSource of [sEmptyNoTask, sAttachNoTask, sTrashedNoTask]) {
           expect(
             env.conn
@@ -501,19 +510,8 @@ describe.sequential(
           ).toBeUndefined();
         }
 
-        // --- Genuinely missing work NO.007 IS planned cleanly ---
+        // --- Genuinely missing work NO.007 is unheld and missing ---
         expect(evalFlags(sTrulyMissing.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 0 });
-        const missingTaskRow = env.conn
-          .prepare('SELECT id, status, target_filename FROM archive_catalog_download_tasks WHERE source_work_id = ?')
-          .get(sTrulyMissing.id) as { id: number; status: string; target_filename: string } | undefined;
-        expect(missingTaskRow).toBeDefined();
-        expect(missingTaskRow!.status).toBe(expectedMissingTaskStatus);
-        expect(missingTaskRow!.target_filename).toBe('007.7z');
-        expect(tasks.get(missingTaskRow!.id)).toMatchObject({
-          status: expectedMissingTaskStatus,
-          acquisitionState: 'required'
-        });
-        expect(tasks.list({ creatorId: creatorMixed.id, limit: 20 }).total).toBe(4);
       };
 
       // 3. Run Vol 1-scoped real web entrypoint `scanAllAndRefreshCatalog({ volumeId: 1 })`
@@ -534,17 +532,8 @@ describe.sequential(
             && entry.targetVolumeIds.includes(2)
         )
       ).toBe(true);
-      // Phase 2A: scanAllAndRefreshCatalog reconciles local catalog without auto-generating legacy Costuan download tasks;
-      // explicitly invoke tasks.planMissing to verify §5.3 + §4.5 guard invariants still hold.
       expect('plan' in (vol1Scan.archiveCatalog ?? {})).toBe(false);
-      const vol1Plan = tasks.planMissing({ targetRoot: env.dirs.INBOX_ROOT });
-      expect(vol1Plan).toMatchObject({
-        created: 1,
-        reconciledLocal: 0,
-        removedOutOfScope: 0
-      });
-
-      assertCombinedInvariants('pending');
+      assertCombinedInvariants();
 
       // 4. Run full multi-volume `scanAllAndRefreshCatalog()` (scans BOTH Vol 1 & Vol 2) -> strictly idempotent
       const fullScan = await env.scannerService.scanAllAndRefreshCatalog('manual', {
@@ -556,21 +545,10 @@ describe.sequential(
       expect(fullScan.catalogError).toBeNull();
       expect(fullScan.safetyGuard).toBeNull();
       expect('plan' in (fullScan.archiveCatalog ?? {})).toBe(false);
-      expect(tasks.planMissing({ targetRoot: env.dirs.INBOX_ROOT })).toMatchObject({
-        created: 0,
-        reconciledLocal: 0,
-        removedOutOfScope: 0
-      });
-      assertCombinedInvariants('pending');
+      assertCombinedInvariants();
 
-      // 5. Claiming tasks ONLY claims genuinely missing NO.005, NEVER claims held NO.001!
-      const claimed = tasks.claim({ workerId: 'worker-row2-claimer', limit: 10 });
-      expect(claimed.map((t) => t.sourceWorkId)).toEqual([sTrulyMissing.id]);
-      expect(() => tasks.claim({ workerId: 'worker-row2-claimer', seedTaskId: pendingTaskId })).toThrow(/复核/);
-      assertCombinedInvariants('claimed');
-
-      // 6. Positive recovery: add real JPEG into NO.001 EmptyWithPending -> next scanAllAndRefreshCatalog
-      //    indexes it; explicit planMissing fulfills ONLY NO.001 to 'ingested', while keeping NO.002/NO.003/NO.004 & CreatorMoved protected!
+      // 5. Positive recovery: add real JPEG into NO.001 EmptyWithPending -> next scanAllAndRefreshCatalog
+      //    indexes it and settles legacy_covered for NO.001 while keeping NO.002..NO.006 & CreatorMoved protected!
       await writeJpeg(
         env.dirs.GALLERY_ROOT,
         'CreatorMixed/CreatorMixed NO.001 EmptyWithPending/01.jpg',
@@ -583,25 +561,9 @@ describe.sequential(
       expect(recoveryScan.lastScan?.status).toBe('completed');
       expect(recoveryScan.catalogError).toBeNull();
       expect('plan' in (recoveryScan.archiveCatalog ?? {})).toBe(false);
-      expect(tasks.planMissing({ targetRoot: env.dirs.INBOX_ROOT })).toMatchObject({
-        created: 0,
-        reconciledLocal: 1,
-        removedOutOfScope: 0
-      });
-
-      expect(tasks.get(pendingTaskId)?.status).toBe('ingested');
       expect(evalFlags(sEmptyPending.id)).toEqual({ legacy_covered: 1, needs_acquisition: 0, acquisition_held: 0 });
-      // Other guarded items & moved creator remain strictly intact!
-      expect(tasks.get(claimedTaskId)).toMatchObject({
-        status: 'claimed',
-        claimedBy: 'worker-row2-live',
-        acquisitionState: 'review_required'
-      });
-      expect(tasks.get(failedTaskId)).toMatchObject({
-        status: 'failed',
-        lastError: 'baidu 504 gateway timeout',
-        acquisitionState: 'review_required'
-      });
+      expect(evalFlags(sAttachClaimed.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
+      expect(evalFlags(sTrashedFailed.id)).toEqual({ legacy_covered: 0, needs_acquisition: 1, acquisition_held: 1 });
       expect(
         env.conn
           .prepare('SELECT id FROM archive_catalog_download_tasks WHERE source_work_id = ?')
@@ -612,7 +574,6 @@ describe.sequential(
           .prepare('SELECT is_active FROM archive_catalog_local_creator_folders WHERE id = ?')
           .get(lcfMoved.id)
       ).toEqual({ is_active: 1 });
-      expect(tasks.list({ creatorId: creatorMoved.id, limit: 20 }).total).toBe(0);
     }, 60_000);
   }
 );

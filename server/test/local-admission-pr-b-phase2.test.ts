@@ -8,8 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { schemaSql } from '../src/db/schema.js';
 import { LocalAdmissionTitleCandidates } from '../src/services/local-admission-title-candidates.js';
 import { parseWorkTitle } from '../src/utils/work-title.js';
-import { createAdvertisementRuleMatcher, isRiskyGenericImageFilename } from '../src/utils/local-advertisements.js';
-import { createStagingMoveManifest, readStagingMoveManifest } from '../src/services/local-ingest-staging-move.js';
+import { isRiskyGenericImageFilename } from '../src/utils/local-advertisements.js';
 
 describe.sequential('PR-B local admission phase 2 (B1 dynamic ad rules, B2 waiting preview, B3 weak recall)', () => {
   let root: string;
@@ -356,70 +355,6 @@ describe.sequential('PR-B local admission phase 2 (B1 dynamic ad rules, B2 waiti
     const completedItem1 = service.items(draft.id).items.find((i) => i.sourceRelativePath === set1)!;
     expect(completedItem1.ads.map((a) => a.relativePath)).toEqual(['site_promo_2026.jpg']);
     expect(completedItem1.previewSamples).toBeUndefined();
-
-    // 9. Stage 3 staging-move recovery compatibility when custom rule is soft-disabled
-    const stageRoot = path.join(root, 'stage3-compat-test');
-    const levelTwoRoot = path.join(stageRoot, 'extracted');
-    const contentRoot = path.join(levelTwoRoot, 'work');
-    const targetWorkDir = path.join(stageRoot, 'target');
-    await fs.mkdir(contentRoot, { recursive: true });
-    await fs.mkdir(targetWorkDir, { recursive: true });
-    const stageMainSize = await makeJpeg(path.join(contentRoot, 'main.jpg'), { width: 32, height: 32 });
-    const stageAdSize = await makeJpeg(path.join(contentRoot, 'site_promo_2026.jpg'), { width: 48, height: 64, color: '#aa3333' });
-    const activeStageMatcher = createAdvertisementRuleMatcher([
-      {
-        id: createdRule.id,
-        filename: 'site_promo_2026.jpg',
-        normalizedFilename: 'site_promo_2026.jpg',
-        matchMode: 'filename_size',
-        fileSize: stageAdSize,
-        isBuiltin: false,
-        isEnabled: true
-      }
-    ]);
-    const disabledStageMatcher = createAdvertisementRuleMatcher([
-      {
-        id: createdRule.id,
-        filename: 'site_promo_2026.jpg',
-        normalizedFilename: 'site_promo_2026.jpg',
-        matchMode: 'filename_size',
-        fileSize: stageAdSize,
-        isBuiltin: false,
-        isEnabled: false
-      }
-    ]);
-    const baseBinding = {
-      jobId: 99,
-      sourceWorkId: 101,
-      archiveDownloadTaskId: 202,
-      sourceArchiveSha256: 'a'.repeat(64),
-      targetPath: targetWorkDir,
-      processingPath: stageRoot,
-      levelTwoRoot
-    };
-    await createStagingMoveManifest(
-      { ...baseBinding, adMatcher: activeStageMatcher },
-      contentRoot,
-      [
-        { relativePath: 'main.jpg', kind: 'image', size: stageMainSize },
-        { relativePath: 'site_promo_2026.jpg', kind: 'advertisement', size: stageAdSize }
-      ],
-      {
-        sourceWorkId: 101,
-        archiveDownloadTaskId: 202,
-        sourceArchiveSha256: 'a'.repeat(64),
-        plannedTargetPath: targetWorkDir,
-        readyPath: path.join(stageRoot, 'ready'),
-        imageCount: 1,
-        videoCount: 0,
-        totalMediaCount: 1,
-        totalBytes: stageMainSize,
-        warnings: []
-      }
-    );
-    // Reading the staging manifest after the custom ad rule is soft-disabled MUST still succeed!
-    const parsedManifest = await readStagingMoveManifest({ ...baseBinding, adMatcher: disabledStageMatcher });
-    expect(parsedManifest?.files.find((f) => f.relativePath === 'site_promo_2026.jpg')?.kind).toBe('advertisement');
 
     // Re-enable rule and verify suspected-ads reports existingDisabledRuleId cleanly when disabled
     const reEnableRes = await fetch(`${baseUrl}/api/admin/local-admission/ad-rules/${createdRule.id}`, {

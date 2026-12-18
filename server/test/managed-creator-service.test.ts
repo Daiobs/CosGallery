@@ -3,9 +3,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { schemaSql } from '../src/db/schema.js';
 import { ManagedCreatorService } from '../src/services/managed-creator-service.js';
 import { ArchiveCatalogQueryService } from '../src/services/archive-catalog-query-service.js';
-import { ArchiveCatalogService } from '../src/services/archive-catalog-service.js';
-import { ArchiveDownloadTaskService } from '../src/services/archive-download-task-service.js';
-import { ArchiveMetadataTaskService } from '../src/services/archive-metadata-task-service.js';
 import { LocalCreatorFolderBridgeService, normalizedAbsoluteCreatorPath } from '../src/services/local-creator-folder-bridge-service.js';
 import { completeManagedCreatorMigration } from '../src/db/managed-creator-migration.js';
 
@@ -20,8 +17,19 @@ describe('managed creator canonical ownership', () => {
       (creator_id,root_path,relative_path,absolute_path,folder_name,match_status,scanned_at) VALUES(?,'G:/gallery',?,?,?,'matched','fixed')`)
       .run(creatorId,relative,absolute,relative).lastInsertRowid);
   }
-  function importSource(creatorName:string,postId='source1') {
-    return new ArchiveCatalogService(db).importCostuanRecord({creatorName,aliases:[],costuan:{postId,title:`${creatorName}合集`,works:[{order:1,sourceOrder:'NO.001',label:'Test work'}]},baidu:{sourceFolderName:'1',destinationPath:'test',status:'saved'}});
+  function seedSource(creatorId:number,creatorName:string,postId='source1') {
+    const now='2026-09-01T00:00:00.000Z';
+    db.prepare(`INSERT OR IGNORE INTO archive_catalog_creator_sources(creator_id,source,source_creator_id,source_display_name,first_seen_at,last_seen_at) VALUES(?,'costuan',?,?,?,?)`)
+      .run(creatorId,`costuan:${postId}`,creatorName,now,now);
+    db.prepare(`INSERT OR IGNORE INTO archive_catalog_creator_aliases(creator_id,alias,normalized_alias,source,created_at) VALUES(?,?,?,'costuan',?)`)
+      .run(creatorId,creatorName,creatorName.toLocaleLowerCase().replace(/\s+/g,''),now);
+    const colId=Number(db.prepare(`INSERT INTO archive_catalog_collections(creator_id,source,source_collection_id,title,observed_at,is_active,created_at,updated_at) VALUES(?,'costuan',?,?,?,1,?,?)`)
+      .run(creatorId,postId,`${creatorName}合集`,now,now,now).lastInsertRowid);
+    const workId=Number(db.prepare(`INSERT INTO archive_catalog_works(creator_id,display_title,created_at,updated_at) VALUES(?,'Test work',?,?)`)
+      .run(creatorId,now,now).lastInsertRowid);
+    const sourceWorkId=Number(db.prepare(`INSERT INTO archive_catalog_source_works(work_id,collection_id,source,source_work_id,source_order,source_order_label,source_title,raw_title,is_active,first_seen_at,last_seen_at) VALUES(?,?,'costuan','NO.001',1,'NO.001','Test work','Test work',1,?,?)`)
+      .run(workId,colId,now,now).lastInsertRowid);
+    return { colId, workId, sourceWorkId };
   }
   it('excludes seed provenance from displayed source counts but preserves historical identity and search', () => {
     const creator=service.create({name:'Alpha'});
@@ -39,19 +47,11 @@ describe('managed creator canonical ownership', () => {
     const untouched=service.create({name:'Unchecked'});
     const absent=service.create({name:'Not found'});
     const sourced=service.create({name:'With source'});
-    importSource('With source');
+    seedSource(sourced.id,'With source');
     const before=rows('archive_catalog_creator_sources');
     expect(query.listCreators({page:1,limit:50,hasSource:'no'}).items.map(c=>c.id).sort((a,b)=>a-b)).toEqual([untouched.id, absent.id].sort((a,b)=>a-b));
     expect(query.listCreators({page:1,limit:50,hasSource:'yes'}).items.map(c=>c.id)).toEqual([sourced.id]);
     expect(rows('archive_catalog_creator_sources')).toBe(before);
-  });
-  it('never stores collection title fragments as Costuan aliases while retaining real alternate names', () => {
-    const creator=service.create({name:'菌烨tako'});
-    const result=new ArchiveCatalogService(db).importCostuanRecord({creatorName:'菌烨tako',aliases:['菌烨tako写真图片包合集[42套][','菌烨'],costuan:{postId:'411',title:'菌烨tako写真图片包合集[42套][Cosplay][持续更新]',works:[{order:1,sourceOrder:'NO.001',label:'Test'}]},baidu:{sourceFolderName:'130',destinationPath:'test',status:'saved'}});
-    expect(result.matchedCreators).toBe(1);
-    const aliases=query.getCreatorDetail(creator.id)!.aliases.map(a=>a.alias);
-    expect(aliases).toContain('菌烨');
-    expect(aliases.some(a=>a.includes('合集'))).toBe(false);
   });
   it('creates stable manual IDs without files or tasks and persists nullable independent fields', () => {
     const creator=service.create({name:'  Ａlice  ',preference:'kept',rating:null});
@@ -75,10 +75,9 @@ describe('managed creator canonical ownership', () => {
     expect(a.id).not.toBe(b.id);
     expect(()=>service.addAlias(b.id,{alias:'Alice y'})).toThrow('名称或别名');
     expect(query.listCreators({page:1,limit:50,query:'Alice y'}).total).toBe(1);
-    expect(importSource('alice_x').unmatchedCreators).toEqual(['alice_x']);
   });
   it('preserves source and historical aliases on rename and allows only manual alias removal', () => {
-    const creator=service.create({name:'Original'}); importSource('Original');
+    const creator=service.create({name:'Original'}); seedSource(creator.id,'Original');
     const before=rows('archive_catalog_creator_sources');
     const result=service.update(creator.id,{name:'Renamed'});
     expect(result.aliases).toEqual(expect.arrayContaining([expect.objectContaining({alias:'Original',source:'manual-history',editable:false})]));
@@ -88,15 +87,13 @@ describe('managed creator canonical ownership', () => {
     expect(service.deleteAlias(creator.id,added.aliases.find(a=>a.alias==='Temporary')!.id).aliases.some(a=>a.alias==='Temporary')).toBe(false);
     expect(query.listCreators({page:1,limit:50,query:'Original'}).items[0].id).toBe(creator.id);
   });
-  it('searches, detects collisions and matches incoming sources through the canonical row without a manual alias', () => {
+  it('searches and detects collisions through the canonical row without a manual alias', () => {
     const creator = service.create({ name: 'Canonical Person' });
     expect(db.prepare('SELECT alias FROM archive_catalog_creator_aliases WHERE creator_id=?').all(creator.id)).toEqual([]);
     expect(query.listCreators({ page: 1, limit: 50, query: 'Canonical Person' }).items.map(c => c.id)).toEqual([creator.id]);
     expect(() => service.create({ name: 'canonical_person' })).toThrow('名称或别名');
     const other = service.create({ name: 'Other person' });
     expect(() => service.addAlias(other.id, { alias: 'Canonical Person' })).toThrow('名称或别名');
-    expect(importSource('Canonical Person')).toMatchObject({ matchedCreators: 1, addedWorks: 1 });
-    expect(db.prepare('SELECT creator_id FROM archive_catalog_collections').get()?.creator_id).toBe(creator.id);
   });
   it.each(['alice-x', 'Alice_X'])('filters only exact canonical aliases during create and preserves the variant %s', variant => {
     const creator = service.create({ name: 'Alice-X', aliases: [' Ａlice-X ', variant] });
@@ -118,28 +115,16 @@ describe('managed creator canonical ownership', () => {
     expect(db.prepare("SELECT alias FROM archive_catalog_creator_aliases WHERE creator_id=? AND source='manual-history' ORDER BY alias").all(creator.id))
       .toEqual([{ alias: 'Changed' }, { alias: 'Original' }]);
   });
-  it('pins Costuan collection/source identity after names change and never overwrites canonical fields', () => {
-    const creator=service.create({name:'First',preference:'liked',rating:'R18'}); importSource('First');
-    service.update(creator.id,{name:'Chosen',rating:null,preference:'kept'});
-    service.create({name:'Platform Rename'});
-    const before=rows('archive_catalog_creators');
-    expect(importSource('Platform Rename')).toMatchObject({matchedCreators:1,addedWorks:0,updatedWorks:1});
-    expect(rows('archive_catalog_creators')).toBe(before);
-    expect(db.prepare('SELECT creator_id FROM archive_catalog_collections').get()).toEqual({creator_id:creator.id});
-    expect(importSource('Unknown','unknown').unmatchedCreators).toEqual(['Unknown']);
-    expect(query.listCreators({page:1,limit:50}).total).toBe(2);
-  });
-  it('preserves all existing task rows on deactivate, future planning and restore', () => {
-    const creator=service.create({name:'A'});importSource('A');
-    const downloads=new ArchiveDownloadTaskService(db);downloads.planMissing({targetRoot:'T:/inbox'});
+  it('preserves all existing task rows on deactivate and restore', () => {
+    const creator=service.create({name:'A'});
+    const { sourceWorkId }=seedSource(creator.id,'A');
+    db.prepare(`INSERT INTO archive_catalog_download_tasks(source_work_id,provider,target_root,target_relative_directory,target_filename,status) VALUES(?,'baidu','T:/inbox','A','001.7z','pending')`).run(sourceWorkId);
     db.prepare(`INSERT INTO archive_catalog_metadata_tasks(creator_id,source,status) VALUES(?,'costuan','pending')`).run(creator.id);
     const beforeTasks=rows('archive_catalog_download_tasks'),beforeMetadata=rows('archive_catalog_metadata_tasks');
     expect(()=>service.setActive(creator.id,false,{})).toThrow();
     service.setActive(creator.id,false,{confirm:true});
     expect(query.listCreators({page:1,limit:50}).total).toBe(0);
     expect(query.listCreators({page:1,limit:50,active:'inactive'}).total).toBe(1);
-    expect(downloads.planMissing({targetRoot:'T:/inbox'}).created).toBe(0);
-    expect(new ArchiveMetadataTaskService(db).planLocalOnly().created).toBe(0);
     service.setActive(creator.id,true,{confirm:true});
     expect(rows('archive_catalog_download_tasks')).toBe(beforeTasks);
     expect(rows('archive_catalog_metadata_tasks')).toBe(beforeMetadata);

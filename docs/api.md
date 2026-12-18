@@ -12,12 +12,12 @@ description: CosGallery 业务路由入口及继承的媒体 API 参考。
 | 基础路径 | 路由文件 / 职责 |
 | --- | --- |
 | `/api/admin/local-admission` | `local-admission-web-routes.ts`：等待区、草稿、集合、确认与执行结果 |
-| `/api/admin/local-review` | `local-review-routes.ts`：原计划 / Job 精确文件审核 |
+| `/api/admin/local-review` | `local-review-routes.ts`：原接纳计划精确文件审核 |
+| `/api/admin/upstream-radar` | `upstream-radar-routes.ts`：多源追更雷达、暂存批次、安全解包与多源密码本 |
 | `/api/admin/archive-catalog/source-evidence` | `source-evidence-routes.ts`：资料、归属、出处与映射 |
 | `/api/admin/archive-catalog/resource-catalog` | `resource-catalog-routes.ts`：已发布目录、详情、版本与导出 |
-| `/api/admin/archive-catalog` | `api.ts` 与 `creator-sync-read-routes.ts`：博主管理和来源 / 任务读取 |
-| `/api/admin/local-ingest` | `api.ts`：Costuan 入库、配置与名单 |
-| `/api/archive-bridge` | `archive-bridge.ts`：独立的本地插件令牌协议 |
+| `/api/admin/archive-catalog` | `api.ts`：博主管理、目录查询与桥接令牌管理 |
+| `/api/archive-bridge` | `archive-bridge.ts`：独立的本地多源转存插件令牌协议（`/ping` 与 `/upstream-staging/*`） |
 | `/api/admin/archive-catalog/creators/:id/gallery-labels` | `api.ts`：管理员读取 / 更新规范博主标签及编辑版本 |
 | `/api/admin/settings/accent-color` | `api.ts`：管理员保存全站强调色；侧栏交互模式不通过此接口保存 |
 | `/api/works/:workId/removal-preview`、`/api/works/:workId/removal` | `work-removal-routes.ts`：整 Work 回收 / 恢复 / 永久删除的范围预览与确认执行 |

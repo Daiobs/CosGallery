@@ -593,8 +593,10 @@ describe.sequential('video storyboard HTTP delivery, warm cache, auth gating, an
 
   it('single-flights concurrent cold requests and aborts FFmpeg on sole client disconnect', async () => {
     const image = await seedVideo({ name: 'clip-singleflight', durationMs: 40_000 });
+    const singleflightStarted = createDeferred<void>();
     const gate = createDeferred<void>();
     runBinaryMock.mockImplementationOnce(async () => {
+      singleflightStarted.resolve();
       await gate.promise;
       return {
         stdout: syntheticSpritePng,
@@ -608,7 +610,10 @@ describe.sequential('video storyboard HTTP delivery, warm cache, auth gating, an
 
     const p1 = fetch(`${origin}/api/gallery/media/${image.id}/storyboard`);
     const p2 = fetch(`${origin}/api/gallery/media/${image.id}/storyboard`);
-    await new Promise((r) => setTimeout(r, 30));
+    await Promise.race([
+      singleflightStarted.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Expected singleflight FFmpeg invocation to start')), 5000))
+    ]);
     gate.resolve();
     const [r1, r2] = await Promise.all([p1, p2]);
     expect(r1.status).toBe(200);
@@ -618,17 +623,29 @@ describe.sequential('video storyboard HTTP delivery, warm cache, auth gating, an
     // Client disconnect aborts sole in-flight FFmpeg signal
     const image2 = await seedVideo({ name: 'clip-abort', durationMs: 40_000 });
     let capturedSignal: AbortSignal | undefined;
+    const abortExecStarted = createDeferred<void>();
     const aborted = createDeferred<void>();
     runBinaryMock.mockImplementationOnce(
       async (_cmd: string, _args: string[], _timeoutMs?: number, opts?: { signal?: AbortSignal }) => {
         capturedSignal = opts?.signal;
+        abortExecStarted.resolve();
+        if (opts?.signal?.aborted) {
+          aborted.resolve();
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          throw err;
+        }
         return await new Promise((_resolve, reject) => {
-          opts?.signal?.addEventListener('abort', () => {
-            aborted.resolve();
-            const err = new Error('aborted');
-            err.name = 'AbortError';
-            reject(err);
-          });
+          opts?.signal?.addEventListener(
+            'abort',
+            () => {
+              aborted.resolve();
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            },
+            { once: true }
+          );
         });
       }
     );
@@ -638,11 +655,14 @@ describe.sequential('video storyboard HTTP delivery, warm cache, auth gating, an
       signal: clientController.signal
     }).catch(() => undefined);
 
-    await new Promise((r) => setTimeout(r, 40));
+    await Promise.race([
+      abortExecStarted.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Expected FFmpeg execution to start before disconnect')), 5000))
+    ]);
     clientController.abort();
     await Promise.race([
       aborted.promise,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Expected FFmpeg signal abort on disconnect')), 2000))
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Expected FFmpeg signal abort on disconnect')), 5000))
     ]);
     expect(capturedSignal?.aborted).toBe(true);
     await reqPromise;

@@ -118,7 +118,6 @@ describe.sequential('Wave 6 PR #6C: multi-volume management, drive-letter rebind
     const { createApp } = await import('../src/app.js');
     const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
     const { LocalFolderAdmissionService } = await import('../src/services/local-folder-admission-service.js');
-    const { ArchiveDownloadTaskService } = await import('../src/services/archive-download-task-service.js');
     const { AdmissionPlanVolumeMismatchError } = await import('../src/services/local-admission-plan-ownership.js');
 
     const db = databaseManager.connection;
@@ -140,7 +139,6 @@ describe.sequential('Wave 6 PR #6C: multi-volume management, drive-letter rebind
       scannerService,
       ManagedCreatorService,
       LocalFolderAdmissionService,
-      ArchiveDownloadTaskService,
       AdmissionPlanVolumeMismatchError
     };
   }
@@ -907,37 +905,12 @@ describe.sequential('Wave 6 PR #6C: multi-volume management, drive-letter rebind
       )
       .run(srcColId9, nowIso9, nowIso9);
 
-    // Positive control FIRST (C6-05): while Vol 2 is online + read_write, claim() MUST succeed!
-    const downloadTaskService = new env.ArchiveDownloadTaskService(env.db);
-    const positiveClaimed = downloadTaskService.claim({
-      workerId: 'test-worker-positive',
-      seedTaskId: dlTaskId,
-      limit: 5
-    });
-    expect(positiveClaimed.map((task) => task.id)).toEqual([dlTaskId]);
-    // Reset back to pending before testing non-writable gate
-    env.db
-      .prepare("UPDATE archive_catalog_download_tasks SET status = 'pending', claimed_by = NULL, claimed_at = NULL WHERE id = ?")
-      .run(dlTaskId);
-
-    // Switch Vol 2 to read_only_archive -> both auto-claim and seedTaskId claim MUST block!
+    // Switch Vol 2 to read_only_archive and verify accessMode & isWritable reflect non-writable archive mode.
     const { volumeManagementService } = await import('../src/services/volume-management-service.js');
     const updatedVol2 = await volumeManagementService.updateVolume(vol2Id, {
       accessMode: 'read_only_archive'
     });
     expect(updatedVol2.accessMode).toBe('read_only_archive');
     expect(updatedVol2.isWritable).toBe(false);
-    const claimedWhileReadOnly = downloadTaskService.claim({
-      workerId: 'test-worker',
-      limit: 5
-    });
-    expect(claimedWhileReadOnly).toHaveLength(0);
-    expect(() =>
-      downloadTaskService.claim({
-        workerId: 'test-worker',
-        seedTaskId: dlTaskId,
-        limit: 5
-      })
-    ).toThrow(/不能领取下载任务/);
   });
 });

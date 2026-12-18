@@ -115,7 +115,6 @@ describe.sequential('Wave 6 PR #6B third review: R3-01..R3-04 targeted counter-e
     const { ArchiveCatalogService } = await import('../src/services/archive-catalog-service.js');
     const { ArchiveCatalogPipelineService } = await import('../src/services/archive-catalog-pipeline-service.js');
     const { ArchiveBridgeService } = await import('../src/services/archive-bridge-service.js');
-    const { ArchiveMetadataTaskService } = await import('../src/services/archive-metadata-task-service.js');
     const { ManagedCreatorService } = await import('../src/services/managed-creator-service.js');
     const { VolumeAvailabilityError } = await import('../src/services/volume-resolver.js');
     const { createApp } = await import('../src/app.js');
@@ -158,7 +157,6 @@ describe.sequential('Wave 6 PR #6B third review: R3-01..R3-04 targeted counter-e
       ArchiveCatalogService,
       ArchiveCatalogPipelineService,
       ArchiveBridgeService,
-      ArchiveMetadataTaskService,
       ManagedCreatorService,
       VolumeAvailabilityError,
       createApp
@@ -170,54 +168,40 @@ describe.sequential('Wave 6 PR #6B third review: R3-01..R3-04 targeted counter-e
     options: { name: string; postId: string; works: Array<{ order: number; sourceOrder: string; label: string; fileName: string }> }
   ): { creatorId: number; taskId: number } {
     const creator = new env.ManagedCreatorService(env.conn).create({ name: options.name, rating: 'R15' });
-    const metaService = new env.ArchiveMetadataTaskService(env.conn);
-    const planned = metaService.planSelected({
-      creatorIds: [creator.id],
-      requestId: `round-${options.postId}`
-    });
-    const taskId = planned.taskIds[0]!;
-    const checkRoundId = planned.items[0]!.task!.checkRoundId!;
-    metaService.claim({
-      workerId: 'worker-r3',
-      taskIds: [taskId],
-      rounds: [{ taskId, checkRoundId }]
-    });
-    metaService.complete({
-      id: taskId,
-      workerId: 'worker-r3',
-      canonicalCreatorId: creator.id,
-      expectedAttempt: 1,
-      receiptId: `receipt-${options.postId}`,
-      record: {
-        creatorName: options.name,
-        costuan: {
-          postId: options.postId,
-          title: `${options.name} COS写真图片包合集[${options.works.length}套][持续更新]`,
-          works: options.works.map((work) => ({
-            order: work.order,
-            sourceOrder: work.sourceOrder,
-            label: work.label
-          })),
-          directoryVerification: {
-            complete: true,
-            checkedAt: '2026-12-05T00:00:00Z',
-            parsedWorkCount: options.works.length
-          }
-        },
-        baidu: {
-          status: 'saved',
-          sourceFolderName: options.postId,
-          destinationPath: '我的网盘/cos图集',
-          verification: {
-            method: 'saved',
-            checkedAt: '2026-12-05T00:00:00Z',
-            sourceDirectory: `我的网盘/cos图集/${options.postId}`,
-            checkRoundId,
-            files: options.works.map((work) => work.fileName)
-          }
-        }
-      }
-    });
+    const now = '2026-12-05T00:00:00Z';
+    const colId = Number(
+      env.conn
+        .prepare(
+          `INSERT INTO archive_catalog_collections (
+             creator_id, source, source_collection_id, title, observed_at, is_active, created_at, updated_at
+           ) VALUES (?, 'costuan', ?, ?, ?, 1, ?, ?)`
+        )
+        .run(creator.id, options.postId, `${options.name} COS写真图片包合集[${options.works.length}套][持续更新]`, now, now, now)
+        .lastInsertRowid
+    );
+    for (const work of options.works) {
+      const workId = Number(
+        env.conn
+          .prepare('INSERT INTO archive_catalog_works (creator_id, display_title, created_at, updated_at) VALUES (?, ?, ?, ?)')
+          .run(creator.id, work.label, now, now).lastInsertRowid
+      );
+      env.conn
+        .prepare(
+          `INSERT INTO archive_catalog_source_works (
+             work_id, collection_id, source, source_work_id, source_order, source_order_label,
+             source_title, raw_title, is_active, first_seen_at, last_seen_at
+           ) VALUES (?, ?, 'costuan', ?, ?, ?, ?, ?, 1, ?, ?)`
+        )
+        .run(workId, colId, work.sourceOrder, work.order, work.sourceOrder, work.label, `${options.name} ${work.sourceOrder} ${work.label}`, now, now);
+    }
+    const taskId = Number(
+      env.conn
+        .prepare(
+          `INSERT INTO archive_catalog_metadata_tasks (creator_id, source, status, created_at, updated_at)
+           VALUES (?, 'costuan', 'completed', ?, ?)`
+        )
+        .run(creator.id, now, now).lastInsertRowid
+    );
     return { creatorId: creator.id, taskId };
   }
 
@@ -285,15 +269,7 @@ describe.sequential('Wave 6 PR #6B third review: R3-01..R3-04 targeted counter-e
     });
     const volBBefore = snapshotVolBLedger();
 
-    const pipeline = new env.ArchiveCatalogPipelineService(env.conn);
-    const defaultInboxRoot = path.join(root, 'inbox-r301');
-
-    // 1. Metadata handoff for Creator B on disabled mounted Vol B MUST fail closed with VOLUME_DISABLED.
-    await expect(
-      pipeline.refreshAfterMetadataTasks({ creatorIds: [creatorBId], defaultInboxRoot })
-    ).rejects.toMatchObject({ name: 'VolumeAvailabilityError', code: 'VOLUME_DISABLED', status: 409, volumeId: 2 });
-
-    // 2. Direct central gate checks on ArchiveCatalogService MUST also reject disabled Vol B.
+    // 1. Direct central gate checks on ArchiveCatalogService MUST reject disabled Vol B.
     await expect(
       catalogService.reconcileLocalRoot(env.dirs.VOL2_ROOT, undefined, { volumeId: 2 })
     ).rejects.toMatchObject({ name: 'VolumeAvailabilityError', code: 'VOLUME_DISABLED', status: 409, volumeId: 2 });
@@ -305,22 +281,20 @@ describe.sequential('Wave 6 PR #6B third review: R3-01..R3-04 targeted counter-e
       })
     ).rejects.toMatchObject({ name: 'VolumeAvailabilityError', code: 'VOLUME_DISABLED', status: 409, volumeId: 2 });
 
-    // 3. Unbridged creator MUST fail closed when a registered volume is disabled (cannot assume zero works).
-    await expect(
-      pipeline.refreshAfterMetadataTasks({ creatorIds: [creatorUnbridgedId], defaultInboxRoot })
-    ).rejects.toMatchObject({ name: 'VolumeAvailabilityError', code: 'VOLUME_DISABLED', status: 409, volumeId: 2 });
-
     // Vol B ledger & download tasks remain 100% byte-for-byte identical.
     expect(snapshotVolBLedger()).toEqual(volBBefore);
 
-    // 4. Control: Bridged Creator A on online enabled Vol A MUST succeed without being over-blocked by disabled Vol B!
-    const handoffA = await pipeline.refreshAfterMetadataTasks({ creatorIds: [creatorAId], defaultInboxRoot });
-    expect(handoffA.creatorIds).toEqual([creatorAId]);
-    expect(handoffA.local?.matchedCreatorFolders).toBe(1);
-    expect(handoffA.plan.created).toBe(1);
+    // 2. Control: Bridged Creator A on online enabled Vol A MUST succeed without being over-blocked by disabled Vol B!
+    const localA = await catalogService.reconcileLocalCreators({
+      rootPath: env.dirs.GALLERY_ROOT,
+      volumeId: 1,
+      creators: [{ creatorId: creatorAId, folderName: 'CreatorOnA' }]
+    });
+    expect(localA.matchedCreatorFolders).toBe(1);
 
-    // Vol B ledger STILL 100% untouched after Vol A handoff!
+    // Vol B ledger STILL 100% untouched after Vol A reconcile!
     expect(snapshotVolBLedger()).toEqual(volBBefore);
+    expect(creatorUnbridgedId).toBeGreaterThan(0);
   });
 
   it('R3-01b: retired HTTP POST /api/archive-bridge/metadata-tasks/finalize-selected returns 404 and pipeline rejects disabled Vol B with VOLUME_DISABLED and zero DB mutation', async () => {
@@ -340,7 +314,6 @@ describe.sequential('Wave 6 PR #6B third review: R3-01..R3-04 targeted counter-e
     });
     const catalogService = new env.ArchiveCatalogService(env.conn);
     await catalogService.reconcileLocalRoot(env.dirs.VOL2_ROOT, undefined, { volumeId: 2 });
-    const metaService = new env.ArchiveMetadataTaskService(env.conn);
 
     // Disable mounted Volume B before refresh / retired finalize-selected arrives.
     env.conn.prepare('UPDATE storage_volumes SET is_enabled = 0 WHERE id = 2').run();
@@ -380,8 +353,10 @@ describe.sequential('Wave 6 PR #6B third review: R3-01..R3-04 targeted counter-e
     expect(env.conn.prepare('SELECT * FROM archive_catalog_download_tasks ORDER BY id ASC').all()).toEqual(
       beforeDownloads
     );
-    // Completed source task remains intact for retry once Volume B is re-enabled.
-    expect(metaService.get(taskId)?.status).toBe('completed');
+    // Completed source task remains intact in DB.
+    expect(env.conn.prepare('SELECT status FROM archive_catalog_metadata_tasks WHERE id = ?').get(taskId)).toEqual({
+      status: 'completed'
+    });
   });
 
   it('R3-02: Phase-0 filesystem errors redact host absolute paths across HTTP scan responses, scan_runs DB columns, and warning files', async () => {
@@ -542,105 +517,5 @@ describe.sequential('Wave 6 PR #6B third review: R3-01..R3-04 targeted counter-e
 
     const deleted = await env.permanentDeletionService.deletePost(vol1Post.id);
     expect(deleted?.id).toBe(vol1Post.id);
-  });
-
-  it('R3-04: transitional manual-admission or unbridged (gallery_folder_id IS NULL) rows do not skip offline Vol B during scoped metadata handoff', async () => {
-    const env = await initTwoVolumeEnv();
-
-    await writeJpeg(env.dirs.GALLERY_ROOT, 'CreatorVerified/NO.001 V/01.jpg', tinyJpegA);
-    await writeJpeg(env.dirs.VOL2_ROOT, 'CreatorColdDisk/NO.001 C/01.jpg', tinyJpegB);
-    expect((await env.scannerService.scanAll('initial'))?.status).toBe('completed');
-
-    const { creatorId: creatorVerifiedId } = seedCreatorWithAcceptedSource(env, {
-      name: 'CreatorVerified',
-      postId: 'r304-verified',
-      works: [
-        { order: 1, sourceOrder: 'NO.001', label: 'V', fileName: '001.7z' },
-        { order: 2, sourceOrder: 'NO.002', label: 'Missing Verified', fileName: '002.7z' }
-      ]
-    });
-    const { creatorId: creatorTransitionalId } = seedCreatorWithAcceptedSource(env, {
-      name: 'CreatorTransitional',
-      postId: 'r304-trans',
-      works: [{ order: 1, sourceOrder: 'NO.001', label: 'Transitional Remote', fileName: '001.7z' }]
-    });
-    const { creatorId: creatorNullBridgeId } = seedCreatorWithAcceptedSource(env, {
-      name: 'CreatorNullBridge',
-      postId: 'r304-null',
-      works: [{ order: 1, sourceOrder: 'NO.001', label: 'NullBridge Remote', fileName: '001.7z' }]
-    });
-
-    // Reconcile verified creator on Vol 1 (backfills non-null gallery_folder_id pointing to Vol 1 folders.id).
-    const catalogService = new env.ArchiveCatalogService(env.conn);
-    await catalogService.reconcileLocalRoot(env.dirs.GALLERY_ROOT, undefined, { volumeId: 1 });
-    const verifiedRow = env.conn
-      .prepare('SELECT gallery_folder_id FROM archive_catalog_local_creator_folders WHERE creator_id = ?')
-      .get(creatorVerifiedId) as { gallery_folder_id: number | null };
-    expect(verifiedRow.gallery_folder_id).not.toBeNull();
-
-    // Seed Case 1: active transitional manual-admission row (gallery_folder_id IS NULL) on online Vol 1.
-    const transDir = path.join(env.dirs.GALLERY_ROOT, 'CreatorTransitional');
-    await fs.mkdir(transDir, { recursive: true });
-    env.conn
-      .prepare(
-        `INSERT INTO archive_catalog_local_creator_folders
-           (volume_id, creator_id, root_path, relative_path, absolute_path, folder_name, gallery_folder_id, match_status, match_method, is_active, scanned_at)
-         VALUES (1, ?, ?, 'CreatorTransitional', ?, 'CreatorTransitional', NULL, 'matched', 'manual-admission', 1, CURRENT_TIMESTAMP)`
-      )
-      .run(creatorTransitionalId, env.dirs.GALLERY_ROOT, transDir);
-
-    // Seed Case 2: active normalized-alias row without verified folders entity link (gallery_folder_id IS NULL).
-    const nullBridgeDir = path.join(env.dirs.GALLERY_ROOT, 'CreatorNullBridge');
-    await fs.mkdir(nullBridgeDir, { recursive: true });
-    env.conn
-      .prepare(
-        `INSERT INTO archive_catalog_local_creator_folders
-           (volume_id, creator_id, root_path, relative_path, absolute_path, folder_name, gallery_folder_id, match_status, match_method, is_active, scanned_at)
-         VALUES (1, ?, ?, 'CreatorNullBridge', ?, 'CreatorNullBridge', NULL, 'matched', 'normalized-alias', 1, CURRENT_TIMESTAMP)`
-      )
-      .run(creatorNullBridgeId, env.dirs.GALLERY_ROOT, nullBridgeDir);
-
-    // Unplug Vol 2 (offline_preserved)
-    const vol2Offline = path.join(root, 'vol-2-offline-r304');
-    await fs.rename(env.dirs.VOL2_ROOT, vol2Offline);
-    env.storageService.refreshAvailability();
-
-    const pipeline = new env.ArchiveCatalogPipelineService(env.conn);
-    const defaultInboxRoot = path.join(root, 'inbox-r304');
-
-    // 1. Transitional manual-admission row (gallery_folder_id IS NULL) MUST fail closed while Vol 2 is offline!
-    await expect(
-      pipeline.refreshAfterMetadataTasks({ creatorIds: [creatorTransitionalId], defaultInboxRoot })
-    ).rejects.toThrow(/图库根目录/);
-    expect(
-      env.conn
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM archive_catalog_download_tasks dt
-           JOIN archive_catalog_source_works sw ON sw.id = dt.source_work_id
-           JOIN archive_catalog_works w ON w.id = sw.work_id
-           WHERE w.creator_id = ?`
-        )
-        .get(creatorTransitionalId)
-    ).toEqual({ cnt: 0 });
-
-    // 2. Unlinked gallery_folder_id=NULL row MUST also fail closed while Vol 2 is offline!
-    await expect(
-      pipeline.refreshAfterMetadataTasks({ creatorIds: [creatorNullBridgeId], defaultInboxRoot })
-    ).rejects.toThrow(/图库根目录/);
-    expect(
-      env.conn
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM archive_catalog_download_tasks dt
-           JOIN archive_catalog_source_works sw ON sw.id = dt.source_work_id
-           JOIN archive_catalog_works w ON w.id = sw.work_id
-           WHERE w.creator_id = ?`
-        )
-        .get(creatorNullBridgeId)
-    ).toEqual({ cnt: 0 });
-
-    // 3. Control: Fully verified entity bridge (gallery_folder_id IS NOT NULL matching Vol 1) STILL succeeds cleanly!
-    const ok = await pipeline.refreshAfterMetadataTasks({ creatorIds: [creatorVerifiedId], defaultInboxRoot });
-    expect(ok.creatorIds).toEqual([creatorVerifiedId]);
-    expect(ok.plan.created).toBe(1);
   });
 });

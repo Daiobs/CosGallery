@@ -132,7 +132,6 @@ const STRIPPED_ENV_KEYS = new Set([
 
 export const CORE_BASELINE_SUITES = [
   'test/binary-discovery.test.ts',
-  'test/local-ingest-service.test.ts',
   'test/trusted-seven-zip.test.ts',
   'test/permanent-deletion.test.ts',
   'test/legacy-post-removal.test.ts',
@@ -144,7 +143,6 @@ export const CORE_BASELINE_SUITES = [
   'test/local-admission-web.test.ts',
   'test/local-admission-parent-cleanup.test.ts',
   'test/local-ingest-hardening.test.ts',
-  'test/local-ingest-staging-move.test.ts',
   'test/application-recovery-core.test.ts',
 ];
 
@@ -182,6 +180,7 @@ export const OPTIONAL_WAVE1_SUITES = [
   'test/governance-stage2-upstream-radar.test.ts',
   'test/phase1-local-identity-and-hygiene.test.ts',
   'test/phase2a-costuan-retirement.test.ts',
+  'test/phase2b-costuan-code-retirement.test.ts',
 ];
 
 // Empirically measured Windows CI suite weights (seconds, with Defender exclusion and
@@ -204,7 +203,6 @@ export const SUITE_WEIGHT_SECONDS = {
   'test/storage-volumes-foundation.test.ts': 35,
   'test/legacy-post-removal.test.ts': 34,
   'test/library-relocation-and-identity.test.ts': 33,
-  'test/local-ingest-service.test.ts': 31,
   'test/storage-volumes-pr6b.test.ts': 27,
   'test/derivative-gc-lifecycle.test.ts': 26,
   'test/quick-rescan-and-cancel.test.ts': 26,
@@ -222,13 +220,13 @@ export const SUITE_WEIGHT_SECONDS = {
   'test/governance-stage2-upstream-radar.test.ts': 5,
   'test/phase1-local-identity-and-hygiene.test.ts': 6,
   'test/phase2a-costuan-retirement.test.ts': 10,
+  'test/phase2b-costuan-code-retirement.test.ts': 2,
   'test/storage-topology-validator.test.ts': 7,
   'test/shutdown-coordinator.test.ts': 6,
   'test/local-ingest-hardening.test.ts': 4,
   'test/private-fs-acl.test.ts': 3,
   'test/runtime-hardening.test.ts': 3,
   'test/readiness-and-diagnostics.test.ts': 2,
-  'test/local-ingest-staging-move.test.ts': 2,
   'test/work-removal-guards.test.ts': 1,
   'test/video-derivative-strategy.test.ts': 1,
   'test/watcher-opt-in.test.ts': 1,
@@ -331,8 +329,7 @@ export function partitionWinCoreSuites(suites, totalShards, weights = SUITE_WEIG
 }
 
 const VIDEO_TEST_CASES = [
-  'preserves image/video subdirectories while excluding advertisements from a mixed work',
-  'ingests a video-only work',
+  'video-derivative-strategy.test.ts (ffmpeg/ffprobe probing & remux strategy)',
 ];
 
 function getEnvValue(env, key, platform = process.platform) {
