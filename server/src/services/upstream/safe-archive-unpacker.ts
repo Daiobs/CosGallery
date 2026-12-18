@@ -9,6 +9,7 @@ import { appConfig } from '../../config/env.js';
 import { UPSTREAM_UNPACK_SETTINGS_SETTING_KEY } from '../../constants/app-setting-keys.js';
 import { databaseManager, runInWriteTransaction } from '../../db/database.js';
 import { tableExists } from '../../db/schema-compat.js';
+import { listRegisteredUpstreamAdapters } from './upstream-adapters.js';
 import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../../db/sql-chunk-utils.js';
 import {
   computeCanonicalRootKey,
@@ -2091,10 +2092,15 @@ export class SafeArchiveUnpacker {
 
   private listRegisteredSources(): string[] {
     const sources = new Set<string>(DEFAULT_REGISTERED_SOURCES);
+    for (const adapter of listRegisteredUpstreamAdapters()) {
+      const normalized = adapter.source?.trim().toLowerCase();
+      if (normalized) sources.add(normalized);
+    }
     if (tableExists(this.db, 'upstream_sources')) {
       const rows = this.db.prepare('SELECT source FROM upstream_sources').all() as Array<{ source: string }>;
       for (const row of rows) {
-        if (row.source) sources.add(row.source.toLowerCase());
+        const normalized = row.source?.trim().toLowerCase();
+        if (normalized) sources.add(normalized);
       }
     }
     return [...sources];

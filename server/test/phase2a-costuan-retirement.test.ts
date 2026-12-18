@@ -551,7 +551,7 @@ describe('Phase 2A: Costuan data migration 000044 and surface retirement', () =>
       ok: true,
       service: 'cosgallery-archive-bridge',
       version: 4,
-      capabilities: { upstreamStagingV1: true }
+      capabilities: { upstreamStagingV1: true, upstreamStagingMultiSourceClaim: true }
     });
 
     const upstreamSummary = await requestTestApp(app, 'GET', '/api/archive-bridge/upstream-staging/summary', bridgeHeaders);

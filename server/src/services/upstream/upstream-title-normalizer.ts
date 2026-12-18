@@ -1,4 +1,4 @@
-import { extractMediaTailBracket, type ParsedMediaTail } from './ecytt-parser.js';
+import { extractMediaTailBracket, type ParsedMediaTail } from './upstream-parser-shared.js';
 
 /**
  * Built-in zero-dependency Traditional Chinese & Japanese Shinjitai -> Simplified Chinese folding map.
@@ -1506,6 +1506,29 @@ export function hasPartVersionConflict(
     }
   }
 
+  return false;
+}
+
+/**
+ * Hard VOL Conflict Veto:
+ * Vetoes mutually conflicting VOL numbers (e.g. VOL.01 vs VOL.02), and when strictAsymmetricNonFirst=true
+ * also vetoes when one side explicitly carries VOL.02+ while the other side carries none.
+ */
+export function hasVolConflict(
+  aVol: number | null | undefined,
+  bVol: number | null | undefined,
+  options: { strictAsymmetricNonFirst?: boolean } = {}
+): boolean {
+  const aVal = typeof aVol === 'number' && Number.isFinite(aVol) ? aVol : null;
+  const bVal = typeof bVol === 'number' && Number.isFinite(bVol) ? bVol : null;
+  if (aVal !== null && bVal !== null) {
+    return aVal !== bVal;
+  }
+  if (options.strictAsymmetricNonFirst) {
+    if ((aVal !== null && aVal > 1) || (bVal !== null && bVal > 1)) {
+      return true;
+    }
+  }
   return false;
 }
 

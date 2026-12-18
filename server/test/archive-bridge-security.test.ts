@@ -209,7 +209,8 @@ describe.sequential('Archive bridge security alignment & token lifecycle', () =>
         service: 'cosgallery-archive-bridge',
         version: 4,
         capabilities: {
-          upstreamStagingV1: true
+          upstreamStagingV1: true,
+          upstreamStagingMultiSourceClaim: true
         }
       });
       expect(response.headers.get('access-control-allow-origin')).toBe(origin);

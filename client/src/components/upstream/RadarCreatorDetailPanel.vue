@@ -10,6 +10,12 @@
         <div class="min-w-0 flex-1">
           <div class="flex flex-wrap items-center gap-2">
             <h3 class="m-0 text-base font-semibold">{{ reconciliation.creatorName }}</h3>
+            <span
+              class="rounded border border-accent/35 bg-accent/10 px-2 py-0.5 font-mono text-xs font-semibold text-accent"
+              data-test="detail-source-badge"
+            >
+              {{ reconciliation.source }}
+            </span>
             <span class="rounded border border-border px-2 py-0.5 text-xs text-muted">{{ reconciliation.sourceCollectionId }}</span>
             <span
               class="rounded px-2 py-0.5 text-xs"
@@ -22,6 +28,46 @@
             {{ reconciliation.collectionTitle }}
             <span v-if="reconciliation.lastUpdateNote"> · {{ reconciliation.lastUpdateNote }}</span>
           </p>
+          <!-- Peer Source Sub-Tabs when this creator is subscribed on >1 source/collection -->
+          <div
+            v-if="creatorSubscriptions.length > 1"
+            class="mt-2.5 flex flex-wrap items-center gap-1.5"
+            role="tablist"
+            aria-label="当前博主已绑定的上游站点"
+            data-test="detail-source-tabs"
+          >
+            <button
+              v-for="sub in creatorSubscriptions"
+              :key="sub.subscriptionId"
+              type="button"
+              role="tab"
+              :aria-selected="sub.subscriptionId === reconciliation.subscriptionId"
+              class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors"
+              :class="
+                sub.subscriptionId === reconciliation.subscriptionId
+                  ? 'border-accent bg-accent/15 text-accent'
+                  : 'border-border bg-bg/50 text-muted hover:bg-surface-hover hover:text-foreground'
+              "
+              :data-test="`detail-source-tab-${sub.subscriptionId}`"
+              :data-source="sub.source"
+              :title="sub.collectionTitle"
+              @click="$emit('select-subscription', { creatorId: sub.creatorId, source: sub.source, subscriptionId: sub.subscriptionId })"
+            >
+              <span class="font-mono">
+                {{ duplicateSubscriptionSources.has(sub.source) ? `${sub.source} · ${sub.sourceCollectionId}` : sub.source }}
+              </span>
+              <span
+                class="rounded-full px-1.5 py-0.5 text-[0.65rem] font-semibold leading-none"
+                :class="
+                  sub.counts.netMissing > 0
+                    ? 'bg-red-500/15 text-red-700 dark:text-red-300'
+                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                "
+              >
+                {{ sub.counts.netMissing > 0 ? `缺 ${sub.counts.netMissing}` : '已齐' }}
+              </span>
+            </button>
+          </div>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
@@ -38,8 +84,9 @@
           <button
             type="button"
             class="btn-ghost text-xs"
-            :disabled="busy || !hasConfiguredDomain"
-            @click="$emit('sync-creator', reconciliation.creatorId)"
+            :disabled="busy || !effectiveSourceHasDomain"
+            data-test="sync-current-creator-btn"
+            @click="$emit('sync-creator', { creatorId: reconciliation.creatorId, source: reconciliation.source, subscriptionId: reconciliation.subscriptionId })"
           >
             仅刷新此博主
           </button>
@@ -220,6 +267,14 @@
       <!-- Bucket 1: Net Missing -->
       <div v-if="activeBucketTab === 'netMissing'" class="mt-4 space-y-2.5" data-test="bucket-net-missing">
         <div
+          v-if="!sourceSupportsAutomatedStaging"
+          class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
+          role="status"
+          data-test="detail-staging-unsupported-banner"
+        >
+          来源 <code>{{ reconciliation.source }}</code> 当前仅开放追更发现与手工解包入库，暂未开放自动转存；请点击上方「查看原帖 ↗」手动下载压缩包后，前往「转存与解包」手动解包入库。
+        </div>
+        <div
           v-if="reconciliation.buckets.netMissing.length > 0"
           class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-accent/30 bg-accent/5 px-3 py-2 text-xs"
           data-test="net-missing-staging-bar"
@@ -232,6 +287,7 @@
               :value="targetStagingBatchId"
               class="rounded border border-border bg-bg px-2 py-0.5 text-xs"
               aria-label="选择目标转存批次"
+              :disabled="!sourceSupportsAutomatedStaging"
               data-test="target-staging-batch-select"
               @change="$emit('update:targetStagingBatchId', ($event.target as HTMLSelectElement).value)"
             >
@@ -245,7 +301,8 @@
             <button
               type="button"
               class="btn-ghost px-2 py-0.5 text-xs"
-              :disabled="busy || autoSelectableNetMissingEntries.length === 0"
+              :disabled="busy || !sourceSupportsAutomatedStaging || autoSelectableNetMissingEntries.length === 0"
+              :title="sourceSupportsAutomatedStaging ? undefined : '该来源暂未开放自动转存，请查看原帖下载后手工解包'"
               data-test="select-all-staging-entries-btn"
               @click="toggleAllStagingEntries"
             >
@@ -254,7 +311,8 @@
             <button
               type="button"
               class="btn-primary px-2.5 py-1 text-xs"
-              :disabled="busy || selectedStagingEntryIds.length === 0"
+              :disabled="busy || !sourceSupportsAutomatedStaging || selectedStagingEntryIds.length === 0"
+              :title="sourceSupportsAutomatedStaging ? undefined : '该来源暂未开放自动转存，请查看原帖下载后手工解包'"
               data-test="enqueue-selected-staging-btn"
               @click="submitSelectedStaging"
             >
@@ -263,7 +321,8 @@
             <button
               type="button"
               class="btn-ghost px-2 py-0.5 text-xs"
-              :disabled="busy || autoSelectableNetMissingEntries.length === 0"
+              :disabled="busy || !sourceSupportsAutomatedStaging || autoSelectableNetMissingEntries.length === 0"
+              :title="sourceSupportsAutomatedStaging ? undefined : '该来源暂未开放自动转存，请查看原帖下载后手工解包'"
               data-test="enqueue-creator-staging-btn"
               @click="submitWholeCreatorStaging"
             >
@@ -361,7 +420,8 @@
               type="checkbox"
               class="mt-0.5"
               :checked="isEntryStagingChecked(entry.entryId)"
-              :disabled="busy || Boolean(entry.stagingStatus)"
+              :disabled="busy || !sourceSupportsAutomatedStaging || Boolean(entry.stagingStatus)"
+              :title="sourceSupportsAutomatedStaging ? undefined : '该来源暂未开放自动转存，请查看原帖下载后手工解包'"
               :data-test="`staging-check-${entry.entryId}`"
               @change="handleToggleSingleStaging(entry, ($event.target as HTMLInputElement).checked)"
             />
@@ -409,6 +469,19 @@
                 <span v-if="formatUpstreamMediaBadge(entry)" class="text-muted">[{{ formatUpstreamMediaBadge(entry) }}]</span>
                 <span v-if="entry.orderCollision" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
                   同号双作碰撞
+                </span>
+                <span
+                  v-if="entry.peerMatches && entry.peerMatches.length > 0"
+                  class="rounded px-1.5 py-0.5 text-[0.68rem] font-medium"
+                  :class="
+                    entry.hasInFlightPeerStaging
+                      ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                      : 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                  "
+                  :title="formatPeerMatchesTooltip(entry.peerMatches)"
+                  :data-test="`entry-peer-match-badge-${entry.entryId}`"
+                >
+                  {{ formatPeerMatchesBadge(entry.peerMatches, Boolean(entry.hasInFlightPeerStaging)) }}
                 </span>
               </div>
             </div>
@@ -758,6 +831,8 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import type {
   CreatorReconciliationResult,
   ReconciledUpstreamEntry,
+  UpstreamPeerEntryMatch,
+  UpstreamRadarOverviewItem,
   UpstreamStagingBatchView
 } from '../../api/upstream-radar';
 import {
@@ -771,19 +846,33 @@ import {
   type RadarCartItem
 } from '../../utils/upstream-radar-formatters';
 
-const props = defineProps<{
-  reconciliation: CreatorReconciliationResult | null;
-  hasConfiguredDomain: boolean;
-  busy: boolean;
-  openStagingBatches: UpstreamStagingBatchView[];
-  targetStagingBatchId: string;
-  confirmingRemoveSubId: number | null;
-  confirmingIgnoreAllMissing: boolean;
-  cartEntryIds?: ReadonlySet<number>;
-}>();
+const props = withDefaults(
+  defineProps<{
+    reconciliation: CreatorReconciliationResult | null;
+    creatorSubscriptions?: UpstreamRadarOverviewItem[];
+    hasConfiguredDomain: boolean;
+    sourceHasConfiguredDomain?: boolean;
+    sourceSupportsAutomatedStaging?: boolean;
+    busy: boolean;
+    openStagingBatches: UpstreamStagingBatchView[];
+    targetStagingBatchId: string;
+    confirmingRemoveSubId: number | null;
+    confirmingIgnoreAllMissing: boolean;
+    cartEntryIds?: ReadonlySet<number>;
+  }>(),
+  {
+    creatorSubscriptions: () => [],
+    sourceSupportsAutomatedStaging: true
+  }
+);
+
+const effectiveSourceHasDomain = computed(() =>
+  props.sourceHasConfiguredDomain !== undefined ? props.sourceHasConfiguredDomain : props.hasConfiguredDomain
+);
 
 const emit = defineEmits<{
-  (e: 'sync-creator', creatorId: number): void;
+  (e: 'sync-creator', payload: { creatorId: number; source: string; subscriptionId: number }): void;
+  (e: 'select-subscription', payload: { creatorId: number; source: string; subscriptionId: number }): void;
   (e: 'request-remove-subscription'): void;
   (e: 'confirm-remove-subscription'): void;
   (e: 'cancel-remove-subscription'): void;
@@ -843,6 +932,18 @@ function isEntryPlaceholder(entry: ReconciledUpstreamEntry): boolean {
   return isUpstreamMissingPlaceholder(entry);
 }
 
+const duplicateSubscriptionSources = computed<ReadonlySet<string>>(() => {
+  const counts = new Map<string, number>();
+  for (const sub of props.creatorSubscriptions) {
+    counts.set(sub.source, (counts.get(sub.source) ?? 0) + 1);
+  }
+  const dup = new Set<string>();
+  for (const [src, cnt] of counts.entries()) {
+    if (cnt > 1) dup.add(src);
+  }
+  return dup;
+});
+
 function toCartItem(entry: ReconciledUpstreamEntry): RadarCartItem {
   const rec = props.reconciliation!;
   return {
@@ -850,6 +951,7 @@ function toCartItem(entry: ReconciledUpstreamEntry): RadarCartItem {
     creatorId: rec.creatorId,
     creatorName: rec.creatorName,
     source: rec.source,
+    subscriptionId: rec.subscriptionId,
     sourceOrderLabel: entry.sourceOrderLabel,
     cleanTitle: entry.cleanTitle
   };
@@ -860,11 +962,37 @@ function isEntryStagingChecked(entryId: number): boolean {
   return Boolean(stagingSelectedIds[entryId]);
 }
 
+function formatPeerMatchesBadge(
+  peerMatches: readonly UpstreamPeerEntryMatch[],
+  hasInFlight: boolean
+): string {
+  if (hasInFlight) {
+    const inFlightSources = [...new Set(peerMatches.filter((m) => m.stagingStatus).map((m) => m.source))];
+    return `已在 ${inFlightSources.join(' / ')} 排批`;
+  }
+  const peerSources = [...new Set(peerMatches.map((m) => m.source))];
+  return `${peerSources.join(' / ')} 同有缺口`;
+}
+
+function formatPeerMatchesTooltip(peerMatches: readonly UpstreamPeerEntryMatch[]): string {
+  return peerMatches
+    .map(
+      (m) =>
+        `${m.source} ${m.sourceOrderLabel ?? ''} ${m.cleanTitle}` +
+        (m.stagingStatus ? `（已在途：${stagingStatusText(m.stagingStatus)}${m.stagingBatchId ? ` · ${m.stagingBatchId}` : ''}）` : '（只读重叠线索，仅作防重提示）')
+    )
+    .join('\n');
+}
+
 const eligibleNetMissingEntries = computed(() =>
-  (props.reconciliation?.buckets.netMissing ?? []).filter((entry) => !entry.stagingStatus)
+  props.sourceSupportsAutomatedStaging
+    ? (props.reconciliation?.buckets.netMissing ?? []).filter((entry) => !entry.stagingStatus)
+    : []
 );
 const autoSelectableNetMissingEntries = computed(() =>
-  eligibleNetMissingEntries.value.filter((entry) => !isEntryPlaceholder(entry) && !entry.orderCollision)
+  eligibleNetMissingEntries.value.filter(
+    (entry) => !isEntryPlaceholder(entry) && !entry.orderCollision && !entry.hasInFlightPeerStaging
+  )
 );
 const selectedStagingEntryIds = computed(() =>
   eligibleNetMissingEntries.value.filter((entry) => isEntryStagingChecked(entry.entryId)).map((e) => e.entryId)
@@ -1012,10 +1140,21 @@ watch(
 );
 
 watch(
-  [() => props.reconciliation?.creatorId, activeBucketTab, entrySearch, entrySort, entryOnlyWithVideo, entryOnlyMediaCorroborated, likelyOwnedSubFilter, entryPageSize],
+  [
+    () => props.reconciliation?.creatorId,
+    () => props.reconciliation?.source,
+    () => props.reconciliation?.subscriptionId,
+    activeBucketTab,
+    entrySearch,
+    entrySort,
+    entryOnlyWithVideo,
+    entryOnlyMediaCorroborated,
+    likelyOwnedSubFilter,
+    entryPageSize
+  ],
   () => {
     entryPage.value = 1;
-    openEntryMenuId.value = null;
+    closeAllMenus();
   }
 );
 

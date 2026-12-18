@@ -2,10 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { databaseManager } from '../db/database.js';
+import { tableExists } from '../db/schema-compat.js';
 import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { parseCostuanCollectionCreator, parseCostuanNumbering } from './costuan-numbering-service.js';
 import { costuanIdentityEvidenceSchema, checkedIdentityEvidence } from './costuan-identity-evidence.js';
 import { WorkIdentityService } from './work-identity-service.js';
+import { getUpstreamAdapter } from './upstream/upstream-adapters.js';
 import { parseEcyttCollectionTitle } from './upstream/ecytt-parser.js';
 import { extractPostIdFromHtmlPath, formatCanonicalPostCollectionId } from './upstream/upstream-network.js';
 import { loadUpstreamSourceDomainMap } from './upstream/upstream-radar-service.js';
@@ -120,10 +122,37 @@ export class SourceEvidenceService {
     id.parse(creatorId);
     if(!this.database.prepare('SELECT id FROM archive_catalog_creators WHERE id=? AND is_active=1').get(creatorId)) throw new SourceEvidenceError('规范博主不存在或已停用。',409);
   }
+  private equivalentCollectionKeys(pageKey: string): string[] {
+    const keys = new Set<string>([pageKey]);
+    const postMatch = /^post:([1-9]\d*)$/u.exec(pageKey);
+    if (postMatch?.[1]) {
+      keys.add(postMatch[1]);
+    } else if (/^[1-9]\d*$/u.test(pageKey)) {
+      keys.add(`post:${pageKey}`);
+    }
+    return [...keys];
+  }
+
   private identity(record:RecordInput,pageKey:string,creatorId:number,pageCreator:number|null) {
-    const owners=this.database.prepare(`SELECT creator_id FROM archive_catalog_collections WHERE source=? AND source_collection_id=?
-      UNION SELECT creator_id FROM archive_catalog_creator_sources WHERE source=? AND source_creator_id=?`)
-      .all(record.platform,pageKey,record.platform,`collection:${pageKey}`) as Array<{creator_id:number}>;
+    const collectionKeys = this.equivalentCollectionKeys(pageKey);
+    const keyMarks = collectionKeys.map(() => '?').join(',');
+    const creatorSourceKeys = collectionKeys.map((k) => `collection:${k}`);
+    const subSql = tableExists(this.database, 'upstream_subscriptions')
+      ? ` UNION SELECT creator_id FROM upstream_subscriptions WHERE source=? AND is_active=1 AND source_collection_id IN (${keyMarks})`
+      : '';
+    const owners = this.database.prepare(
+      `SELECT creator_id FROM archive_catalog_collections WHERE source=? AND source_collection_id IN (${keyMarks})
+       UNION SELECT creator_id FROM archive_catalog_creator_sources WHERE source=? AND source_creator_id IN (${keyMarks})
+       UNION SELECT creator_id FROM source_evidence_pages WHERE platform=? AND page_key IN (${keyMarks}) AND creator_id IS NOT NULL${subSql}`
+    ).all(
+      record.platform,
+      ...collectionKeys,
+      record.platform,
+      ...creatorSourceKeys,
+      record.platform,
+      ...collectionKeys,
+      ...(subSql ? [record.platform, ...collectionKeys] : [])
+    ) as Array<{creator_id:number}>;
     const allOwners=new Set([...owners.map(v=>v.creator_id),...(pageCreator===null?[]:[pageCreator])]);
     if([...allOwners].some(value=>value!==creatorId)) return {state:'conflict' as const,reason:'此平台页面已有其他规范博主归属，不能改绑。'};
     const names:string[]=[];
@@ -139,13 +168,21 @@ export class SourceEvidenceService {
       // Bad/other-page tag evidence is retained as a diagnostic conflict, not
       // used to authenticate a creator selected by the client.
       if(record.identityEvidence) {
-        try { names.push(...checkedIdentityEvidence(record.identityEvidence,pageKey).creatorTags.map(tag=>tag.name)); }
+        const barePostId = /^post:([1-9]\d*)$/u.exec(pageKey)?.[1] ?? pageKey;
+        try { names.push(...checkedIdentityEvidence(record.identityEvidence,barePostId).creatorTags.map(tag=>tag.name)); }
         catch {return {state:'conflict' as const,reason:'本篇身份标签证据与来源页面不一致。'};}
       }
-    } else if (record.platform === 'ecytt' && record.pageTitle) {
-      const parsed = parseEcyttCollectionTitle(record.pageTitle);
-      if (parsed.primaryName) names.push(parsed.primaryName);
-      for (const alias of parsed.aliases) names.push(alias);
+    } else if (record.pageTitle) {
+      const adapter = getUpstreamAdapter(record.platform);
+      const parsed = adapter
+        ? adapter.parseIndexCreatorNames(record.pageTitle)
+        : record.platform === 'ecytt'
+          ? parseEcyttCollectionTitle(record.pageTitle)
+          : null;
+      if (parsed) {
+        if (parsed.primaryName) names.push(parsed.primaryName);
+        for (const alias of parsed.aliases) names.push(alias);
+      }
     }
     const matches=(name:string)=>{
       const normalized=normalizeCreatorIdentity(name);
@@ -178,20 +215,43 @@ export class SourceEvidenceService {
         creatorTags:original.identityEvidence.creatorTags.map(tag=>({name:safeText(tag.name),url:publicUrl(tag.url)}))}}:{})};
     if(JSON.stringify(original)!==JSON.stringify(record)) record.diagnostics.push('资料中的明确凭据或URL认证参数已移除；分享密码仍须使用既有受保护存储。');
     const url=new URL(record.pageUrl);
+    const domainMap = loadUpstreamSourceDomainMap(this.database);
+    const sourceDomainInfo = domainMap.get(record.platform);
+    const configuredMirrors = new Set<string>(
+      [
+        ...(sourceDomainInfo?.mirrorDomains ?? []),
+        ...(sourceDomainInfo?.activeDomain ? [sourceDomainInfo.activeDomain] : [])
+      ]
+        .map((d) => d.trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const hostLower = url.hostname.toLowerCase();
     let pageKey: string | undefined;
     if (record.platform === 'costuan') {
-      pageKey = (['costuan.com','www.costuan.com'].includes(url.hostname) && /^\/(\d+)\.html$/.exec(url.pathname)?.[1]) || undefined;
+      const costuanAllowedHosts = new Set<string>(['costuan.com', 'www.costuan.com', ...configuredMirrors]);
+      pageKey = (costuanAllowedHosts.has(hostLower) && /^\/(\d+)\.html$/.exec(url.pathname)?.[1]) || undefined;
       if (!pageKey) throw new SourceEvidenceError('Costuan 页面必须为该平台的具体合集 URL。');
-    } else if (record.platform === 'ecytt') {
-      const configuredMirrors = loadUpstreamSourceDomainMap(this.database).get('ecytt')?.mirrorDomains ?? [];
-      const postId = extractPostIdFromHtmlPath(url.pathname);
-      const hostAllowed =
-        configuredMirrors.length === 0 ||
-        configuredMirrors.includes(url.hostname.toLowerCase()) ||
-        url.hostname.toLowerCase() === 'ecytt02.com';
-      pageKey = postId && hostAllowed ? formatCanonicalPostCollectionId(postId) : record.pageUrl;
     } else {
-      pageKey = record.pageUrl;
+      const adapter = getUpstreamAdapter(record.platform);
+      // Respect an adapter's explicit `null` for non-collection paths on custom-URL sites.
+      const extractedCanonical = adapter
+        ? adapter.extractCollectionIdFromPath(url.pathname)
+        : (() => {
+            const postId = extractPostIdFromHtmlPath(url.pathname);
+            return postId ? formatCanonicalPostCollectionId(postId) : null;
+          })();
+      if (record.platform === 'ecytt') {
+        const hostAllowed =
+          configuredMirrors.size === 0 ||
+          configuredMirrors.has(hostLower) ||
+          hostLower === 'ecytt02.com';
+        pageKey = extractedCanonical && hostAllowed ? extractedCanonical : record.pageUrl;
+      } else if (sourceDomainInfo || adapter) {
+        const hostAllowed = configuredMirrors.size > 0 && configuredMirrors.has(hostLower);
+        pageKey = extractedCanonical && hostAllowed ? extractedCanonical : record.pageUrl;
+      } else {
+        pageKey = record.pageUrl;
+      }
     }
     const requestKey=`${requestScope}:${input.requestId}`;
     const payloadHash=hash({creatorId:input.creatorId,record});
@@ -296,29 +356,32 @@ export class SourceEvidenceService {
         // SourceWork is authoritative even when the caller omits its ID.
         // Matching is scoped to this exact platform/page, not global NO/title.
         if(entry.state!=='range'&&targetKey) {
+          const pageKeys = this.equivalentCollectionKeys(observation.pageKey);
+          const pageKeyMarks = pageKeys.map(() => '?').join(',');
           const sources=this.database.prepare(`SELECT s.work_id,s.source_work_id,s.source_order_label FROM archive_catalog_source_works s
-            JOIN archive_catalog_collections c ON c.id=s.collection_id WHERE c.source=? AND c.source_collection_id=?`)
-            .all(observation.platform,observation.pageKey) as {work_id:number;source_work_id:string;source_order_label:string|null}[];
+            JOIN archive_catalog_collections c ON c.id=s.collection_id WHERE c.source=? AND c.source_collection_id IN (${pageKeyMarks})`)
+            .all(observation.platform,...pageKeys) as {work_id:number;source_work_id:string;source_order_label:string|null}[];
           const bindings=this.database.prepare(`SELECT b.work_id,b.source_work_id FROM archive_catalog_source_bindings b
             JOIN archive_catalog_collections c ON c.id=b.collection_id
             JOIN archive_catalog_work_decisions d ON d.id=b.decision_id AND d.state='active'
-            WHERE c.source=? AND c.source_collection_id=?`).all(observation.platform,observation.pageKey) as {work_id:number;source_work_id:string}[];
+            WHERE c.source=? AND c.source_collection_id IN (${pageKeyMarks})`).all(observation.platform,...pageKeys) as {work_id:number;source_work_id:string}[];
           if(sources.some(source=>orderKey(source.source_order_label??source.source_work_id)===targetKey&&source.work_id!==input.workId)
             || bindings.some(source=>orderKey(source.source_work_id)===targetKey&&source.work_id!==input.workId)) {
             throw new SourceEvidenceError('此页面条目已有其他Work的权威对应，不能通过新观察绕过或合并。',409);
           }
           const previous=this.database.prepare(`SELECT l.work_id,l.entry_key,o.parsed_json FROM source_evidence_admission_links l
             JOIN source_evidence_observations o ON o.id=l.observation_id JOIN source_evidence_pages p ON p.id=o.page_id
-            WHERE p.platform=? AND p.page_key=? AND l.link_kind='exact'`).all(observation.platform,observation.pageKey) as {work_id:number;entry_key:string;parsed_json:string}[];
+            WHERE p.platform=? AND p.page_key IN (${pageKeyMarks}) AND l.link_kind='exact'`).all(observation.platform,...pageKeys) as {work_id:number;entry_key:string;parsed_json:string}[];
           if(previous.some(link=>{
             const prior=(JSON.parse(link.parsed_json) as SourceEvidenceEntry[]).find(item=>item.key===link.entry_key);
             return prior?.state!=='range'&&orderKey(prior?.sourceOrder)===targetKey&&link.work_id!==input.workId;
           }))throw new SourceEvidenceError('该来源条目在先前观察中已明确关联其他Work。',409);
         }
         if(input.sourceWorkId!==undefined) {
+          const pageKeys = new Set(this.equivalentCollectionKeys(observation.pageKey));
           const source=this.database.prepare(`SELECT s.work_id,s.collection_id,s.source_work_id,s.source_order_label,c.creator_id,c.source,c.source_collection_id
             FROM archive_catalog_source_works s JOIN archive_catalog_collections c ON c.id=s.collection_id WHERE s.id=?`).get(input.sourceWorkId) as {work_id:number;collection_id:number;source_work_id:string;source_order_label:string|null;creator_id:number;source:string;source_collection_id:string}|undefined;
-          if(!source||source.work_id!==input.workId||source.creator_id!==input.creatorId||source.source!==observation.platform||source.source_collection_id!==observation.pageKey)throw new SourceEvidenceError('已有SourceWork与具体页面/Work不一致，不能改绑或合并。',409);
+          if(!source||source.work_id!==input.workId||source.creator_id!==input.creatorId||source.source!==observation.platform||!pageKeys.has(source.source_collection_id))throw new SourceEvidenceError('已有SourceWork与具体页面/Work不一致，不能改绑或合并。',409);
           const sourceLabel=source.source_order_label??source.source_work_id;
           if(entry.state!=='range'&&targetKey&&orderKey(sourceLabel)!==targetKey)throw new SourceEvidenceError('具体来源编号不属于此资料条目，不能串接同页其他SourceWork。',409);
           if(entry.range) {

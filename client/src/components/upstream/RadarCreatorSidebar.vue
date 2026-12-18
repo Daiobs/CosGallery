@@ -1,7 +1,7 @@
 <template>
   <aside class="card flex flex-col p-3 sm:p-4">
     <div class="mb-2.5 flex items-center justify-between gap-2">
-      <h3 class="m-0 text-sm font-semibold">追更博主（{{ filteredOverview.length }} / {{ overview.length }}）</h3>
+      <h3 class="m-0 text-sm font-semibold">追更博主（{{ groupedCreators.length }} / {{ totalUniqueCreators }}）</h3>
       <button type="button" class="btn-ghost px-2 py-1 text-xs" :disabled="loading" @click="$emit('refresh')">刷新</button>
     </div>
 
@@ -32,7 +32,7 @@
         data-test="group-tab-all"
         @click="$emit('update:activeCreatorGroup', 'all')"
       >
-        全部 ({{ overview.length }})
+        全部 ({{ totalUniqueCreators }})
       </button>
     </div>
 
@@ -54,7 +54,11 @@
             data-test="confirm-batch-remove-roster-btn"
             @click="$emit('batch-remove-roster')"
           >
-            确认移出全部 {{ rosterOnlyCount }} 个 0 套订阅
+            确认移出全部 {{
+              rosterOnlySubscriptionCount && rosterOnlySubscriptionCount !== rosterOnlyCount
+                ? `${rosterOnlyCount} 位博主（共 ${rosterOnlySubscriptionCount} 个 0 套订阅）`
+                : `${rosterOnlyCount} 个 0 套订阅`
+            }}
           </button>
           <button
             type="button"
@@ -144,7 +148,7 @@
     </div>
 
     <div
-      v-if="!hasConfiguredDomain"
+      v-if="overview.length === 0 && !hasConfiguredDomain"
       class="space-y-2 rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted"
       data-test="empty-no-domain-card"
     >
@@ -163,7 +167,7 @@
         扫描并绑定追更博主
       </button>
     </div>
-    <div v-else-if="filteredOverview.length === 0" class="rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted">
+    <div v-else-if="groupedCreators.length === 0" class="rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted">
       当前分组或筛选条件下暂无匹配博主。
     </div>
 
@@ -172,45 +176,70 @@
       class="m-0 max-h-[68vh] list-none space-y-2 overflow-y-auto p-0 pr-1"
       data-test="subscribed-creator-list"
     >
-      <li v-for="item in filteredOverview" :key="item.subscriptionId">
+      <li v-for="group in groupedCreators" :key="group.creatorId">
         <button
           type="button"
           class="w-full rounded-lg border px-3 py-2.5 text-left transition-colors"
-          :class="selectedCreatorId === item.creatorId ? 'border-accent bg-accent/10' : 'border-border bg-bg/40 hover:bg-surface-hover'"
-          :data-test="`creator-row-${item.creatorId}`"
-          @click="$emit('select-creator', item.creatorId)"
+          :class="selectedCreatorId === group.creatorId ? 'border-accent bg-accent/10' : 'border-border bg-bg/40 hover:bg-surface-hover'"
+          :data-test="`creator-row-${group.creatorId}`"
+          @click="$emit('select-creator', group.creatorId)"
         >
           <div class="flex items-center justify-between gap-2">
-            <span class="truncate text-sm font-medium">{{ item.creatorName }}</span>
+            <span class="truncate text-sm font-medium">{{ group.creatorName }}</span>
             <span
-              v-if="item.counts.netMissing > 0"
+              v-if="group.totalNetMissing > 0"
               class="shrink-0 rounded-full px-2 py-0.5 text-[0.7rem] font-semibold"
-              :class="isOwnedItem(item) ? 'bg-red-500 text-white' : 'bg-surface-hover text-muted'"
+              :class="group.isOwned ? 'bg-red-500 text-white' : 'bg-surface-hover text-muted'"
             >
-              缺 {{ item.counts.netMissing }}
+              缺 {{ group.totalNetMissing }}
             </span>
             <span v-else class="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[0.7rem] text-emerald-700 dark:text-emerald-300">
               已齐
             </span>
           </div>
+          <div
+            v-if="group.subscriptions.length > 1 || showSourceBadges"
+            class="mt-1 flex flex-wrap items-center gap-1"
+            :data-test="`creator-row-sources-${group.creatorId}`"
+          >
+            <span
+              v-for="sub in group.subscriptions"
+              :key="sub.subscriptionId"
+              class="rounded border px-1.5 py-0.5 font-mono text-[0.64rem]"
+              :class="
+                sub.counts.netMissing > 0
+                  ? 'border-red-500/35 bg-red-500/10 text-red-700 dark:text-red-300'
+                  : 'border-border/80 bg-surface-hover/70 text-muted'
+              "
+              :title="sub.collectionTitle"
+              :data-test="
+                group.duplicateSources.has(sub.source)
+                  ? `creator-row-source-${group.creatorId}-${sub.source}-${sub.subscriptionId}`
+                  : `creator-row-source-${group.creatorId}-${sub.source}`
+              "
+            >
+              {{ group.duplicateSources.has(sub.source) ? `${sub.source}(${sub.sourceCollectionId})` : sub.source }}
+              {{ sub.counts.netMissing > 0 ? `缺${sub.counts.netMissing}` : '已齐' }}
+            </span>
+          </div>
           <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.7rem] text-muted">
-            <span>{{ isOwnedItem(item) ? `本地 ${item.localWorkCount ?? '?'} 套` : '0套名单' }}</span>
-            <span>· 清单 {{ item.counts.totalActiveEntries }}</span>
-            <span v-if="item.counts.likelyOwnedConfirmable > 0" class="text-amber-600 dark:text-amber-400">
-              待核销 {{ item.counts.likelyOwnedConfirmable }}
+            <span>{{ group.isOwned ? `本地 ${group.localWorkCount ?? '?'} 套` : '0套名单' }}</span>
+            <span>· 清单 {{ group.totalActiveEntries }}</span>
+            <span v-if="group.totalConfirmable > 0" class="text-amber-600 dark:text-amber-400">
+              待核销 {{ group.totalConfirmable }}
             </span>
-            <span v-if="item.counts.likelyOwnedAmbiguous > 0" class="text-amber-600/80 dark:text-amber-300/80">
-              待核对 {{ item.counts.likelyOwnedAmbiguous }}
+            <span v-if="group.totalAmbiguous > 0" class="text-amber-600/80 dark:text-amber-300/80">
+              待核对 {{ group.totalAmbiguous }}
             </span>
-            <span v-if="(item.counts.ignored ?? 0) > 0">
-              忽略 {{ item.counts.ignored }}
+            <span v-if="group.totalIgnored > 0">
+              忽略 {{ group.totalIgnored }}
             </span>
-            <span v-if="item.circuitBreakerTripped" class="font-semibold text-amber-700 dark:text-amber-300">
+            <span v-if="group.hasCircuitOpen" class="font-semibold text-amber-700 dark:text-amber-300">
               熔断保护
             </span>
           </div>
-          <div v-if="item.lastUpdateNote || item.lastModifiedGmt" class="mt-1 truncate text-[0.68rem] text-muted">
-            {{ item.lastUpdateNote || `上游更新：${formatDateShort(item.lastModifiedGmt)}` }}
+          <div v-if="group.latestUpdateNote || group.latestModifiedGmt" class="mt-1 truncate text-[0.68rem] text-muted">
+            {{ group.latestUpdateNote || `上游更新：${formatDateShort(group.latestModifiedGmt)}` }}
           </div>
         </button>
       </li>
@@ -219,30 +248,107 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue';
 import type { UpstreamRadarOverviewItem } from '../../api/upstream-radar';
-import { formatDateShort, isOwnedItem } from '../../utils/upstream-radar-formatters';
+import { formatDateShort, isOwnedItem, parseTimestampMs } from '../../utils/upstream-radar-formatters';
 
 export type CreatorGroupMode = 'owned' | 'roster_only' | 'all';
 export type CreatorSortMode = 'recent_modified' | 'net_missing_desc' | 'confirmable_desc' | 'liked_first' | 'name_asc';
 
-defineProps<{
-  overview: UpstreamRadarOverviewItem[];
-  filteredOverview: UpstreamRadarOverviewItem[];
-  ownedCount: number;
-  rosterOnlyCount: number;
-  selectedCreatorId: number | null;
-  hasConfiguredDomain: boolean;
-  loading: boolean;
-  busy: boolean;
-  activeCreatorGroup: CreatorGroupMode;
-  creatorSearch: string;
-  creatorSort: CreatorSortMode;
-  creatorOnlyWithMissing: boolean;
-  creatorOnlyRecent7d: boolean;
-  creatorOnlyLiked: boolean;
-  creatorOnlyConfirmable: boolean;
-  confirmingBatchRemoveRoster: boolean;
-}>();
+interface SidebarCreatorGroup {
+  creatorId: number;
+  creatorName: string;
+  isOwned: boolean;
+  localWorkCount: number | undefined;
+  subscriptions: UpstreamRadarOverviewItem[];
+  duplicateSources: Set<string>;
+  totalNetMissing: number;
+  totalActiveEntries: number;
+  totalConfirmable: number;
+  totalAmbiguous: number;
+  totalIgnored: number;
+  hasCircuitOpen: boolean;
+  latestModifiedGmt: string | null;
+  latestUpdateNote: string | null;
+}
+
+const props = withDefaults(
+  defineProps<{
+    overview: UpstreamRadarOverviewItem[];
+    filteredOverview: UpstreamRadarOverviewItem[];
+    ownedCount: number;
+    rosterOnlyCount: number;
+    rosterOnlySubscriptionCount?: number;
+    selectedCreatorId: number | null;
+    hasConfiguredDomain: boolean;
+    loading: boolean;
+    busy: boolean;
+    activeCreatorGroup: CreatorGroupMode;
+    creatorSearch: string;
+    creatorSort: CreatorSortMode;
+    creatorOnlyWithMissing: boolean;
+    creatorOnlyRecent7d: boolean;
+    creatorOnlyLiked: boolean;
+    creatorOnlyConfirmable: boolean;
+    confirmingBatchRemoveRoster: boolean;
+    showSourceBadges?: boolean;
+  }>(),
+  {
+    showSourceBadges: false
+  }
+);
+
+const totalUniqueCreators = computed(() => new Set(props.overview.map((item) => item.creatorId)).size);
+
+const groupedCreators = computed<SidebarCreatorGroup[]>(() => {
+  const byCreator = new Map<number, SidebarCreatorGroup>();
+  for (const item of props.filteredOverview) {
+    let group = byCreator.get(item.creatorId);
+    if (!group) {
+      group = {
+        creatorId: item.creatorId,
+        creatorName: item.creatorName,
+        isOwned: isOwnedItem(item),
+        localWorkCount: item.localWorkCount,
+        subscriptions: [item],
+        duplicateSources: new Set<string>(),
+        totalNetMissing: item.counts.netMissing,
+        totalActiveEntries: item.counts.totalActiveEntries,
+        totalConfirmable: item.counts.likelyOwnedConfirmable,
+        totalAmbiguous: item.counts.likelyOwnedAmbiguous,
+        totalIgnored: item.counts.ignored ?? 0,
+        hasCircuitOpen: item.circuitBreakerTripped,
+        latestModifiedGmt: item.lastModifiedGmt,
+        latestUpdateNote: item.lastUpdateNote
+      };
+      byCreator.set(item.creatorId, group);
+      continue;
+    }
+    group.subscriptions.push(item);
+    if (group.subscriptions.some((existing) => existing !== item && existing.source === item.source)) {
+      group.duplicateSources.add(item.source);
+    }
+    group.isOwned = group.isOwned || isOwnedItem(item);
+    if ((item.localWorkCount ?? 0) > (group.localWorkCount ?? 0)) {
+      group.localWorkCount = item.localWorkCount;
+    }
+    group.totalNetMissing += item.counts.netMissing;
+    group.totalActiveEntries += item.counts.totalActiveEntries;
+    group.totalConfirmable += item.counts.likelyOwnedConfirmable;
+    group.totalAmbiguous += item.counts.likelyOwnedAmbiguous;
+    group.totalIgnored += item.counts.ignored ?? 0;
+    group.hasCircuitOpen = group.hasCircuitOpen || item.circuitBreakerTripped;
+    if (parseTimestampMs(item.lastModifiedGmt) > parseTimestampMs(group.latestModifiedGmt)) {
+      group.latestModifiedGmt = item.lastModifiedGmt;
+      if (item.lastUpdateNote) {
+        group.latestUpdateNote = item.lastUpdateNote;
+      }
+    } else if (!group.latestUpdateNote && item.lastUpdateNote) {
+      group.latestUpdateNote = item.lastUpdateNote;
+    }
+  }
+  return [...byCreator.values()];
+});
 
 defineEmits<{
   (e: 'refresh'): void;

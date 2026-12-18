@@ -12,6 +12,19 @@
           <span class="font-semibold text-foreground" data-test="cart-summary-text">
             已选 {{ selectedCreatorCount }} 位博主 · {{ cartItems.length }} 套新图
           </span>
+          <span
+            v-if="sourceBreakdown.length >= 2"
+            class="flex flex-wrap items-center gap-1 text-[0.7rem] text-muted"
+            data-test="cart-source-breakdown"
+          >
+            <span
+              v-for="item in sourceBreakdown"
+              :key="item.source"
+              class="rounded border border-border bg-bg/70 px-1.5 py-0.5 font-mono"
+            >
+              {{ item.source }} {{ item.count }} 套
+            </span>
+          </span>
           <select
             :value="targetStagingBatchId"
             class="max-w-full rounded border border-border bg-bg px-2 py-1 text-xs"
@@ -40,6 +53,14 @@
           data-test="cart-entry-limit-warning"
         >
           超出单次提交条目上限：当前已选 {{ cartItems.length }} 套（上限 {{ MAX_CART_ENTRIES }} 套），请减少勾选或分批提交。
+        </p>
+        <p
+          v-if="unsupportedSourcesInCart.length > 0"
+          class="m-0 font-semibold text-amber-800 dark:text-amber-200"
+          role="alert"
+          data-test="cart-unsupported-source-warning"
+        >
+          购物车包含暂未开放自动转存的来源（{{ unsupportedSourcesInCart.join(' / ') }}），请先移除后再提交自动转存批次。
         </p>
         <div
           v-if="activeAmbiguousTargets.length > 0"
@@ -77,7 +98,7 @@
         <button
           type="button"
           class="btn-primary px-3 py-1.5 text-xs font-semibold"
-          :disabled="busy || cartItems.length === 0 || projection.exceedsLimit || exceedsEntryLimit"
+          :disabled="busy || cartItems.length === 0 || projection.exceedsLimit || exceedsEntryLimit || unsupportedSourcesInCart.length > 0"
           data-test="cart-submit-btn"
           @click="$emit('submit')"
         >
@@ -106,9 +127,11 @@ const props = withDefaults(
     busy: boolean;
     anyModalOpen: boolean;
     ambiguousSkipTargets?: readonly SkippedAmbiguousStagingTarget[];
+    unsupportedStagingSources?: ReadonlySet<string>;
   }>(),
   {
-    ambiguousSkipTargets: () => []
+    ambiguousSkipTargets: () => [],
+    unsupportedStagingSources: () => new Set<string>()
   }
 );
 
@@ -125,6 +148,21 @@ const selectedCreatorCount = computed(() => {
     ids.add(item.creatorId);
   }
   return ids.size;
+});
+
+const sourceBreakdown = computed(() => {
+  const counts = new Map<string, number>();
+  for (const item of props.cartItems) {
+    counts.set(item.source, (counts.get(item.source) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([source, count]) => ({ source, count }));
+});
+
+const unsupportedSourcesInCart = computed(() => {
+  if (!props.unsupportedStagingSources || props.unsupportedStagingSources.size === 0) return [];
+  return [...new Set(props.cartItems.map((i) => i.source).filter((src) => props.unsupportedStagingSources.has(src)))];
 });
 
 const selectedTargetBatch = computed(

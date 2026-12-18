@@ -184,4 +184,82 @@ describe('creator admission container', () => {
     expect(sharedAdmissionPipelineState.unpackedReadyCount).toBe(0);
     wrapper.unmount();
   });
+
+  it('Phase 3A: includes per-source bySource breakdown in Tab 1 radar tooltip when >= 2 sources are active', async () => {
+    vi.mocked(radarApi.fetchUpstreamRadarSummary).mockResolvedValueOnce(
+      baseSummary({
+        actionableBadgeCount: 5,
+        pipeline: {
+          unscheduledOwnedNetMissing: 5,
+          stagingInFlightCount: 0,
+          stagingFailedCount: 0,
+          recycleFailedCount: 0,
+          unpackedReadyCount: 0
+        },
+        bySource: [
+          {
+            source: 'ecytt',
+            displayName: 'Synth Ecytt',
+            enabled: true,
+            supportsAutomatedStaging: true,
+            subscribedCreators: 1,
+            ownedSubscribedCreators: 1,
+            rosterOnlySubscribedCreators: 0,
+            totalNetMissing: 4,
+            ownedNetMissing: 4,
+            unscheduledOwnedNetMissing: 4,
+            rosterOnlyNetMissing: 0,
+            creatorsWithNetMissing: 1,
+            ownedCreatorsWithNetMissing: 1,
+            circuitOpenCount: 0,
+            lastSyncedAt: '2026-12-18T00:00:00.000Z',
+            lastSyncStatus: 'ok'
+          },
+          {
+            source: 'synth-beta',
+            displayName: 'Synth Beta',
+            enabled: true,
+            supportsAutomatedStaging: false,
+            subscribedCreators: 1,
+            ownedSubscribedCreators: 1,
+            rosterOnlySubscribedCreators: 0,
+            totalNetMissing: 3,
+            ownedNetMissing: 3,
+            unscheduledOwnedNetMissing: 3,
+            rosterOnlyNetMissing: 0,
+            creatorsWithNetMissing: 1,
+            ownedCreatorsWithNetMissing: 1,
+            circuitOpenCount: 0,
+            lastSyncedAt: '2026-12-18T00:00:00.000Z',
+            lastSyncStatus: 'ok'
+          }
+        ]
+      })
+    );
+    const Stub = defineComponent({ template: '<section>stub</section>' });
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: '/creator-admission',
+          name: 'creator-admission',
+          component: CreatorAdmissionView,
+          children: [
+            { path: 'radar', name: 'upstream-radar', component: Stub },
+            { path: 'staging', name: 'upstream-staging', component: Stub },
+            { path: 'local', name: 'local-admission-workspace', component: Stub }
+          ]
+        }
+      ]
+    });
+    await router.push('/creator-admission/radar');
+    const wrapper = mount(RouterView, { global: { plugins: [router] } });
+    await flushPromises();
+    const radarBadge = wrapper.get('[data-test="radar-net-missing-badge"]');
+    expect(radarBadge.text()).toBe('5');
+    const title = radarBadge.attributes('title') ?? '';
+    expect(title).toContain('ecytt');
+    expect(title).toContain('synth-beta');
+    wrapper.unmount();
+  });
 });

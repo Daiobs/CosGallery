@@ -164,9 +164,7 @@
               data-test="manual-source-select"
               @change="handleManualTargetChange(item)"
             >
-              <option value="ecytt">ecytt</option>
-              <option value="costuan">costuan</option>
-              <option value="sndiary">sndiary</option>
+              <option v-for="src in availableManualSources(item)" :key="src" :value="src">{{ src }}</option>
             </select>
             <select
               v-model.number="manualBinding(item).creatorId"
@@ -391,21 +389,41 @@ const EMPTY_MANUAL_CANDIDATES: ManualReconciliationCacheEntry = {
   entries: []
 };
 
-const props = defineProps<{
-  settings: UpstreamUnpackSettingsView | null;
-  scanResult: UpstreamUnpackScanResult | null;
-  liveStagingItems: LiveStagingArchiveItem[];
-  liveManualItems: LiveManualArchiveItem[];
-  unprocessedStagingItems: LiveStagingArchiveItem[];
-  pendingScanCount: number;
-  unpackedCount: number;
-  jobs: UpstreamUnpackJobView[];
-  creatorOptions: Array<{ creatorId: number; creatorName: string }>;
-  loadingCreatorOptions: boolean;
-  manualCacheResetToken: number;
-  working: boolean;
-  scanning: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    settings: UpstreamUnpackSettingsView | null;
+    scanResult: UpstreamUnpackScanResult | null;
+    liveStagingItems: LiveStagingArchiveItem[];
+    liveManualItems: LiveManualArchiveItem[];
+    unprocessedStagingItems: LiveStagingArchiveItem[];
+    pendingScanCount: number;
+    unpackedCount: number;
+    jobs: UpstreamUnpackJobView[];
+    creatorOptions: Array<{ creatorId: number; creatorName: string }>;
+    loadingCreatorOptions: boolean;
+    manualCacheResetToken: number;
+    registeredSources?: string[];
+    working: boolean;
+    scanning: boolean;
+  }>(),
+  {
+    registeredSources: () => []
+  }
+);
+
+const DEFAULT_MANUAL_UNPACK_SOURCES = ['ecytt', 'costuan', 'sndiary'] as const;
+
+function availableManualSources(item: ScannedManualArchiveItem): string[] {
+  const ordered = new Set<string>(DEFAULT_MANUAL_UNPACK_SOURCES);
+  for (const src of props.registeredSources) {
+    const trimmed = src.trim().toLowerCase();
+    if (trimmed) ordered.add(trimmed);
+  }
+  if (item.inferredSource && item.inferredSource.trim()) {
+    ordered.add(item.inferredSource.trim().toLowerCase());
+  }
+  return [...ordered];
+}
 
 const emit = defineEmits<{
   (e: 'scan-inbox'): void;
@@ -475,7 +493,7 @@ const mergedCreatorOptions = computed(() => {
 function manualBinding(item: ScannedManualArchiveItem) {
   if (!manualBindings[item.archivePath]) {
     manualBindings[item.archivePath] = {
-      source: item.inferredSource || 'ecytt',
+      source: item.inferredSource?.trim().toLowerCase() || 'ecytt',
       creatorId: item.inferredCreatorId ?? 0,
       entryId: 0,
       autoMatched: false

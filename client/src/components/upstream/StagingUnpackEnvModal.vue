@@ -65,9 +65,7 @@
         <div class="font-semibold">解压密码本（加密保存，不显示明文）</div>
         <div class="grid grid-cols-3 gap-2">
           <select v-model="passwordForm.source" class="rounded border border-border bg-bg px-2 py-1 text-xs" data-test="vault-source-select">
-            <option value="ecytt">ecytt</option>
-            <option value="costuan">costuan</option>
-            <option value="sndiary">sndiary</option>
+            <option v-for="src in availableVaultSources" :key="src" :value="src">{{ src }}</option>
           </select>
           <input
             v-model="passwordForm.label"
@@ -124,7 +122,7 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, watch } from 'vue';
+import { computed, reactive, watch } from 'vue';
 import type {
   UpstreamPasswordEntryView,
   UpstreamUnpackSettingsView,
@@ -132,15 +130,37 @@ import type {
 } from '../../api/upstream-radar';
 import UpstreamModalShell from './UpstreamModalShell.vue';
 
-const props = defineProps<{
-  open: boolean;
-  settings: UpstreamUnpackSettingsView | null;
-  validation: UpstreamUnpackValidationView | null;
-  passwords: UpstreamPasswordEntryView[];
-  working: boolean;
-  error?: string;
-  notice?: string;
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    settings: UpstreamUnpackSettingsView | null;
+    validation: UpstreamUnpackValidationView | null;
+    passwords: UpstreamPasswordEntryView[];
+    registeredSources?: string[];
+    working: boolean;
+    error?: string;
+    notice?: string;
+  }>(),
+  {
+    registeredSources: () => []
+  }
+);
+
+const DEFAULT_VAULT_SOURCES = ['ecytt', 'costuan', 'sndiary'] as const;
+
+const availableVaultSources = computed(() => {
+  const ordered = new Set<string>(DEFAULT_VAULT_SOURCES);
+  for (const src of props.registeredSources) {
+    const trimmed = src.trim().toLowerCase();
+    if (trimmed) ordered.add(trimmed);
+  }
+  for (const entry of props.passwords) {
+    if (entry.source && entry.source.trim()) {
+      ordered.add(entry.source.trim().toLowerCase());
+    }
+  }
+  return [...ordered];
+});
 
 const emit = defineEmits<{
   (e: 'close'): void;

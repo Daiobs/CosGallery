@@ -12,6 +12,19 @@
     @close="$emit('close')"
   >
     <template #header-actions>
+      <select
+        v-if="sources.length > 1"
+        :value="selectedSource"
+        class="rounded border border-border bg-bg px-2 py-1 text-xs"
+        aria-label="选择要清理旧账的上游来源"
+        :disabled="working"
+        data-test="backlog-source-select"
+        @change="$emit('change-source', ($event.target as HTMLSelectElement).value)"
+      >
+        <option v-for="src in sources" :key="src.source" :value="src.source">
+          {{ src.displayName || src.source }}（{{ src.source }} · 订阅 {{ src.subscriptionCount }}）
+        </option>
+      </select>
       <button
         type="button"
         class="btn-ghost text-xs"
@@ -22,6 +35,14 @@
         {{ loading ? '重新测算中...' : '刷新全库预览' }}
       </button>
     </template>
+
+    <div
+      v-if="sources.length > 1 && preview"
+      class="mb-3 rounded-lg border border-border/80 bg-bg/50 px-3 py-1.5 text-[0.72rem] text-muted"
+      data-test="backlog-source-scope-hint"
+    >
+      当前作用域：<code class="font-semibold text-foreground">{{ preview.source }}</code>（高水位线与历史旧账清理严格按单站独立测算，绝不跨站混算）。
+    </div>
 
     <div
       v-if="progressText"
@@ -91,7 +112,7 @@
               v-if="preview.hwmCleanup.hwmAlreadyIgnoredCount > 0"
               type="button"
               class="btn-ghost text-xs"
-              :disabled="working"
+              :disabled="loading || working"
               data-test="backlog-hwm-restore-btn"
               @click="$emit('restore-hwm')"
             >
@@ -100,7 +121,7 @@
             <button
               type="button"
               class="btn-primary text-xs"
-              :disabled="working || selectedHwmCreatorIds.length === 0"
+              :disabled="loading || working || selectedHwmCreatorIds.length === 0"
               data-test="backlog-hwm-execute-btn"
               @click="$emit('execute-hwm', selectedHwmCreators)"
             >
@@ -210,7 +231,7 @@
             <button
               type="button"
               class="btn-primary text-xs"
-              :disabled="working || selectedTier0Creators.length === 0"
+              :disabled="loading || working || selectedTier0Creators.length === 0"
               data-test="backlog-tier0-execute-btn"
               @click="$emit('execute-tier0', selectedTier0Creators)"
             >
@@ -292,7 +313,7 @@
             <button
               type="button"
               class="btn-primary text-xs"
-              :disabled="working || selectedGlobalManualCount === 0"
+              :disabled="loading || working || selectedGlobalManualCount === 0"
               data-test="backlog-manual-execute-btn"
               @click="$emit('execute-manual', selectedGlobalManualByCreator)"
             >
@@ -395,7 +416,8 @@ import { computed, reactive, ref, watch } from 'vue';
 import type {
   BacklogPreviewHwmCreator,
   BacklogPreviewTier0Creator,
-  UpstreamBacklogPreviewResult
+  UpstreamBacklogPreviewResult,
+  UpstreamSourceSummary
 } from '../../api/upstream-radar';
 import { formatLocalMediaBadge, formatUpstreamMediaBadge } from '../../utils/upstream-radar-formatters';
 import UpstreamModalShell from './UpstreamModalShell.vue';
@@ -406,19 +428,28 @@ export interface SelectedGlobalManualGroup {
   entries: Array<{ entryId: number; localWorkId: number; coMigrationCount: number }>;
 }
 
-const props = defineProps<{
-  open: boolean;
-  preview: UpstreamBacklogPreviewResult | null;
-  loading: boolean;
-  working: boolean;
-  progressText: string;
-  error?: string;
-  notice?: string;
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    sources?: UpstreamSourceSummary[];
+    selectedSource?: string;
+    preview: UpstreamBacklogPreviewResult | null;
+    loading: boolean;
+    working: boolean;
+    progressText: string;
+    error?: string;
+    notice?: string;
+  }>(),
+  {
+    sources: () => [],
+    selectedSource: ''
+  }
+);
 
 defineEmits<{
   (e: 'close'): void;
   (e: 'refresh'): void;
+  (e: 'change-source', source: string): void;
   (e: 'execute-hwm', creators: BacklogPreviewHwmCreator[]): void;
   (e: 'restore-hwm'): void;
   (e: 'execute-tier0', creators: BacklogPreviewTier0Creator[]): void;
@@ -432,6 +463,15 @@ const globalHwmChecked = reactive<Record<number, boolean>>({});
 const globalTier0Checked = reactive<Record<number, boolean>>({});
 // Guardrail: STRICTLY empty / unchecked by default for all double-corroborated manual candidates
 const globalManualChecked = reactive<Record<number, boolean>>({});
+
+watch(
+  () => props.selectedSource,
+  () => {
+    activeTab.value = 'hwm';
+    backlogHwmSearch.value = '';
+    backlogManualSearch.value = '';
+  }
+);
 
 watch(
   () => props.preview,

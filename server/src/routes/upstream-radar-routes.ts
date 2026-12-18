@@ -236,10 +236,15 @@ export function createUpstreamRadarRouter(
 
   router.get('/creators/:creatorId/reconciliation', settingsRead, (req, res) => {
     const creatorId = positiveId.parse(req.params.creatorId);
-    const src = typeof req.query.source === 'string' && req.query.source.trim()
-      ? sourceParam.parse(req.query.source)
-      : 'ecytt';
-    res.json(current().getCreatorReconciliation(creatorId, src));
+    const src =
+      typeof req.query.source === 'string' && req.query.source.trim()
+        ? sourceParam.parse(req.query.source)
+        : undefined;
+    const subscriptionId =
+      typeof req.query.subscriptionId === 'string' && req.query.subscriptionId.trim()
+        ? positiveId.parse(req.query.subscriptionId)
+        : undefined;
+    res.json(current().getCreatorReconciliation(creatorId, src, { subscriptionId }));
   });
 
   router.post(
@@ -617,7 +622,8 @@ export function createUpstreamRadarRouter(
     ) {
       res.status(error.status).json({
         code: error.code,
-        message: error.message
+        message: error.message,
+        ...(error instanceof UpstreamStagingError && error.details ? error.details : {})
       });
       return;
     }

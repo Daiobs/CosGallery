@@ -5,6 +5,7 @@ import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { tableExists } from '../db/schema-compat.js';
 import { RESOURCE_CATALOG_RULE_VERSION } from './resource-catalog-read-model.js';
 import { loadUpstreamSourceDomainMap } from './upstream/upstream-radar-service.js';
+import { getUpstreamAdapter } from './upstream/upstream-adapters.js';
 import { extractPostIdFromHtmlPath, formatCanonicalPostCollectionId, formatCanonicalPostCreatorSourceId } from './upstream/upstream-network.js';
 
 export const COUNT_POLICY_VERSION = 'independent-work-available-copy-v1';
@@ -131,49 +132,147 @@ export class CompanionReadService {
       WHERE c.is_active=1 AND (c.normalized_name IN (${marks}) OR EXISTS (SELECT 1 FROM archive_catalog_creator_aliases a
         WHERE a.creator_id=c.id AND a.normalized_alias IN (${marks}))) ORDER BY c.id LIMIT 31`).all(...normalized, ...normalized) as unknown as CompanionIdentity[];
   }
-  private loadEcyttMirrorHosts(): Set<string> {
+  private loadCompanionMirrorRegistry(): {
+    allowedSites: Set<string>;
+    hostToSources: Map<string, Set<string>>;
+    sourceToHosts: Map<string, Set<string>>;
+  } {
+    const allowedSites = new Set<string>(STATIC_COMPANION_SITES);
+    const hostToSources = new Map<string, Set<string>>();
+    const sourceToHosts = new Map<string, Set<string>>();
+
+    const linkHost = (hostRaw: string, sourceRaw: string) => {
+      const host = hostRaw.trim().toLowerCase();
+      const source = sourceRaw.trim().toLowerCase();
+      if (!host || !source) return;
+      allowedSites.add(host);
+      let sources = hostToSources.get(host);
+      if (!sources) {
+        sources = new Set<string>();
+        hostToSources.set(host, sources);
+      }
+      sources.add(source);
+      let hosts = sourceToHosts.get(source);
+      if (!hosts) {
+        hosts = new Set<string>();
+        sourceToHosts.set(source, hosts);
+      }
+      hosts.add(host);
+    };
+
+    linkHost('costuan.com', 'costuan');
+    linkHost('www.costuan.com', 'costuan');
+    linkHost('ecytt02.com', 'ecytt');
+    linkHost('sndiary02.com', 'sndiary');
+
     const map = loadUpstreamSourceDomainMap(this.db);
-    const ecytt = map.get('ecytt');
-    const hosts = new Set<string>(['ecytt02.com']);
-    if (ecytt) {
-      for (const domain of ecytt.mirrorDomains) hosts.add(domain.toLowerCase());
-      if (ecytt.activeDomain) hosts.add(ecytt.activeDomain.toLowerCase());
+    for (const [source, info] of map.entries()) {
+      for (const domain of info.mirrorDomains) linkHost(domain, source);
+      if (info.activeDomain) linkHost(info.activeDomain, source);
     }
-    return hosts;
+
+    return { allowedSites, hostToSources, sourceToHosts };
   }
-  private sourceMatches(item: CompanionResolveItem, ecyttHosts: ReadonlySet<string>): CompanionIdentity[] {
+
+  private sourceMatches(
+    item: CompanionResolveItem,
+    registry: { hostToSources: ReadonlyMap<string, ReadonlySet<string>>; sourceToHosts: ReadonlyMap<string, ReadonlySet<string>> }
+  ): CompanionIdentity[] {
     // These are persisted creator/page ownership records, not raw evidence,
     // proposed evidence attachments or source-work title suggestions. Existing
     // imports establish a unique creator before writing them; conflicts with
     // another recorded owner or with current names remain explicit below.
     const site = item.site === 'www.costuan.com' ? 'costuan.com' : item.site;
     const page = item.pageIdentifier.replace(/\/$/u, '') || '/';
-    const isEcyttSite = ecyttHosts.has(site);
-    const hosts = site === 'costuan.com' ? ['costuan.com', 'www.costuan.com'] : isEcyttSite ? [...ecyttHosts] : [site];
+    const matchedSources = [...(registry.hostToSources.get(site) ?? registry.hostToSources.get(item.site) ?? [])];
+    const hostSet = new Set<string>([site]);
+    if (site === 'costuan.com') hostSet.add('www.costuan.com');
+    for (const source of matchedSources) {
+      for (const h of registry.sourceToHosts.get(source) ?? []) hostSet.add(h);
+    }
+    const hosts = [...hostSet];
     const urls = hosts.flatMap(host => ['https:', 'http:'].flatMap(protocol => [`${protocol}//${host}${page}`, `${protocol}//${host}${page}/`]));
-    const marks = urls.map(() => '?').join(',');
-    const costuanPostId = site === 'costuan.com' && item.pageType === 'resource' ? /^\/(\d+)(?:\.html)?$/u.exec(page)?.[1] ?? null : null;
-    const ecyttPostNum = isEcyttSite && item.pageType === 'resource' ? extractPostIdFromHtmlPath(page) : null;
-    const ecyttCollectionId = ecyttPostNum ? formatCanonicalPostCollectionId(ecyttPostNum) : null;
-    const ecyttCreatorSourceId = ecyttPostNum ? formatCanonicalPostCreatorSourceId(ecyttPostNum) : null;
+    const urlMarks = urls.map(() => '?').join(',');
+
+    const barePostId = item.pageType === 'resource' ? /^\/([1-9]\d*)(?:\.html)?$/u.exec(page)?.[1] ?? null : null;
+    const fallbackPostNum = item.pageType === 'resource' ? extractPostIdFromHtmlPath(page) : null;
+
+    const collectionKeysBySource: Array<{ source: string; collectionIds: string[]; creatorSourceIds: string[] }> = [];
+    if (item.pageType === 'resource') {
+      for (const source of matchedSources) {
+        const adapter = getUpstreamAdapter(source);
+        // Respect an adapter's explicit `null` for non-collection paths on custom-URL sites;
+        // only fall back to generic `/<id>.html` extraction when no adapter is registered for this source.
+        const canonicalId = adapter
+          ? adapter.extractCollectionIdFromPath(page)
+          : fallbackPostNum
+            ? formatCanonicalPostCollectionId(fallbackPostNum)
+            : null;
+        const collectionIdSet = new Set<string>();
+        const creatorSourceIdSet = new Set<string>();
+        if (canonicalId) {
+          collectionIdSet.add(canonicalId);
+          creatorSourceIdSet.add(`collection:${canonicalId}`);
+          const canonicalMatch = /^post:([1-9]\d*)$/u.exec(canonicalId);
+          if (canonicalMatch?.[1]) {
+            collectionIdSet.add(canonicalMatch[1]);
+            creatorSourceIdSet.add(`collection:${canonicalMatch[1]}`);
+          }
+        }
+        if (!adapter && barePostId) {
+          collectionIdSet.add(barePostId);
+          creatorSourceIdSet.add(`collection:${barePostId}`);
+          const postIdNum = Number(barePostId);
+          if (Number.isSafeInteger(postIdNum) && postIdNum > 0) {
+            collectionIdSet.add(formatCanonicalPostCollectionId(postIdNum));
+            creatorSourceIdSet.add(formatCanonicalPostCreatorSourceId(postIdNum));
+          }
+        }
+        if (collectionIdSet.size > 0) {
+          collectionKeysBySource.push({
+            source,
+            collectionIds: [...collectionIdSet],
+            creatorSourceIds: [...creatorSourceIdSet]
+          });
+        }
+      }
+    }
+
+    const creatorSourceClauses: string[] = [`s.source_url IN (${urlMarks})`];
+    const creatorSourceParams: Array<string> = [...urls];
+    const collectionClauses: string[] = [`s.source_url IN (${urlMarks})`];
+    const collectionParams: Array<string> = [...urls];
+    const subClauses: string[] = [];
+    const subParams: Array<string> = [];
+
+    for (const group of collectionKeysBySource) {
+      const csMarks = group.creatorSourceIds.map(() => '?').join(',');
+      creatorSourceClauses.push(`(s.source = ? AND s.source_creator_id IN (${csMarks}))`);
+      creatorSourceParams.push(group.source, ...group.creatorSourceIds);
+
+      const colMarks = group.collectionIds.map(() => '?').join(',');
+      collectionClauses.push(`(s.source = ? AND s.source_collection_id IN (${colMarks}))`);
+      collectionParams.push(group.source, ...group.collectionIds);
+
+      subClauses.push(`(us.source = ? AND us.source_collection_id IN (${colMarks}))`);
+      subParams.push(group.source, ...group.collectionIds);
+    }
+
     const hasSubscriptionsTable = tableExists(this.db, 'upstream_subscriptions');
-    const subClause = hasSubscriptionsTable
-      ? ` OR EXISTS (SELECT 1 FROM upstream_subscriptions us WHERE us.creator_id=c.id AND us.is_active=1 AND ? IS NOT NULL AND us.source='ecytt' AND us.source_collection_id=?)`
-      : '';
-    const subParams = hasSubscriptionsTable ? [ecyttCollectionId, ecyttCollectionId] : [];
+    const subSql =
+      hasSubscriptionsTable && subClauses.length > 0
+        ? ` OR EXISTS (SELECT 1 FROM upstream_subscriptions us WHERE us.creator_id=c.id AND us.is_active=1 AND (${subClauses.join(' OR ')}))`
+        : '';
+
     return this.db.prepare(`SELECT c.id AS creatorId,c.canonical_name AS canonicalName FROM archive_catalog_creators c
       WHERE c.is_active=1 AND (EXISTS (SELECT 1 FROM archive_catalog_creator_sources s WHERE s.creator_id=c.id
-        AND (s.source_url IN (${marks})
-          OR (? IS NOT NULL AND s.source='costuan' AND s.source_creator_id='collection:' || ?)
-          OR (? IS NOT NULL AND s.source='ecytt' AND s.source_creator_id=?)))
+        AND (${creatorSourceClauses.join(' OR ')}))
       OR EXISTS (SELECT 1 FROM archive_catalog_collections s WHERE s.creator_id=c.id AND s.is_active=1
-        AND (s.source_url IN (${marks})
-          OR (? IS NOT NULL AND s.source='costuan' AND s.source_collection_id=?)
-          OR (? IS NOT NULL AND s.source='ecytt' AND s.source_collection_id=?)))${subClause})
+        AND (${collectionClauses.join(' OR ')}))${subSql})
       ORDER BY c.id LIMIT 31`).all(
-        ...urls, costuanPostId, costuanPostId, ecyttCreatorSourceId, ecyttCreatorSourceId,
-        ...urls, costuanPostId, costuanPostId, ecyttCollectionId, ecyttCollectionId,
-        ...subParams
+        ...creatorSourceParams,
+        ...collectionParams,
+        ...(hasSubscriptionsTable && subClauses.length > 0 ? subParams : [])
       ) as unknown as CompanionIdentity[];
   }
   resolveBatch(items: unknown, options: { includeSummary?: boolean } = {}) {
@@ -186,16 +285,15 @@ export class CompanionReadService {
     // grants or database changes. A card batch may repeat the same creator many times.
     const summaries = new Map<number, CompanionSummary>();
     return this.read(() => {
-      const ecyttHosts = this.loadEcyttMirrorHosts();
-      const allowedSites = new Set<string>([...STATIC_COMPANION_SITES, ...ecyttHosts]);
+      const mirrorRegistry = this.loadCompanionMirrorRegistry();
       return items.map((raw, index) => {
         const parsed = companionResolveItemBaseSchema.safeParse(raw);
         const key = typeof raw === 'object' && raw !== null ? (raw as {requestKey?:unknown}).requestKey : null;
-        if (!parsed.success || !allowedSites.has(parsed.data.site)) return { index, requestKey: typeof key === 'string' && /^[\w.:-]{1,80}$/u.test(key) ? key : null,
+        if (!parsed.success || !mirrorRegistry.allowedSites.has(parsed.data.site)) return { index, requestKey: typeof key === 'string' && /^[\w.:-]{1,80}$/u.test(key) ? key : null,
           error: { code: 'INVALID_RESOLVE_ITEM', status: 400, message: '查询项格式无效。' }, collectedWorkCount: null };
         const item = parsed.data;
         const names = this.nameMatches(item.candidateNames);
-        const sources = ['creator', 'resource'].includes(item.pageType) ? this.sourceMatches(item, ecyttHosts) : [];
+        const sources = ['creator', 'resource'].includes(item.pageType) ? this.sourceMatches(item, mirrorRegistry) : [];
         const candidates = [...new Map([...sources, ...names].map(row => [row.creatorId, row])).values()];
         const needsConfirmation = !['creator', 'resource'].includes(item.pageType);
         const conflict = sources.length > 1 || sources.length === 1 && names.some(row => row.creatorId !== sources[0]!.creatorId);

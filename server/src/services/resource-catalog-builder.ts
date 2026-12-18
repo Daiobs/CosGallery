@@ -7,6 +7,7 @@ import {
 } from '../db/work-visibility-predicate.js';
 import { publicSortEstimate } from './work-sort-estimate.js';
 import type { DatabaseSync } from 'node:sqlite';
+import { getUpstreamAdapter } from './upstream/upstream-adapters.js';
 import { buildMirrorPostUrl } from './upstream/upstream-network.js';
 import { FOLDER_IMAGE_DEFAULT_ORDER_SETTING_KEY } from '../constants/app-setting-keys.js';
 import type {
@@ -210,15 +211,16 @@ export class ResourceCatalogBuilder {
           mediaByPostId.set(Number(row.postId), row);
         }
       }
+      const hasUpstreamSourcesTable = tableExists(db, 'upstream_sources');
       const sourceRows = db
         .prepare(
           `SELECT s.work_id AS workId,s.id AS sourceWorkId,s.source AS platform,s.source_order AS sourceOrder,
         s.source_order_label AS sourceOrderLabel,s.source_title AS title,s.media_summary AS mediaSummary,
         c.source_collection_id AS sourceCollectionId,c.source_url AS url,s.is_active AS active,
-        us.active_domain AS activeMirrorDomain,us.mirror_domains_json AS mirrorDomainsJson
+        ${hasUpstreamSourcesTable ? 'us.active_domain AS activeMirrorDomain,us.mirror_domains_json AS mirrorDomainsJson' : 'NULL AS activeMirrorDomain,NULL AS mirrorDomainsJson'}
         FROM archive_catalog_works w JOIN archive_catalog_source_works s ON s.work_id=w.id
         JOIN archive_catalog_collections c ON c.id=s.collection_id
-        LEFT JOIN upstream_sources us ON us.source=s.source
+        ${hasUpstreamSourcesTable ? 'LEFT JOIN upstream_sources us ON us.source=s.source' : ''}
         WHERE w.creator_id=? ORDER BY s.id`,
         )
         .all(creatorId) as unknown as (ResourceCatalogSource & {
@@ -378,16 +380,21 @@ export class ResourceCatalogBuilder {
       const sourcesByWork = new Map<number, ResourceCatalogSource[]>();
       for (const source of sourceRows) {
         const list = sourcesByWork.get(source.workId) ?? [];
-        let resolvedMirrorDomain = source.activeMirrorDomain;
+        let resolvedMirrorDomain = source.activeMirrorDomain?.trim() || null;
         if (!resolvedMirrorDomain && source.mirrorDomainsJson) {
           try {
             const parsed = JSON.parse(source.mirrorDomainsJson);
-            if (Array.isArray(parsed) && typeof parsed[0] === 'string') resolvedMirrorDomain = parsed[0];
+            if (Array.isArray(parsed) && typeof parsed[0] === 'string' && parsed[0].trim()) {
+              resolvedMirrorDomain = parsed[0].trim();
+            }
           } catch {
             // ignore malformed mirror list
           }
         }
-        const dynamicMirrorUrl = buildMirrorPostUrl(resolvedMirrorDomain, source.sourceCollectionId);
+        const adapter = getUpstreamAdapter(source.platform);
+        const dynamicMirrorUrl = adapter
+          ? adapter.buildCollectionUrl(resolvedMirrorDomain, source.sourceCollectionId)
+          : buildMirrorPostUrl(resolvedMirrorDomain, source.sourceCollectionId);
         list.push({
           sourceWorkId: source.sourceWorkId,
           platform: source.platform,

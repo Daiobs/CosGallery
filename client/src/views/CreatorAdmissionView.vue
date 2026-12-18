@@ -71,7 +71,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, RouterView, useRoute, type RouteLocationNormalizedLoaded } from 'vue-router';
-import { fetchUpstreamRadarSummary } from '../api/upstream-radar';
+import { fetchUpstreamRadarSummary, type UpstreamRadarSourceBreakdown } from '../api/upstream-radar';
 import {
   ADMISSION_PIPELINE_UPDATED_EVENT,
   isInternalLegacyRadarEcho,
@@ -87,6 +87,7 @@ const stagingLocation = ref('/creator-admission/staging');
 const localLocation = ref('/creator-admission/local');
 const radarNetMissing = ref(0);
 const radarOwnedTotalMissing = ref(0);
+const radarBySource = ref<UpstreamRadarSourceBreakdown[]>([]);
 const stagingInFlightCount = ref(0);
 const stagingFailedCount = ref(0);
 const recycleFailedCount = ref(0);
@@ -97,10 +98,17 @@ const hasStagingAlert = computed(() => stagingFailedCount.value > 0 || recycleFa
 const radarBadgeTitle = computed(() => {
   const totalMissing = Math.max(radarNetMissing.value, radarOwnedTotalMissing.value);
   const inFlightDelta = Math.max(0, totalMissing - radarNetMissing.value);
+  const activeBreakdown = radarBySource.value.filter(
+    (item) => item.subscribedCreators > 0 || item.ownedNetMissing > 0
+  );
+  const breakdownSuffix =
+    activeBreakdown.length >= 2
+      ? `（分源：${activeBreakdown.map((item) => `${item.source} ${item.unscheduledOwnedNetMissing} 套`).join(' · ')}；跨站同套已去重）`
+      : '';
   if (inFlightDelta > 0) {
-    return `当前已收录追更博主有 ${radarNetMissing.value} 套待安排新图（另有 ${inFlightDelta} 套已在转存/解包中，总未入库 ${totalMissing} 套；不含未开坑名单与已忽略项）`;
+    return `当前已收录追更博主有 ${radarNetMissing.value} 套待安排新图（另有 ${inFlightDelta} 套已在转存/解包中，总未入库 ${totalMissing} 套；不含未开坑名单与已忽略项）${breakdownSuffix}`;
   }
-  return `当前已收录追更博主有 ${radarNetMissing.value} 套净缺失待补（不含未开坑名单与已忽略项）`;
+  return `当前已收录追更博主有 ${radarNetMissing.value} 套净缺失待补（不含未开坑名单与已忽略项）${breakdownSuffix}`;
 });
 const stagingAlertTitle = computed(() => {
   const parts: string[] = [];
@@ -123,6 +131,7 @@ async function refreshPipelineBadges() {
 
     radarNetMissing.value = unscheduled;
     radarOwnedTotalMissing.value = totalOwned;
+    radarBySource.value = Array.isArray(summary.bySource) ? summary.bySource : [];
     stagingInFlightCount.value = inFlight;
     stagingFailedCount.value = failedStaging;
     recycleFailedCount.value = failedRecycle;

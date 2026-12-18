@@ -25,6 +25,14 @@
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-mono text-sm font-semibold">{{ batch.id }}</span>
           <span class="rounded bg-surface-hover px-2 py-0.5 text-[0.7rem] font-medium">{{ batchStatusLabel(batch.status) }}</span>
+          <span
+            v-for="src in batchSources(batch)"
+            :key="`${batch.id}-${src}`"
+            class="rounded border border-accent/30 bg-accent/10 px-1.5 py-0.5 font-mono text-[0.68rem] font-medium text-accent"
+            :data-test="`batch-source-badge-${batch.id}-${src}`"
+          >
+            {{ src }}
+          </span>
           <span class="text-muted">{{ batch.creatorCount }} / {{ batch.maxCreators }} 位博主</span>
           <span class="text-muted">共 {{ activeTotal(batch) }} 套</span>
           <span class="hidden text-muted sm:inline">· 云端根：<code>{{ batch.cloudRootPath }}</code></span>
@@ -219,6 +227,13 @@
               >
                 已登记转存意图（待核对）
               </span>
+              <span
+                v-if="task.source"
+                class="rounded border border-border px-1.5 py-0.5 font-mono text-[0.66rem] text-muted"
+                :data-test="`attention-task-source-${task.taskId}`"
+              >
+                {{ task.source }}
+              </span>
               <span class="font-medium">{{ task.creatorName }}</span>
               <span class="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[0.68rem]">
                 {{ formatAttentionOrder(task) }}
@@ -328,6 +343,13 @@
                     :data-test="`attention-task-intent-badge-${task.taskId}`"
                   >
                     已登记转存意图（待核对）
+                  </span>
+                  <span
+                    v-if="task.source"
+                    class="rounded border border-border px-1.5 py-0.5 font-mono text-[0.66rem] text-muted"
+                    :data-test="`attention-task-source-${task.taskId}`"
+                  >
+                    {{ task.source }}
                   </span>
                   <span class="font-medium">{{ task.creatorName }}</span>
                   <span class="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[0.68rem]">
@@ -511,6 +533,14 @@
           <div class="flex flex-wrap items-center gap-2">
             <span class="font-mono font-semibold">{{ batch.id }}</span>
             <span class="rounded bg-surface-hover px-1.5 py-0.5 text-[0.68rem]">{{ batchStatusLabel(batch.status) }}</span>
+            <span
+              v-for="src in batchSources(batch)"
+              :key="`archived-${batch.id}-${src}`"
+              class="rounded border border-border px-1.5 py-0.5 font-mono text-[0.66rem] text-muted"
+              :data-test="`batch-source-badge-${batch.id}-${src}`"
+            >
+              {{ src }}
+            </span>
             <span class="text-muted">{{ batch.creatorCount }} 位博主 · 已入库 {{ batch.counts.ingested }} / {{ batch.counts.total }}</span>
           </div>
           <span class="text-[0.7rem] text-muted">取消 {{ batch.counts.cancelled }} · 失败 {{ batch.counts.failed }}</span>
@@ -565,6 +595,17 @@ const archivedBatches = computed(() =>
 
 function activeTotal(batch: UpstreamStagingBatchView): number {
   return Math.max(0, batch.counts.total - batch.counts.cancelled);
+}
+
+function batchSources(batch: UpstreamStagingBatchView): string[] {
+  const set = new Set<string>();
+  for (const c of batch.creators ?? []) {
+    if (c.source) set.add(c.source);
+  }
+  for (const t of batch.attentionTasks ?? []) {
+    if (t.source) set.add(t.source);
+  }
+  return [...set].sort();
 }
 
 function unresolvedIntentCount(batch: UpstreamStagingBatchView): number {
