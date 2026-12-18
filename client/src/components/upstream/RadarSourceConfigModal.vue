@@ -237,7 +237,7 @@ const modalTitle = computed(() => {
 const form = reactive({
   enabled: false,
   mirrorDomainsText: '',
-  categorySlugsText: 'cosplay-gallery, foreign-photos',
+  categorySlugsText: '',
   syncIntervalMinutes: 720
 });
 

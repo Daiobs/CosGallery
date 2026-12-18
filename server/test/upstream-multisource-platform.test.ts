@@ -385,17 +385,26 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
     return { subscriptionId, entryIds };
   }
 
-  it('registers only ecytt by default in production and supports neutral register/unregister + WordPressJsonUpstreamAdapterBase fetchIndex', async () => {
-    expect(listRegisteredUpstreamAdapters().map((adapter) => adapter.source)).toEqual(['ecytt']);
-    expect(getUpstreamAdapter('costuan')).toBeUndefined();
+  it('registers built-in ecytt and costuan adapters in production and supports neutral register/unregister + WordPressJsonUpstreamAdapterBase fetchIndex', async () => {
+    expect(listRegisteredUpstreamAdapters().map((adapter) => adapter.source)).toEqual(['ecytt', 'costuan']);
+    expect(getUpstreamAdapter('unregistered-synth-src')).toBeUndefined();
     expect(getUpstreamAdapter('ecytt')?.supportsAutomatedStaging).toBe(true);
+    const costuanAdapter = getUpstreamAdapter('costuan');
+    expect(costuanAdapter).toBeDefined();
+    expect(costuanAdapter?.adapterKind).toBe('wordpress-b2');
+    expect(costuanAdapter?.supportsAutomatedStaging).toBe(false);
+    expect([...(costuanAdapter?.defaultCategorySlugs ?? [])]).toEqual(['meituheji', 'qzhj', 'xrhj']);
 
     const betaAdapter = registerTempAdapter({
       source: 'synth-beta',
       displayName: 'Synth Beta',
       supportsAutomatedStaging: true
     });
-    expect(listRegisteredUpstreamAdapters().map((adapter) => adapter.source).sort()).toEqual(['ecytt', 'synth-beta']);
+    expect(listRegisteredUpstreamAdapters().map((adapter) => adapter.source).sort()).toEqual([
+      'costuan',
+      'ecytt',
+      'synth-beta'
+    ]);
 
     const fetchImpl: typeof fetch = vi.fn(async (input) => {
       const url = String(input);
@@ -548,6 +557,14 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
         subscribedCreators: 1,
         ownedNetMissing: 8,
         unscheduledOwnedNetMissing: 8
+      }),
+      expect.objectContaining({
+        source: 'costuan',
+        enabled: false,
+        supportsAutomatedStaging: false,
+        subscribedCreators: 0,
+        ownedNetMissing: 0,
+        unscheduledOwnedNetMissing: 0
       }),
       expect.objectContaining({
         source: 'synth-beta',

@@ -1802,4 +1802,102 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & R
     expect(wrapper.find('[data-test="peer-skip-error-details"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="force-peer-duplicate-btn"]').exists()).toBe(false);
   });
+
+  it('Phase 3B: keeps unconfigured costuan quiet on main radar, prefills meituheji/qzhj/xrhj & manual-only badge in config modal, and never syncs unconfigured costuan', async () => {
+    const ecyttSource = makeSource({
+      source: 'ecytt',
+      displayName: 'Synth Ecytt',
+      enabled: true,
+      supportsAutomatedStaging: true,
+      mirrorDomains: ['upstream-wp.example'],
+      activeDomain: 'upstream-wp.example',
+      categorySlugs: ['cosplay-gallery', 'foreign-photos'],
+      subscriptionCount: 1
+    });
+    const unconfiguredCostuan = makeSource({
+      source: 'costuan',
+      adapterKind: 'wordpress-b2',
+      displayName: 'WordPress 集合上游（costuan）',
+      enabled: false,
+      supportsAutomatedStaging: false,
+      mirrorDomains: [],
+      activeDomain: null,
+      categorySlugs: ['meituheji', 'qzhj', 'xrhj'],
+      excludedCategoryIds: [],
+      cursorModifiedGmt: null,
+      lastSyncedAt: null,
+      lastSyncStatus: null,
+      subscriptionCount: 0
+    });
+    const configuredCostuan = makeSource({
+      ...unconfiguredCostuan,
+      mirrorDomains: ['costuan-b2.example'],
+      activeDomain: 'costuan-b2.example'
+    });
+
+    let costuanConfigured = false;
+    apiMocks.fetchUpstreamSources.mockImplementation(async () => ({
+      sources: [ecyttSource, costuanConfigured ? configuredCostuan : unconfiguredCostuan]
+    }));
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [makeOverviewItem({ subscriptionId: 1, source: 'ecytt', creatorId: 11 })]
+    });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue(emptyFeed());
+    apiMocks.updateUpstreamSource.mockImplementation(async (source: string) => {
+      if (source === 'costuan') {
+        costuanConfigured = true;
+        return configuredCostuan;
+      }
+      return ecyttSource;
+    });
+
+    const { wrapper } = await mountRadar();
+
+    // 1. Main view stays single-source quiet while costuan is unconfigured
+    expect(wrapper.find('[data-test="radar-source-filter-bar"]').exists()).toBe(false);
+
+    // 2. Clicking manual sync triggers ONLY ecytt, never unconfigured costuan
+    await wrapper.get('[data-test="sync-now-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.triggerUpstreamSync).toHaveBeenCalledTimes(1);
+    expect(apiMocks.triggerUpstreamSync).toHaveBeenCalledWith('ecytt', {});
+
+    // 3. Open config modal -> costuan tab visible with manual-only badge & prefilled default categories
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="toggle-config-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="config-source-tab-ecytt"]').exists()).toBe(true);
+    const costuanTab = wrapper.get('[data-test="config-source-tab-costuan"]');
+    expect(costuanTab.text()).toContain('待配置');
+    expect(costuanTab.text()).toContain('仅追更 + 手动解包');
+    expect(wrapper.find('[data-test="config-source-staging-unsupported-costuan"]').exists()).toBe(true);
+
+    // Default active tab is configured ecytt
+    expect((wrapper.get('[data-test="config-categories-input"]').element as HTMLInputElement).value).toBe(
+      'cosplay-gallery, foreign-photos'
+    );
+
+    // Switch to costuan -> categories hydrate strictly to costuan defaults (never stale ecytt defaults)
+    await costuanTab.trigger('click');
+    await flushPromises();
+    expect((wrapper.get('[data-test="config-categories-input"]').element as HTMLInputElement).value).toBe(
+      'meituheji, qzhj, xrhj'
+    );
+    expect((wrapper.get('[data-test="config-sync-source-btn"]').element as HTMLButtonElement).disabled).toBe(true);
+
+    // Configure synthetic mirror for costuan and save
+    await wrapper.get('[data-test="config-mirrors-input"]').setValue('costuan-b2.example');
+    await wrapper.get('[data-test="save-config-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.updateUpstreamSource).toHaveBeenCalledWith('costuan', {
+      enabled: false,
+      mirrorDomains: ['costuan-b2.example'],
+      categorySlugs: ['meituheji', 'qzhj', 'xrhj'],
+      syncIntervalMinutes: 720
+    });
+
+    // After configuring costuan mirror, dual-source filter bar appears with costuan labeled '仅追更'
+    expect(wrapper.find('[data-test="radar-source-filter-bar"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="radar-source-filter-costuan"]').text()).toContain('仅追更');
+  });
 });
