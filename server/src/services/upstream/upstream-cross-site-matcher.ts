@@ -1,4 +1,5 @@
 import { createWorkTitleParser } from '../../utils/work-title.js';
+import type { OccupiedUnpackJobStatus } from './upstream-staging-occupancy.js';
 import type { UpstreamStagingTaskStatus } from './upstream-staging-service.js';
 import {
   buildNormalizedTitleProfile,
@@ -21,6 +22,8 @@ export interface CrossSiteNetMissingCandidate {
   isUpstreamPlaceholder?: boolean;
   stagingStatus: UpstreamStagingTaskStatus | null;
   stagingBatchId: string | null;
+  unpackJobId?: number | null;
+  unpackStatus?: OccupiedUnpackJobStatus | null;
 }
 
 export interface UpstreamPeerEntryMatch {
@@ -31,6 +34,8 @@ export interface UpstreamPeerEntryMatch {
   cleanTitle: string;
   stagingStatus: UpstreamStagingTaskStatus | null;
   stagingBatchId: string | null;
+  unpackJobId?: number | null;
+  unpackStatus?: OccupiedUnpackJobStatus | null;
 }
 
 export interface CrossSiteCreatorMatchResult {
@@ -200,7 +205,8 @@ export function computeCrossSiteNetMissingMatches(
           sourceOrderLabel: b.raw.sourceOrderLabel,
           cleanTitle: b.raw.cleanTitle,
           stagingStatus: b.raw.stagingStatus,
-          stagingBatchId: b.raw.stagingBatchId
+          stagingBatchId: b.raw.stagingBatchId,
+          ...(b.raw.unpackStatus ? { unpackJobId: b.raw.unpackJobId ?? null, unpackStatus: b.raw.unpackStatus } : {})
         });
 
         let listB = peerMatchesByEntryId.get(b.raw.entryId);
@@ -215,7 +221,8 @@ export function computeCrossSiteNetMissingMatches(
           sourceOrderLabel: a.raw.sourceOrderLabel,
           cleanTitle: a.raw.cleanTitle,
           stagingStatus: a.raw.stagingStatus,
-          stagingBatchId: a.raw.stagingBatchId
+          stagingBatchId: a.raw.stagingBatchId,
+          ...(a.raw.unpackStatus ? { unpackJobId: a.raw.unpackJobId ?? null, unpackStatus: a.raw.unpackStatus } : {})
         });
       }
     }

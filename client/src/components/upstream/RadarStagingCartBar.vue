@@ -62,6 +62,14 @@
         >
           购物车包含暂未开放自动转存的来源（{{ unsupportedSourcesInCart.join(' / ') }}），请先移除后再提交自动转存批次。
         </p>
+        <p
+          v-if="unnumberedItemsInCart.length > 0"
+          class="m-0 font-semibold text-amber-800 dark:text-amber-200"
+          role="alert"
+          data-test="cart-unnumbered-warning"
+        >
+          购物车包含 {{ unnumberedItemsInCart.length }} 条无编号条目（暂不支持自动转存匹配），请先移除或清空后再提交。
+        </p>
         <div
           v-if="activeAmbiguousTargets.length > 0"
           class="flex flex-wrap items-center gap-2 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[0.72rem] text-amber-900 dark:text-amber-200"
@@ -98,7 +106,7 @@
         <button
           type="button"
           class="btn-primary px-3 py-1.5 text-xs font-semibold"
-          :disabled="busy || cartItems.length === 0 || projection.exceedsLimit || exceedsEntryLimit || unsupportedSourcesInCart.length > 0"
+          :disabled="busy || cartItems.length === 0 || projection.exceedsLimit || exceedsEntryLimit || unsupportedSourcesInCart.length > 0 || unnumberedItemsInCart.length > 0"
           data-test="cart-submit-btn"
           @click="$emit('submit')"
         >
@@ -164,6 +172,7 @@ const unsupportedSourcesInCart = computed(() => {
   if (!props.unsupportedStagingSources || props.unsupportedStagingSources.size === 0) return [];
   return [...new Set(props.cartItems.map((i) => i.source).filter((src) => props.unsupportedStagingSources.has(src)))];
 });
+const unnumberedItemsInCart = computed(() => props.cartItems.filter((item) => item.sourceOrder === null));
 
 const selectedTargetBatch = computed(
   () => props.openStagingBatches.find((b) => b.id === props.targetStagingBatchId) ?? null

@@ -47,6 +47,12 @@
       </div>
       <div class="mt-2 flex flex-wrap items-center gap-2">
         <template v-if="confirmingBatchRemoveRoster">
+          <div
+            class="w-full text-[0.7rem] font-medium text-red-700 dark:text-red-300"
+            data-test="batch-remove-roster-scope"
+          >
+            {{ batchRemoveRosterScopeText }}
+          </div>
           <button
             type="button"
             class="rounded bg-red-600 px-2 py-1 font-semibold text-white hover:bg-red-700"
@@ -292,11 +298,31 @@ const props = withDefaults(
     creatorOnlyConfirmable: boolean;
     confirmingBatchRemoveRoster: boolean;
     showSourceBadges?: boolean;
+    activeSourceFilter?: string;
+    rosterScopeBreakdown?: Array<{ source: string; count: number }>;
   }>(),
   {
-    showSourceBadges: false
+    showSourceBadges: false,
+    activeSourceFilter: 'all',
+    rosterScopeBreakdown: () => []
   }
 );
+
+const batchRemoveRosterScopeText = computed(() => {
+  const totalSubs = props.rosterOnlySubscriptionCount ?? props.rosterOnlyCount;
+  if (props.activeSourceFilter && props.activeSourceFilter !== 'all') {
+    return `操作范围：仅移除站点「${props.activeSourceFilter}」下的 ${totalSubs} 个 0 套订阅（不影响其他站点与本地作品）。`;
+  }
+  if (props.rosterScopeBreakdown.length >= 2) {
+    const breakdownText = props.rosterScopeBreakdown.map((item) => `${item.source} ${item.count} 个`).join(' + ');
+    return `操作范围：当前处于「全部站点」模式，将同时移除 ${breakdownText}（共 ${totalSubs} 个 0 套订阅）；如仅需清理单个站点请先在顶部切换对应站点。`;
+  }
+  if (props.rosterScopeBreakdown.length === 1) {
+    const sole = props.rosterScopeBreakdown[0]!;
+    return `操作范围：站点「${sole.source}」下的 ${sole.count} 个 0 套订阅（不触碰任何规范博主或本地作品）。`;
+  }
+  return `操作范围：当前视图下的 ${totalSubs} 个 0 套订阅（不触碰任何规范博主或本地作品）。`;
+});
 
 const totalUniqueCreators = computed(() => new Set(props.overview.map((item) => item.creatorId)).size);
 

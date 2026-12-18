@@ -60,6 +60,28 @@ export function stagingStatusText(status: string): string {
   );
 }
 
+export function unpackStatusText(status: string): string {
+  return (
+    {
+      queued: '排队解包中',
+      unpacking: '正在解包',
+      unpacked: '已解包待入库',
+      publish_needs_review: '待复核等待区发布',
+      ingested: '已入库',
+      failed: '解包失败',
+      cancelled: '已取消'
+    }[status] ?? status
+  );
+}
+
+export function isEntryUnpackOccupied(entry: { unpackStatus?: string | null }): boolean {
+  return Boolean(entry.unpackStatus && entry.unpackStatus !== 'ingested' && entry.unpackStatus !== 'cancelled' && entry.unpackStatus !== 'failed');
+}
+
+export function isEntryUnnumbered(entry: { sourceOrder?: number | null }): boolean {
+  return entry.sourceOrder === null;
+}
+
 export function batchStatusLabel(status: UpstreamStagingBatchView['status']): string {
   return (
     {
@@ -199,7 +221,11 @@ export function formatManualEntryOption(entry: ReconciledUpstreamEntry): string 
     (entry.sourceOrder != null ? `NO.${String(entry.sourceOrder).padStart(3, '0')}` : '未编号');
   const titleText = entry.cleanTitle || entry.rawTitle;
   const mediaText = entry.mediaSummary ? ` [${entry.mediaSummary}]` : '';
-  const statusText = entry.stagingStatus ? `（已在途：${stagingStatusText(entry.stagingStatus)}）` : '';
+  const statusText = entry.stagingStatus
+    ? `（已在途：${stagingStatusText(entry.stagingStatus)}）`
+    : isEntryUnpackOccupied(entry)
+      ? `（本地：${unpackStatusText(entry.unpackStatus!)}）`
+      : '';
   return `${orderText} · ${titleText}${mediaText}${statusText}`;
 }
 
@@ -209,6 +235,7 @@ export interface RadarCartItem {
   creatorName: string;
   source: string;
   subscriptionId?: number;
+  sourceOrder?: number | null;
   sourceOrderLabel: string | null;
   cleanTitle: string;
 }
