@@ -5,6 +5,7 @@ export interface UpstreamSourceSummary {
   adapterKind: string;
   displayName: string;
   enabled: boolean;
+  supportsAutomatedStaging?: boolean;
   mirrorDomains: string[];
   activeDomain: string | null;
   categorySlugs: string[];
@@ -26,6 +27,25 @@ export interface UpstreamRadarPipelineSummary {
   unpackedReadyCount: number;
 }
 
+export interface UpstreamRadarSourceBreakdown {
+  source: string;
+  displayName: string;
+  enabled: boolean;
+  supportsAutomatedStaging: boolean;
+  subscribedCreators: number;
+  ownedSubscribedCreators: number;
+  rosterOnlySubscribedCreators: number;
+  totalNetMissing: number;
+  ownedNetMissing: number;
+  unscheduledOwnedNetMissing: number;
+  rosterOnlyNetMissing: number;
+  creatorsWithNetMissing: number;
+  ownedCreatorsWithNetMissing: number;
+  circuitOpenCount: number;
+  lastSyncedAt: string | null;
+  lastSyncStatus: string | null;
+}
+
 export interface UpstreamRadarSummary {
   enabledSources: number;
   subscribedCreators: number;
@@ -45,6 +65,7 @@ export interface UpstreamRadarSummary {
   circuitOpenCount: number;
   lastSyncedAt: string | null;
   pipeline?: UpstreamRadarPipelineSummary;
+  bySource?: UpstreamRadarSourceBreakdown[];
 }
 
 export interface ColdStartCandidateCreator {
@@ -72,6 +93,7 @@ export interface ColdStartBindingCandidate {
   recommendedCreatorId: number | null;
   recommendedLocalWorkCount?: number;
   isRosterOnly?: boolean;
+  otherBoundSources?: string[];
   candidates: ColdStartCandidateCreator[];
 }
 
@@ -95,6 +117,7 @@ export interface UnboundOwnedCreatorItem {
   aliases: string[];
   preference: string | null;
   localWorkCount: number;
+  otherBoundSources?: string[];
   suggestions: UnboundOwnedCreatorSuggestion[];
 }
 
@@ -155,6 +178,16 @@ export interface UpstreamDeclarationChangeSummary {
   changedFields: UpstreamDeclarationChangedField[];
 }
 
+export interface UpstreamPeerEntryMatch {
+  source: string;
+  subscriptionId: number;
+  entryId: number;
+  sourceOrderLabel: string | null;
+  cleanTitle: string;
+  stagingStatus: string | null;
+  stagingBatchId: string | null;
+}
+
 export interface ReconciledUpstreamEntry {
   entryId: number;
   entryKey: string;
@@ -190,6 +223,8 @@ export interface ReconciledUpstreamEntry {
   unpackJobId?: number | null;
   unpackStatus?: string | null;
   isUpstreamPlaceholder?: boolean;
+  peerMatches?: UpstreamPeerEntryMatch[];
+  hasInFlightPeerStaging?: boolean;
   declarationFingerprint?: string | null;
   declarationChange?: UpstreamDeclarationChangeSummary | null;
 }
@@ -209,6 +244,8 @@ export interface UpstreamPendingFeedEntry {
   stagingBatchId: string | null;
   isUpstreamPlaceholder: boolean;
   orderCollision?: boolean;
+  peerMatches?: UpstreamPeerEntryMatch[];
+  hasInFlightPeerStaging?: boolean;
 }
 
 export interface UpstreamPendingFeedCreatorGroup {
@@ -493,7 +530,8 @@ export async function batchDeleteUpstreamSubscriptions(
 export async function ignoreUpstreamEntries(
   creatorId: number,
   payload: {
-    source: string;
+    source?: string;
+    subscriptionId?: number;
     entryIds?: number[];
     ignoreAllCurrentNetMissing?: boolean;
     ignoreBeforeOrder?: number;
@@ -552,7 +590,8 @@ export async function restoreUpstreamHistoricalBacklog(
 export async function unignoreUpstreamEntries(
   creatorId: number,
   payload: {
-    source: string;
+    source?: string;
+    subscriptionId?: number;
     entryIds?: number[];
     unignoreAll?: boolean;
   }
@@ -591,17 +630,25 @@ export async function fetchUpstreamPendingFeed(options?: {
 
 export async function fetchCreatorReconciliation(
   creatorId: number,
-  source = 'ecytt'
+  source?: string,
+  subscriptionId?: number
 ): Promise<CreatorReconciliationResult> {
+  const params = new URLSearchParams();
+  if (source) params.set('source', source);
+  if (subscriptionId !== undefined && Number.isInteger(subscriptionId) && subscriptionId > 0) {
+    params.set('subscriptionId', String(subscriptionId));
+  }
+  const qs = params.toString() ? `?${params.toString()}` : '';
   return requestJson<CreatorReconciliationResult>(
-    `/api/admin/upstream-radar/creators/${creatorId}/reconciliation?source=${encodeURIComponent(source)}`
+    `/api/admin/upstream-radar/creators/${creatorId}/reconciliation${qs}`
   );
 }
 
 export async function confirmLegacyLocalCoverage(
   creatorId: number,
   payload: {
-    source: string;
+    source?: string;
+    subscriptionId?: number;
     requestKey: string;
     reason?: string;
     items: Array<{ entryId: number; localWorkId: number; expectedDeclarationFingerprint?: string }>;
@@ -900,6 +947,23 @@ export interface SkippedAmbiguousStagingTarget {
   conflictingEntryIds: number[];
 }
 
+export interface SkippedPeerInFlightEntry {
+  entryId: number;
+  creatorId: number;
+  creatorName: string;
+  source: string;
+  sourceOrder: number | null;
+  cleanTitle: string;
+  peerMatches: Array<{
+    source: string;
+    subscriptionId: number;
+    entryId: number;
+    sourceOrderLabel: string | null;
+    stagingStatus: string | null;
+    stagingBatchId: string | null;
+  }>;
+}
+
 export async function createOrAppendUpstreamStagingBatch(payload: {
   batchId?: string;
   entryIds?: number[];
@@ -908,6 +972,7 @@ export async function createOrAppendUpstreamStagingBatch(payload: {
   cloudRootPath?: string;
   topologyMode?: 'batch_flat_source' | 'batch_nested_source' | 'flat_per_source';
   maxCreators?: number;
+  allowPeerDuplicate?: boolean;
 }): Promise<{
   batch: UpstreamStagingBatchView;
   createdCount: number;
@@ -915,6 +980,8 @@ export async function createOrAppendUpstreamStagingBatch(payload: {
   skippedIneligibleCount?: number;
   skippedAmbiguousTargetCount?: number;
   skippedAmbiguousTargets?: SkippedAmbiguousStagingTarget[];
+  skippedPeerInFlightCount?: number;
+  skippedPeerInFlightEntries?: SkippedPeerInFlightEntry[];
   creatorCount: number;
 }> {
   return requestJson('/api/admin/upstream-radar/staging/batches', {

@@ -29,6 +29,13 @@
               隐藏缺档占位<template v-if="totalPlaceholderCount > 0">（{{ totalPlaceholderCount }}）</template>
             </span>
           </label>
+          <label
+            v-if="totalPeerInFlightCount > 0"
+            class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-500/5 px-2.5 py-1 text-xs text-sky-800 dark:text-sky-200"
+          >
+            <input v-model="hidePeerInFlight" type="checkbox" data-test="feed-filter-hide-peer-inflight" />
+            <span>隐藏他站已在途（{{ totalPeerInFlightCount }}）</span>
+          </label>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
@@ -59,7 +66,7 @@
 
       <div class="flex flex-wrap items-center justify-between gap-2 text-[0.72rem] text-muted">
         <span>
-          当前展示 {{ visibleGroups.length }} 位博主 · {{ visibleEntryTotal }} 条待补新图
+          当前展示 {{ visibleUniqueCreatorCount }} 位博主 · {{ visibleEntryTotal }} 条待补新图
           <template v-if="totalPlaceholderCount > 0 && !hidePlaceholders">
             （含 {{ totalPlaceholderCount }} 条上游缺档占位，已灰显且批量勾选自动跳过）
           </template>
@@ -175,6 +182,8 @@
         :key="group.subscriptionId"
         class="card space-y-2.5 p-3.5 sm:p-4"
         :data-test="`feed-creator-card-${group.creatorId}`"
+        :data-source="group.source"
+        :data-subscription-id="group.subscriptionId"
       >
         <!-- Creator Card Header -->
         <div class="flex flex-wrap items-start justify-between gap-2 border-b border-border/70 pb-2.5">
@@ -182,6 +191,14 @@
             <div class="flex flex-wrap items-center gap-2">
               <h3 class="m-0 text-sm font-semibold">{{ group.creatorName }}</h3>
               <span class="rounded border border-border px-1.5 py-0.5 font-mono text-[0.68rem] text-muted">{{ group.source }}</span>
+              <span
+                v-if="isSourceStagingUnsupported(group.source)"
+                class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.68rem] font-medium text-amber-800 dark:text-amber-200"
+                title="该来源暂未开放自动转存，请按博主查看原帖下载后前往「转存与解包」手动解包"
+                :data-test="`feed-card-staging-unsupported-${group.subscriptionId}`"
+              >
+                仅追更 · 暂不支持自动转存
+              </span>
               <span class="rounded bg-surface-hover px-1.5 py-0.5 text-[0.7rem] text-muted">
                 本地 {{ group.localWorkCount }} 套
               </span>
@@ -212,7 +229,7 @@
                 type="button"
                 class="font-semibold underline hover:opacity-80"
                 :data-test="`feed-unbaselined-inspect-${group.creatorId}`"
-                @click="$emit('inspect-creator', group.creatorId)"
+                @click="$emit('inspect-creator', { creatorId: group.creatorId, source: group.source, subscriptionId: group.subscriptionId })"
               >
                 按博主核对并建立基线 ▸
               </button>
@@ -223,7 +240,8 @@
             <button
               type="button"
               class="btn-ghost px-2 py-1 text-xs"
-              :disabled="busy || creatorAutoSelectableEntries(group).length === 0"
+              :disabled="busy || isSourceStagingUnsupported(group.source) || creatorAutoSelectableEntries(group).length === 0"
+              :title="isSourceStagingUnsupported(group.source) ? '该来源暂未开放自动转存，请按博主查看原帖下载后手工解包' : undefined"
               :data-test="`feed-select-creator-${group.creatorId}`"
               @click="toggleSelectCreator(group)"
             >
@@ -237,7 +255,7 @@
               type="button"
               class="btn-ghost px-2 py-1 text-xs text-muted hover:text-foreground"
               :data-test="`feed-inspect-creator-${group.creatorId}`"
-              @click="$emit('inspect-creator', group.creatorId)"
+              @click="$emit('inspect-creator', { creatorId: group.creatorId, source: group.source, subscriptionId: group.subscriptionId })"
             >
               按博主查看 ▸
             </button>
@@ -262,7 +280,8 @@
                 type="checkbox"
                 class="mt-0.5"
                 :checked="cartEntryIds.has(entry.entryId)"
-                :disabled="busy || Boolean(entry.stagingStatus)"
+                :disabled="busy || isSourceStagingUnsupported(group.source) || Boolean(entry.stagingStatus)"
+                :title="isSourceStagingUnsupported(group.source) ? '该来源暂未开放自动转存，请查看原帖下载后手工解包' : undefined"
                 :data-test="`feed-entry-check-${entry.entryId}`"
                 @change="handleToggleEntry(group, entry, ($event.target as HTMLInputElement).checked)"
               />
@@ -311,6 +330,19 @@
                   <span v-if="formatUpstreamMediaBadge(entry)" class="text-muted">
                     [{{ formatUpstreamMediaBadge(entry) }}]
                   </span>
+                  <span
+                    v-if="entry.peerMatches && entry.peerMatches.length > 0"
+                    class="rounded px-1.5 py-0.5 text-[0.68rem] font-medium"
+                    :class="
+                      entry.hasInFlightPeerStaging
+                        ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                        : 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                    "
+                    :title="formatPeerMatchesTooltip(entry.peerMatches)"
+                    :data-test="`feed-entry-peer-badge-${entry.entryId}`"
+                  >
+                    {{ formatPeerMatchesBadge(entry.peerMatches, Boolean(entry.hasInFlightPeerStaging)) }}
+                  </span>
                 </span>
               </span>
             </label>
@@ -354,6 +386,7 @@
       :busy="busy"
       :any-modal-open="anyModalOpen"
       :ambiguous-skip-targets="ambiguousSkipTargets"
+      :unsupported-staging-sources="unsupportedStagingSources"
       @update:target-staging-batch-id="$emit('update:targetStagingBatchId', $event)"
       @clear="$emit('clear-cart')"
       @submit="$emit('submit-cart')"
@@ -367,6 +400,7 @@ import { computed, reactive, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import type {
   SkippedAmbiguousStagingTarget,
+  UpstreamPeerEntryMatch,
   UpstreamPendingFeedCreatorGroup,
   UpstreamPendingFeedEntry,
   UpstreamPendingFeedResult,
@@ -400,12 +434,14 @@ const props = withDefaults(
     anyModalOpen: boolean;
     showCartBar?: boolean;
     ambiguousSkipTargets?: readonly SkippedAmbiguousStagingTarget[];
+    unsupportedStagingSources?: ReadonlySet<string>;
   }>(),
   {
     feedError: '',
     inFlightCount: 0,
     showCartBar: true,
-    ambiguousSkipTargets: () => []
+    ambiguousSkipTargets: () => [],
+    unsupportedStagingSources: () => new Set<string>()
   }
 );
 
@@ -413,7 +449,7 @@ const emit = defineEmits<{
   (e: 'refresh'): void;
   (e: 'open-config'): void;
   (e: 'open-cold-start'): void;
-  (e: 'inspect-creator', creatorId: number): void;
+  (e: 'inspect-creator', payload: { creatorId: number; source: string; subscriptionId: number }): void;
   (e: 'ignore-entry', payload: { creatorId: number; source: string; entryId: number }): void;
   (e: 'toggle-cart-entry', payload: { item: RadarCartItem; checked: boolean }): void;
   (e: 'set-cart-entries', payload: { items: RadarCartItem[]; checked: boolean }): void;
@@ -428,7 +464,34 @@ const onlyNew = ref(false);
 const onlyRecent7d = ref(false);
 const onlyWithVideo = ref(false);
 const hidePlaceholders = ref(false);
+const hidePeerInFlight = ref(false);
 const expandedSubscriptions = reactive<Record<number, boolean>>({});
+
+function isSourceStagingUnsupported(source: string): boolean {
+  return props.unsupportedStagingSources.has(source);
+}
+
+function formatPeerMatchesBadge(
+  peerMatches: readonly UpstreamPeerEntryMatch[],
+  hasInFlight: boolean
+): string {
+  if (hasInFlight) {
+    const inFlightSources = [...new Set(peerMatches.filter((m) => m.stagingStatus).map((m) => m.source))];
+    return `已在 ${inFlightSources.join(' / ')} 排批`;
+  }
+  const peerSources = [...new Set(peerMatches.map((m) => m.source))];
+  return `${peerSources.join(' / ')} 同有缺口`;
+}
+
+function formatPeerMatchesTooltip(peerMatches: readonly UpstreamPeerEntryMatch[]): string {
+  return peerMatches
+    .map(
+      (m) =>
+        `${m.source} ${m.sourceOrderLabel ?? ''} ${m.cleanTitle}` +
+        (m.stagingStatus ? `（已在途：${stagingStatusText(m.stagingStatus)}${m.stagingBatchId ? ` · ${m.stagingBatchId}` : ''}）` : '（只读重叠线索，仅作防重提示）')
+    )
+    .join('\n');
+}
 
 function isEntryPlaceholder(entry: UpstreamPendingFeedEntry): boolean {
   return isUpstreamMissingPlaceholder(entry);
@@ -461,6 +524,17 @@ const totalPlaceholderCount = computed(() => {
   return count;
 });
 
+const totalPeerInFlightCount = computed(() => {
+  if (!props.feed) return 0;
+  let count = 0;
+  for (const group of props.feed.creators) {
+    for (const entry of group.entries) {
+      if (entry.hasInFlightPeerStaging) count += 1;
+    }
+  }
+  return count;
+});
+
 const inFlightBannerCount = computed(() =>
   Math.max(props.feed?.inFlightExcludedCount ?? 0, props.inFlightCount ?? 0)
 );
@@ -484,6 +558,7 @@ const visibleGroups = computed<UpstreamPendingFeedCreatorGroup[]>(() => {
       if (onlyNew.value && entry.isHistorical) return false;
       if (onlyWithVideo.value && !entryHasVideo(entry)) return false;
       if (hidePlaceholders.value && isEntryPlaceholder(entry)) return false;
+      if (hidePeerInFlight.value && entry.hasInFlightPeerStaging) return false;
       if (query && !creatorMatchesQuery) {
         const hay = `${entry.sourceOrderLabel ?? ''} ${entry.sourceOrder ?? ''} ${entry.cleanTitle} ${entry.mediaSummary ?? ''}`.toLowerCase();
         if (!hay.includes(query)) return false;
@@ -502,6 +577,7 @@ const visibleGroups = computed<UpstreamPendingFeedCreatorGroup[]>(() => {
   return result;
 });
 
+const visibleUniqueCreatorCount = computed(() => new Set(visibleGroups.value.map((g) => g.creatorId)).size);
 const visibleEntryTotal = computed(() => visibleGroups.value.reduce((acc, g) => acc + g.entries.length, 0));
 
 function displayedEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendingFeedEntry[] {
@@ -512,14 +588,24 @@ function displayedEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendi
 }
 
 function displayedAutoSelectableEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendingFeedEntry[] {
+  if (isSourceStagingUnsupported(group.source)) return [];
   return displayedEntries(group).filter(
-    (entry) => !entry.stagingStatus && !isEntryPlaceholder(entry) && !entry.orderCollision
+    (entry) =>
+      !entry.stagingStatus &&
+      !isEntryPlaceholder(entry) &&
+      !entry.orderCollision &&
+      !entry.hasInFlightPeerStaging
   );
 }
 
 function creatorAutoSelectableEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendingFeedEntry[] {
+  if (isSourceStagingUnsupported(group.source)) return [];
   return group.entries.filter(
-    (entry) => !entry.stagingStatus && !isEntryPlaceholder(entry) && !entry.orderCollision
+    (entry) =>
+      !entry.stagingStatus &&
+      !isEntryPlaceholder(entry) &&
+      !entry.orderCollision &&
+      !entry.hasInFlightPeerStaging
   );
 }
 
@@ -586,5 +672,6 @@ function resetFilters() {
   onlyRecent7d.value = false;
   onlyWithVideo.value = false;
   hidePlaceholders.value = false;
+  hidePeerInFlight.value = false;
 }
 </script>

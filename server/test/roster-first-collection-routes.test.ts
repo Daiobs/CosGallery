@@ -93,7 +93,7 @@ describe.sequential('Phase 2A retired Costuan roster/metadata/creator-sync HTTP 
       ok: true,
       service: 'cosgallery-archive-bridge',
       version: 4,
-      capabilities: { upstreamStagingV1: true }
+      capabilities: { upstreamStagingV1: true, upstreamStagingMultiSourceClaim: true }
     });
 
     const before = snapshot();

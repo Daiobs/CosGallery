@@ -1,5 +1,5 @@
-import type { ParsedCollectionTitleIdentity, ParsedEcyttCollection } from './ecytt-parser.js';
 import type { DnsLookupFn, FetchLike } from './upstream-network.js';
+import type { ParsedCollectionTitleIdentity, ParsedUpstreamCollection } from './upstream-parser-shared.js';
 
 export interface UpstreamSourceRuntimeConfig {
   source: string;
@@ -72,6 +72,8 @@ export interface UpstreamSourceAdapter {
   readonly defaultDisplayName: string;
   readonly defaultCategorySlugs: readonly string[];
   readonly defaultExcludedCategoryIds: readonly number[];
+  /** Whether automated extension staging (batch enqueue + bridge claim) is supported for this source. */
+  readonly supportsAutomatedStaging: boolean;
 
   fetchIndex(ctx: UpstreamAdapterExecutionContext): Promise<UpstreamFetchIndexResult>;
 
@@ -93,7 +95,7 @@ export interface UpstreamSourceAdapter {
   parseCollectionContent(
     post: UpstreamFullPost,
     creatorNames?: readonly string[]
-  ): ParsedEcyttCollection;
+  ): ParsedUpstreamCollection;
 
   parseIndexCreatorNames(title: string): ParsedCollectionTitleIdentity;
 

@@ -186,7 +186,10 @@ export function createArchiveBridgeRouter(options: ArchiveBridgeRouterOptions = 
       ok: true,
       service: 'cosgallery-archive-bridge',
       version: 4,
-      capabilities: { upstreamStagingV1: true }
+      capabilities: {
+        upstreamStagingV1: true,
+        upstreamStagingMultiSourceClaim: true
+      }
     });
   });
 

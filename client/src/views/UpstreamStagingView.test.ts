@@ -8,6 +8,7 @@ import UpstreamStagingView from './UpstreamStagingView.vue';
 const apiMocks = vi.hoisted(() => ({
   fetchCreatorReconciliation: vi.fn(),
   fetchUpstreamOverview: vi.fn(),
+  fetchUpstreamSources: vi.fn(),
   fetchUpstreamStagingBatches: vi.fn(),
   cancelUpstreamStagingBatch: vi.fn(),
   retryUpstreamStagingTasks: vi.fn(),
@@ -68,6 +69,28 @@ async function mountStagingView() {
 describe('UpstreamStagingView', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    apiMocks.fetchUpstreamSources.mockResolvedValue({
+      sources: [
+        {
+          source: 'ecytt',
+          adapterKind: 'wordpress-zibll',
+          displayName: 'WordPress 集合上游（ecytt）',
+          enabled: true,
+          supportsAutomatedStaging: true,
+          mirrorDomains: ['upstream-wp.example'],
+          activeDomain: 'upstream-wp.example',
+          categorySlugs: ['cosplay-gallery'],
+          excludedCategoryIds: [],
+          syncIntervalMinutes: 720,
+          cursorModifiedGmt: null,
+          lastSyncedAt: null,
+          lastSyncStatus: null,
+          lastSyncError: null,
+          subscriptionCount: 1,
+          circuitOpenCount: 0
+        }
+      ]
+    });
     apiMocks.fetchUpstreamOverview.mockResolvedValue({
       items: [
         { creatorId: 11, creatorName: 'SynthAlpha' },

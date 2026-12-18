@@ -1702,6 +1702,17 @@ export class ArchiveCatalogService {
   }
 
   private listRemoteWorks(creatorId: number): RemoteWorkRow[] {
+    // Modern upstream radar collections use canonical `post:<id>` collection IDs (and/or an upstream_subscriptions row)
+    // and reconcile exclusively via UpstreamRadarService + explicit local admission fulfillment.
+    // Excluding them here prevents a modern radar source (e.g. `costuan NO.048`) from colliding with an unrelated
+    // local folder carrying the same number from another site (e.g. `ecytt NO.048`) during gallery scans.
+    const radarSubExclusionSql = tableExists(this.database, 'upstream_subscriptions')
+      ? `AND NOT EXISTS (
+           SELECT 1 FROM upstream_subscriptions us
+           WHERE us.source = collections.source
+             AND us.source_collection_id = collections.source_collection_id
+         )`
+      : '';
     return this.database.prepare(
        `SELECT
           source_works.work_id,
@@ -1715,6 +1726,8 @@ export class ArchiveCatalogService {
        WHERE collections.creator_id = ?
          AND collections.source = 'costuan'
          AND collections.is_active = 1
+         AND collections.source_collection_id NOT LIKE 'post:%'
+         ${radarSubExclusionSql}
          AND source_works.source = 'costuan'
          AND source_works.is_active = 1`
     ).all(creatorId) as RemoteWorkRow[];

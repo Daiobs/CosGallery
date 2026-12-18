@@ -28,7 +28,7 @@ describe.sequential('source evidence protected HTTP and claimed plugin handoff',
   it('retires legacy Costuan bridge metadata source-evidence route while preserving bridge ping and service evidence storage',async()=>{
     const ping=await requestTestApp(app,'GET',bridge+'/ping',bridgeHeaders);
     expect(ping.status).toBe(200);
-    expect(ping.body.capabilities).toEqual({upstreamStagingV1:true});
+    expect(ping.body.capabilities).toEqual({upstreamStagingV1:true,upstreamStagingMultiSourceClaim:true});
     const endpoint=bridge+`/metadata-tasks/${taskId}/source-evidence`;
     const payload={workerId:'fixture-plugin',expectedAttempt:attempt,canonicalCreatorId:creatorId,requestId:'http-receipt',record};
     expect((await requestTestApp(app,'POST',endpoint,{},payload)).status).toBe(401);

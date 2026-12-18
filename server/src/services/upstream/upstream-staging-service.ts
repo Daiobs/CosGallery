@@ -13,8 +13,13 @@ import { tableExists, tableHasColumn } from '../../db/schema-compat.js';
 import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../../db/sql-chunk-utils.js';
 import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../../db/storage-volume-bootstrap.js';
 import { volumeRegistryService } from '../volume-registry-service.js';
+import { getUpstreamAdapter } from './upstream-adapters.js';
 import { buildMirrorPostUrl } from './upstream-network.js';
-import { invalidateUpstreamRadarCache, UpstreamRadarService } from './upstream-radar-service.js';
+import {
+  invalidateUpstreamRadarCache,
+  UpstreamRadarService,
+  type UpstreamPeerEntryMatch
+} from './upstream-radar-service.js';
 import { loadOccupiedStagingTasksByEntryId } from './upstream-staging-occupancy.js';
 
 export const DEFAULT_CLOUD_STAGING_ROOT = '我的网盘/cos待入库总汇';
@@ -232,6 +237,23 @@ export interface SkippedAmbiguousStagingTarget {
   conflictingEntryIds: number[];
 }
 
+export interface SkippedPeerInFlightEntry {
+  entryId: number;
+  creatorId: number;
+  creatorName: string;
+  source: string;
+  sourceOrder: number | null;
+  cleanTitle: string;
+  peerMatches: Array<{
+    source: string;
+    subscriptionId: number;
+    entryId: number;
+    sourceOrderLabel: string | null;
+    stagingStatus: string | null;
+    stagingBatchId: string | null;
+  }>;
+}
+
 export interface CreateOrAppendStagingBatchResult {
   batch: UpstreamStagingBatchView;
   createdCount: number;
@@ -239,6 +261,8 @@ export interface CreateOrAppendStagingBatchResult {
   skippedIneligibleCount: number;
   skippedAmbiguousTargetCount: number;
   skippedAmbiguousTargets: SkippedAmbiguousStagingTarget[];
+  skippedPeerInFlightCount: number;
+  skippedPeerInFlightEntries: SkippedPeerInFlightEntry[];
   creatorCount: number;
 }
 
@@ -462,7 +486,8 @@ export const createBatchSchema = z
     source: z.string().trim().min(1).max(60).optional(),
     cloudRootPath: z.string().trim().min(1).max(400).optional(),
     topologyMode: z.enum(['batch_flat_source', 'batch_nested_source', 'flat_per_source']).optional(),
-    maxCreators: z.number().int().min(1).max(500).optional()
+    maxCreators: z.number().int().min(1).max(500).optional(),
+    allowPeerDuplicate: z.boolean().optional()
   })
   .strict()
   .refine((v) => (Array.isArray(v.entryIds) && v.entryIds.length > 0) || (Array.isArray(v.subscriptionIds) && v.subscriptionIds.length > 0), {
@@ -474,6 +499,7 @@ export const bridgeClaimSchema = z
     workerId: z.string().trim().min(1).max(120),
     batchId: z.string().trim().regex(batchIdPattern).optional(),
     source: z.string().trim().min(1).max(60).optional(),
+    sources: z.array(z.string().trim().min(1).max(60)).min(1).max(20).optional(),
     limit: z.coerce.number().int().min(1).max(MAX_BRIDGE_BATCH_ITEMS).default(MAX_BRIDGE_BATCH_ITEMS)
   })
   .strict();
@@ -957,10 +983,28 @@ export class UpstreamStagingService {
         filters.push('t.batch_id = ?');
         params.push(input.batchId);
       }
-      if (input.source) {
-        filters.push('t.source = ?');
-        params.push(input.source.toLowerCase());
+
+      // Compatibility guardrail for CosGalleryUpstreamStager v0.2.0:
+      // when both `source` and `sources` are omitted ("All" mode on v0.2.0), default strictly to ['ecytt']
+      // so non-ecytt pending tasks never cause head-of-line blocking on legacy extension versions.
+      const normalizedSingle = input.source ? input.source.trim().toLowerCase() : null;
+      const normalizedList = input.sources
+        ? [...new Set(input.sources.map((s) => s.trim().toLowerCase()).filter(Boolean))]
+        : null;
+      let effectiveSources: string[];
+      if (normalizedSingle && normalizedList) {
+        effectiveSources = normalizedList.includes(normalizedSingle) ? [normalizedSingle] : [];
+      } else if (normalizedList) {
+        effectiveSources = normalizedList;
+      } else if (normalizedSingle) {
+        effectiveSources = [normalizedSingle];
+      } else {
+        effectiveSources = ['ecytt'];
       }
+      if (effectiveSources.length === 0) return null;
+
+      filters.push(`t.source IN (${effectiveSources.map(() => '?').join(',')})`);
+      params.push(...effectiveSources);
       filters.push(`NOT (${volumeGuard.creatorVolumeBlockedSql})`);
 
       const seed = this.db
@@ -1069,7 +1113,9 @@ export class UpstreamStagingService {
         .get(seed.subscription_id) as DeliveryRow | undefined;
 
       const activeDomain = this.resolveActiveDomainForSource(subRow.source);
-      const collectionUrl = buildMirrorPostUrl(activeDomain, subRow.source_collection_id);
+      const collectionUrl =
+        getUpstreamAdapter(subRow.source)?.buildCollectionUrl(activeDomain, subRow.source_collection_id) ??
+        buildMirrorPostUrl(activeDomain, subRow.source_collection_id);
 
       invalidateUpstreamRadarCache();
 
@@ -1716,18 +1762,36 @@ export class UpstreamStagingService {
     return this.hydrateBatches([row])[0] ?? null;
   }
 
+  private assertSourceSupportsAutomatedStaging(source: string): void {
+    const normalized = source.trim().toLowerCase();
+    const adapter = getUpstreamAdapter(normalized);
+    if (adapter && !adapter.supportsAutomatedStaging) {
+      throw new UpstreamStagingError(
+        `上游源「${adapter.defaultDisplayName}（${normalized}）」暂未开放自动转存，请先通过原帖下载并在「转存与解包」手动解包入库。`,
+        'SOURCE_AUTOMATED_STAGING_UNSUPPORTED',
+        400
+      );
+    }
+  }
+
   createOrAppendBatch(rawInput: unknown): CreateOrAppendStagingBatchResult {
     const input = createBatchSchema.parse(rawInput);
     const now = new Date().toISOString();
     const defaultCloudRoot = this.readConfiguredCloudRootPath();
     const unpackInboxRoot = this.readConfiguredUnpackInboxRoot();
 
+    if (input.source) {
+      this.assertSourceSupportsAutomatedStaging(input.source);
+    }
+
     // Resolve and validate eligible net-missing entries strictly outside the write transaction.
     let skippedIneligibleCount = 0;
+    const peerMatchesByCandidateEntryId = new Map<number, UpstreamPeerEntryMatch[]>();
     let resolvedEntryIds: number[] = [...new Set(input.entryIds ?? [])];
     if (resolvedEntryIds.length > 0) {
       const lookupRows: Array<{
         entry_id: number;
+        subscription_id: number;
         creator_id: number;
         source: string;
         metadata_json: string | null;
@@ -1736,7 +1800,7 @@ export class UpstreamStagingService {
         const ph = chunk.map(() => '?').join(',');
         const rows = this.db
           .prepare(
-            `SELECT e.id AS entry_id, s.creator_id, s.source, e.metadata_json
+            `SELECT e.id AS entry_id, e.subscription_id, s.creator_id, s.source, e.metadata_json
              FROM upstream_catalog_entries e
              JOIN upstream_subscriptions s ON s.id = e.subscription_id
              JOIN archive_catalog_creators c ON c.id = s.creator_id
@@ -1744,6 +1808,7 @@ export class UpstreamStagingService {
           )
           .all(...chunk) as Array<{
           entry_id: number;
+          subscription_id: number;
           creator_id: number;
           source: string;
           metadata_json: string | null;
@@ -1755,6 +1820,10 @@ export class UpstreamStagingService {
         throw new UpstreamStagingError('未找到有效的上游快照条目。', 'ENTRIES_NOT_FOUND', 404);
       }
 
+      for (const row of lookupRows) {
+        this.assertSourceSupportsAutomatedStaging(row.source);
+      }
+
       if (input.source) {
         const expectedSource = input.source.toLowerCase();
         if (lookupRows.some((row) => row.source.toLowerCase() !== expectedSource)) {
@@ -1763,22 +1832,28 @@ export class UpstreamStagingService {
       }
 
       const radar = new UpstreamRadarService(this.db);
-      const distinctCreatorSources = new Map<string, { creatorId: number; source: string }>();
+      const distinctSubscriptions = new Map<number, { subscriptionId: number; creatorId: number; source: string }>();
       for (const row of lookupRows) {
-        const normalizedSource = row.source.toLowerCase();
-        const key = `${normalizedSource}::${row.creator_id}`;
-        if (!distinctCreatorSources.has(key)) {
-          distinctCreatorSources.set(key, { creatorId: Number(row.creator_id), source: normalizedSource });
+        const subId = Number(row.subscription_id);
+        if (!distinctSubscriptions.has(subId)) {
+          distinctSubscriptions.set(subId, {
+            subscriptionId: subId,
+            creatorId: Number(row.creator_id),
+            source: row.source.toLowerCase()
+          });
         }
       }
 
       // Live reconciliation re-check: exclude ignored or already fulfilled/owned entries,
       // while preserving explicit single-entry override for placeholder entries still in netMissing.
       const eligibleNetMissingIds = new Set<number>();
-      for (const { creatorId, source } of distinctCreatorSources.values()) {
-        const rec = radar.getCreatorReconciliation(creatorId, source);
+      for (const { subscriptionId, creatorId, source } of distinctSubscriptions.values()) {
+        const rec = radar.getCreatorReconciliation(creatorId, source, { subscriptionId });
         for (const item of rec.buckets.netMissing) {
           eligibleNetMissingIds.add(item.entryId);
+          if (item.peerMatches && item.peerMatches.length > 0) {
+            peerMatchesByCandidateEntryId.set(item.entryId, item.peerMatches);
+          }
         }
       }
 
@@ -1809,12 +1884,18 @@ export class UpstreamStagingService {
           `SELECT id, creator_id, source FROM upstream_subscriptions WHERE id IN (${input.subscriptionIds.map(() => '?').join(',')}) AND is_active = 1`
         )
         .all(...input.subscriptionIds) as Array<{ id: number; creator_id: number; source: string }>;
+      for (const sub of subRows) {
+        this.assertSourceSupportsAutomatedStaging(sub.source);
+      }
       const collected: number[] = [];
       for (const sub of subRows) {
-        const rec = radar.getCreatorReconciliation(sub.creator_id, sub.source);
+        const rec = radar.getCreatorReconciliation(sub.creator_id, sub.source, { subscriptionId: sub.id });
         for (const item of rec.buckets.netMissing) {
           if (!item.stagingStatus && !item.isUpstreamPlaceholder) {
             collected.push(item.entryId);
+            if (item.peerMatches && item.peerMatches.length > 0) {
+              peerMatchesByCandidateEntryId.set(item.entryId, item.peerMatches);
+            }
           }
         }
       }
@@ -1835,6 +1916,7 @@ export class UpstreamStagingService {
         source_collection_id: string;
         source_order: number | null;
         entry_key: string;
+        clean_title: string;
         metadata_json: string | null;
       };
 
@@ -1844,7 +1926,7 @@ export class UpstreamStagingService {
         const rows = this.db
           .prepare(
             `SELECT e.id AS entry_id, e.subscription_id, s.creator_id, c.canonical_name AS creator_name,
-                    s.source, s.source_collection_id, e.source_order, e.entry_key, e.metadata_json
+                    s.source, s.source_collection_id, e.source_order, e.entry_key, e.clean_title, e.metadata_json
              FROM upstream_catalog_entries e
              JOIN upstream_subscriptions s ON s.id = e.subscription_id
              JOIN archive_catalog_creators c ON c.id = s.creator_id
@@ -1856,6 +1938,10 @@ export class UpstreamStagingService {
 
       if (candidateEntries.length === 0) {
         throw new UpstreamStagingError('未找到有效的上游快照条目。', 'ENTRIES_NOT_FOUND', 404);
+      }
+
+      for (const row of candidateEntries) {
+        this.assertSourceSupportsAutomatedStaging(row.source);
       }
 
       if (input.source) {
@@ -1894,8 +1980,78 @@ export class UpstreamStagingService {
         entryIds: nonIgnoredCandidates.map((c) => c.entry_id)
       });
 
-      const eligibleCandidates = nonIgnoredCandidates.filter((c) => !occupiedByEntry.has(c.entry_id));
-      const skippedActiveCount = nonIgnoredCandidates.length - eligibleCandidates.length;
+      const nonOccupiedCandidates = nonIgnoredCandidates.filter((c) => !occupiedByEntry.has(c.entry_id));
+      const skippedActiveCount = nonIgnoredCandidates.length - nonOccupiedCandidates.length;
+
+      // Soft cross-site duplicate guard (2-A): skip entries whose cross-site peer is already in-flight
+      // in DB or already accepted earlier in this same batch request, unless allowPeerDuplicate=true.
+      let eligibleCandidates = nonOccupiedCandidates;
+      const skippedPeerInFlightEntries: SkippedPeerInFlightEntry[] = [];
+      if (!input.allowPeerDuplicate && peerMatchesByCandidateEntryId.size > 0 && nonOccupiedCandidates.length > 0) {
+        const allPeerIds = new Set<number>();
+        for (const cand of nonOccupiedCandidates) {
+          for (const pm of peerMatchesByCandidateEntryId.get(cand.entry_id) ?? []) {
+            allPeerIds.add(pm.entryId);
+          }
+        }
+        const occupiedPeerByEntry =
+          allPeerIds.size > 0
+            ? loadOccupiedStagingTasksByEntryId(this.db, { entryIds: [...allPeerIds] })
+            : new Map<number, { taskId: number; entryId: number; batchId: string; status: string }>();
+
+        const acceptedInRequestEntryIds = new Set<number>();
+        const kept: CandidateEntry[] = [];
+        for (const cand of nonOccupiedCandidates) {
+          const peerList = peerMatchesByCandidateEntryId.get(cand.entry_id);
+          if (!peerList || peerList.length === 0) {
+            kept.push(cand);
+            acceptedInRequestEntryIds.add(cand.entry_id);
+            continue;
+          }
+          const activePeers = peerList
+            .map((pm) => {
+              const live = occupiedPeerByEntry.get(pm.entryId);
+              if (live) {
+                return {
+                  source: pm.source,
+                  subscriptionId: pm.subscriptionId,
+                  entryId: pm.entryId,
+                  sourceOrderLabel: pm.sourceOrderLabel,
+                  stagingStatus: live.status,
+                  stagingBatchId: live.batchId
+                };
+              }
+              if (acceptedInRequestEntryIds.has(pm.entryId)) {
+                return {
+                  source: pm.source,
+                  subscriptionId: pm.subscriptionId,
+                  entryId: pm.entryId,
+                  sourceOrderLabel: pm.sourceOrderLabel,
+                  stagingStatus: 'pending',
+                  stagingBatchId: input.batchId ?? null
+                };
+              }
+              return null;
+            })
+            .filter((item): item is NonNullable<typeof item> => item !== null);
+
+          if (activePeers.length > 0) {
+            skippedPeerInFlightEntries.push({
+              entryId: Number(cand.entry_id),
+              creatorId: Number(cand.creator_id),
+              creatorName: cand.creator_name,
+              source: cand.source.toLowerCase(),
+              sourceOrder: cand.source_order == null ? null : Number(cand.source_order),
+              cleanTitle: cand.clean_title,
+              peerMatches: activePeers
+            });
+            continue;
+          }
+          kept.push(cand);
+          acceptedInRequestEntryIds.add(cand.entry_id);
+        }
+        eligibleCandidates = kept;
+      }
 
       let targetBatchId = input.batchId ?? this.generateBatchId();
       let topologyMode: UpstreamTopologyMode = input.topologyMode ?? 'batch_flat_source';
@@ -2027,6 +2183,17 @@ export class UpstreamStagingService {
         );
       }
 
+      if (!existingBatch && toInsert.length === 0 && skippedPeerInFlightEntries.length > 0) {
+        const peerSources = [
+          ...new Set(skippedPeerInFlightEntries.flatMap((item) => item.peerMatches.map((m) => m.source)))
+        ].join(' / ');
+        throw new UpstreamStagingError(
+          `所选条目均已在其他上游源（${peerSources}）的活跃暂存批次中，已自动防重跳过；若确需重复排批，可选择「仍强制加入批次」。`,
+          'PEER_SOURCE_ALREADY_IN_FLIGHT',
+          409
+        );
+      }
+
       if (!existingBatch && toInsert.length === 0) {
         throw new UpstreamStagingError(
           '所选条目均已在活跃暂存批次中，未创建空批次。',
@@ -2080,6 +2247,8 @@ export class UpstreamStagingService {
         skippedIneligibleCount: txSkippedIneligibleCount,
         skippedAmbiguousTargetCount: skippedAmbiguousTargets.length,
         skippedAmbiguousTargets,
+        skippedPeerInFlightCount: skippedPeerInFlightEntries.length,
+        skippedPeerInFlightEntries,
         creatorCount: projectedCreators.size
       };
     });
@@ -2093,6 +2262,8 @@ export class UpstreamStagingService {
       skippedIneligibleCount: txResult.skippedIneligibleCount,
       skippedAmbiguousTargetCount: txResult.skippedAmbiguousTargetCount,
       skippedAmbiguousTargets: txResult.skippedAmbiguousTargets,
+      skippedPeerInFlightCount: txResult.skippedPeerInFlightCount,
+      skippedPeerInFlightEntries: txResult.skippedPeerInFlightEntries,
       creatorCount: txResult.creatorCount
     };
   }

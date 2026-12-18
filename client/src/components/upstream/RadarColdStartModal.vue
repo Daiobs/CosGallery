@@ -12,6 +12,19 @@
     @close="$emit('close')"
   >
     <template #header-actions>
+      <select
+        v-if="sources.length > 1"
+        :value="selectedSource"
+        class="rounded border border-border bg-bg px-2 py-1 text-xs"
+        aria-label="选择要扫描绑定的上游来源"
+        :disabled="busy || scanningIndex"
+        data-test="cold-start-source-select"
+        @change="$emit('change-source', ($event.target as HTMLSelectElement).value)"
+      >
+        <option v-for="src in sources" :key="src.source" :value="src.source">
+          {{ src.displayName || src.source }}（{{ src.source }}{{ src.mirrorDomains.length > 0 ? '' : ' · 未配域名' }}）
+        </option>
+      </select>
       <button type="button" class="btn-ghost text-xs" :disabled="busy" @click="$emit('scan')">
         {{ scanningIndex ? '拉取目录索引中...' : '重新扫描索引' }}
       </button>
@@ -161,6 +174,13 @@
                     </option>
                   </select>
                   <span v-else class="text-muted">暂无本地匹配</span>
+                  <div
+                    v-if="item.otherBoundSources && item.otherBoundSources.length > 0"
+                    class="mt-0.5 text-[0.68rem] text-sky-700 dark:text-sky-300"
+                    :data-test="`cold-start-other-sources-${item.wpPostId}`"
+                  >
+                    已有其他上游：{{ item.otherBoundSources.join(' / ') }}
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -225,6 +245,13 @@
           >
             暂无候选（{{ unboundOwnedCreatorsList.length - unboundOwnedWithSuggestionsList.length }}）
           </button>
+          <label
+            v-if="reverseHasAnyOtherSourceCount > 0"
+            class="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/5 px-2.5 py-0.5 text-xs text-sky-800 dark:text-sky-200"
+          >
+            <input v-model="onlyWithoutAnyUpstream" type="checkbox" data-test="reverse-filter-no-upstream" />
+            <span>仅看无任何上游（{{ reverseWithoutAnyUpstreamCount }}）</span>
+          </label>
         </div>
 
         <div class="max-h-96 overflow-auto rounded-lg border border-border" data-test="reverse-lookup-table">
@@ -257,10 +284,17 @@
                   />
                 </td>
                 <td class="px-3 py-2">
-                  <div class="flex items-center gap-1.5 font-medium">
+                  <div class="flex flex-wrap items-center gap-1.5 font-medium">
                     <span>{{ creator.canonicalName }}</span>
                     <span class="rounded bg-surface-hover px-1.5 py-0.5 text-[0.68rem] text-muted">
                       本地 {{ creator.localWorkCount }} 套
+                    </span>
+                    <span
+                      v-if="creator.otherBoundSources && creator.otherBoundSources.length > 0"
+                      class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.66rem] font-medium text-sky-700 dark:text-sky-300"
+                      :data-test="`reverse-other-sources-${creator.creatorId}`"
+                    >
+                      已有其他上游：{{ creator.otherBoundSources.join(' / ') }}
                     </span>
                   </div>
                   <div v-if="creator.aliases.length" class="mt-0.5 text-[0.7rem] text-muted">
@@ -338,7 +372,8 @@ import { computed, reactive, ref, watch } from 'vue';
 import type {
   ColdStartBindingCandidate,
   ColdStartPreviewResult,
-  UnboundOwnedCreatorItem
+  UnboundOwnedCreatorItem,
+  UpstreamSourceSummary
 } from '../../api/upstream-radar';
 import UpstreamModalShell from './UpstreamModalShell.vue';
 
@@ -350,19 +385,28 @@ export interface ColdStartBindingSubmission {
   categories: number[];
 }
 
-const props = defineProps<{
-  open: boolean;
-  preview: ColdStartPreviewResult | null;
-  scanningIndex: boolean;
-  busy: boolean;
-  error?: string;
-  notice?: string;
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    sources?: UpstreamSourceSummary[];
+    selectedSource?: string;
+    preview: ColdStartPreviewResult | null;
+    scanningIndex: boolean;
+    busy: boolean;
+    error?: string;
+    notice?: string;
+  }>(),
+  {
+    sources: () => [],
+    selectedSource: ''
+  }
+);
 
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'scan'): void;
-  (e: 'commit', bindings: ColdStartBindingSubmission[]): void;
+  (e: 'change-source', source: string): void;
+  (e: 'commit', bindings: ColdStartBindingSubmission[], source?: string): void;
 }>();
 
 const coldStartTab = ref<'upstream' | 'reverse'>('upstream');
@@ -372,6 +416,7 @@ const coldStartPage = ref(1);
 const coldStartPageSize = 50;
 const reverseFilter = ref<'with_suggestions' | 'all' | 'no_suggestions'>('with_suggestions');
 const reverseSearch = ref('');
+const onlyWithoutAnyUpstream = ref(false);
 
 const coldStartChecked = reactive<Record<number, boolean>>({});
 const coldStartCreatorSelection = reactive<Record<number, number | null>>({});
@@ -448,6 +493,12 @@ const pagedColdStartItems = computed(() => {
 const unboundOwnedCreatorsList = computed<UnboundOwnedCreatorItem[]>(() => props.preview?.unboundOwnedCreators ?? []);
 const unboundOwnedWithSuggestionsList = computed(() => unboundOwnedCreatorsList.value.filter((c) => c.suggestions.length > 0));
 const unboundUpstreamPostsList = computed(() => (props.preview?.items ?? []).filter((item) => !item.alreadyBound));
+const reverseHasAnyOtherSourceCount = computed(
+  () => unboundOwnedCreatorsList.value.filter((c) => (c.otherBoundSources?.length ?? 0) > 0).length
+);
+const reverseWithoutAnyUpstreamCount = computed(
+  () => unboundOwnedCreatorsList.value.filter((c) => (c.otherBoundSources?.length ?? 0) === 0).length
+);
 
 const filteredReverseCreators = computed(() => {
   const base =
@@ -456,9 +507,12 @@ const filteredReverseCreators = computed(() => {
       : reverseFilter.value === 'no_suggestions'
         ? unboundOwnedCreatorsList.value.filter((c) => c.suggestions.length === 0)
         : unboundOwnedCreatorsList.value;
+  const scoped = onlyWithoutAnyUpstream.value
+    ? base.filter((c) => (c.otherBoundSources?.length ?? 0) === 0)
+    : base;
   const query = reverseSearch.value.trim().toLowerCase();
-  if (!query) return base;
-  return base.filter((c) => `${c.canonicalName} ${c.aliases.join(' ')}`.toLowerCase().includes(query));
+  if (!query) return scoped;
+  return scoped.filter((c) => `${c.canonicalName} ${c.aliases.join(' ')}`.toLowerCase().includes(query));
 });
 
 const mergedColdStartBindings = computed<ColdStartBindingSubmission[]>(() => {
@@ -530,6 +584,6 @@ function selectReversePost(creatorId: number, wpPostId: number | null) {
 
 function commitSelections() {
   if (!mergedColdStartBindings.value.length) return;
-  emit('commit', mergedColdStartBindings.value);
+  emit('commit', mergedColdStartBindings.value, props.preview?.source || props.selectedSource || undefined);
 }
 </script>

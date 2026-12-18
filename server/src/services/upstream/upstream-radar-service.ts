@@ -26,13 +26,18 @@ import { volumeRegistryService, type VolumeRuntimeInfo } from '../volume-registr
 import { VolumeAvailabilityError, volumeResolver } from '../volume-resolver.js';
 import { WorkIdentityService } from '../work-identity-service.js';
 import { assertWorkNotRemoved } from '../work-removal-guards.js';
-import { getUpstreamAdapter, listRegisteredUpstreamAdapters } from './ecytt-adapter.js';
+import { getUpstreamAdapter, listRegisteredUpstreamAdapters } from './upstream-adapters.js';
+import {
+  computeCrossSiteNetMissingMatches,
+  type CrossSiteNetMissingCandidate,
+  type UpstreamPeerEntryMatch
+} from './upstream-cross-site-matcher.js';
 import {
   evaluateParseCircuitBreaker,
-  parseEcyttCollectionTitle,
   parseMediaSummary,
   type ParsedMediaTail
-} from './ecytt-parser.js';
+} from './upstream-parser-shared.js';
+export type { UpstreamPeerEntryMatch } from './upstream-cross-site-matcher.js';
 import {
   loadOccupiedStagingTasksByEntryId,
   PIPELINE_IN_FLIGHT_STAGING_TASK_STATUS_SQL
@@ -82,6 +87,7 @@ export class UpstreamRadarError extends Error {
 }
 
 export interface UpstreamSourceSummaryView extends UpstreamSourceRuntimeConfig {
+  supportsAutomatedStaging: boolean;
   lastSyncedAt: string | null;
   lastSyncStatus: string | null;
   lastSyncError: string | null;
@@ -114,6 +120,7 @@ export interface ColdStartBindingCandidate {
   recommendedCreatorId: number | null;
   recommendedLocalWorkCount: number;
   isRosterOnly: boolean;
+  otherBoundSources?: string[];
   candidates: ColdStartCandidateCreator[];
 }
 
@@ -137,6 +144,7 @@ export interface UnboundOwnedCreatorItem {
   aliases: string[];
   preference: string | null;
   localWorkCount: number;
+  otherBoundSources?: string[];
   suggestions: UnboundOwnedCreatorSuggestion[];
 }
 
@@ -264,6 +272,8 @@ export interface ReconciledUpstreamEntry {
   unpackJobId?: number | null;
   unpackStatus?: string | null;
   isUpstreamPlaceholder?: boolean;
+  peerMatches?: UpstreamPeerEntryMatch[];
+  hasInFlightPeerStaging?: boolean;
   declarationFingerprint?: string | null;
   declarationChange?: UpstreamDeclarationChangeSummary | null;
 }
@@ -314,6 +324,8 @@ export interface UpstreamPendingFeedEntry {
   stagingBatchId: string | null;
   isUpstreamPlaceholder: boolean;
   orderCollision?: boolean;
+  peerMatches?: UpstreamPeerEntryMatch[];
+  hasInFlightPeerStaging?: boolean;
 }
 
 export interface UpstreamPendingFeedCreatorGroup {
@@ -498,6 +510,25 @@ export interface UpstreamRadarPipelineSummary {
   unpackedReadyCount: number;
 }
 
+export interface UpstreamRadarSourceBreakdown {
+  source: string;
+  displayName: string;
+  enabled: boolean;
+  supportsAutomatedStaging: boolean;
+  subscribedCreators: number;
+  ownedSubscribedCreators: number;
+  rosterOnlySubscribedCreators: number;
+  totalNetMissing: number;
+  ownedNetMissing: number;
+  unscheduledOwnedNetMissing: number;
+  rosterOnlyNetMissing: number;
+  creatorsWithNetMissing: number;
+  ownedCreatorsWithNetMissing: number;
+  circuitOpenCount: number;
+  lastSyncedAt: string | null;
+  lastSyncStatus: string | null;
+}
+
 export interface UpstreamRadarSummary {
   enabledSources: number;
   subscribedCreators: number;
@@ -517,6 +548,7 @@ export interface UpstreamRadarSummary {
   circuitOpenCount: number;
   lastSyncedAt: string | null;
   pipeline?: UpstreamRadarPipelineSummary;
+  bySource?: UpstreamRadarSourceBreakdown[];
 }
 
 export interface ConfirmLegacyCoverageReceipt {
@@ -569,7 +601,8 @@ export const batchDeleteSubscriptionsSchema = z
 
 export const ignoreUpstreamEntriesSchema = z
   .object({
-    source: z.string().trim().min(1).max(60).default('ecytt'),
+    source: z.string().trim().min(1).max(60).optional(),
+    subscriptionId: z.number().int().positive().optional(),
     entryIds: z.array(z.number().int().positive()).min(1).max(2000).optional(),
     ignoreAllCurrentNetMissing: z.boolean().optional(),
     ignoreBeforeOrder: z.number().int().positive().optional(),
@@ -605,7 +638,8 @@ export const restoreHistoricalBacklogSchema = z
 
 export const unignoreUpstreamEntriesSchema = z
   .object({
-    source: z.string().trim().min(1).max(60).default('ecytt'),
+    source: z.string().trim().min(1).max(60).optional(),
+    subscriptionId: z.number().int().positive().optional(),
     entryIds: z.array(z.number().int().positive()).min(1).max(2000).optional(),
     unignoreAll: z.boolean().optional()
   })
@@ -616,7 +650,8 @@ export const unignoreUpstreamEntriesSchema = z
 
 export const confirmLegacyCoverageSchema = z
   .object({
-    source: z.string().trim().min(1).max(60),
+    source: z.string().trim().min(1).max(60).optional(),
+    subscriptionId: z.number().int().positive().optional(),
     requestKey: z.string().trim().min(1).max(160),
     reason: z.string().trim().min(1).max(1000).optional(),
     items: z
@@ -632,7 +667,10 @@ export const confirmLegacyCoverageSchema = z
       .min(1)
       .max(500)
   })
-  .strict();
+  .strict()
+  .refine((v) => Boolean(v.source || v.subscriptionId), {
+    message: '必须提供 source 或 subscriptionId。'
+  });
 
 interface UpstreamSourceRow {
   source: string;
@@ -990,6 +1028,8 @@ interface CachedUpstreamEntry<T> {
 interface CachedOverviewPayload {
   items: UpstreamRadarOverviewItem[];
   ownedNetMissingEntryIds: number[];
+  netMissingCandidates: CrossSiteNetMissingCandidate[];
+  creatorNamesByCreatorId: Record<number, string[]>;
 }
 
 interface CachedPendingFeedPayload {
@@ -1136,6 +1176,7 @@ export class UpstreamRadarService {
       adapterKind: row?.adapter_kind ?? adapter.adapterKind,
       displayName: row?.display_name ?? adapter.defaultDisplayName,
       enabled: row ? row.enabled === 1 : false,
+      supportsAutomatedStaging: adapter.supportsAutomatedStaging,
       mirrorDomains,
       activeDomain,
       categorySlugs: parseJsonStringArray(row?.category_slugs_json, adapter.defaultCategorySlugs),
@@ -1407,6 +1448,24 @@ export class UpstreamRadarService {
     const existingSubByPostId = new Map(existingSubs.map((r) => [r.wp_post_id, r]));
     const boundCreatorIds = new Set(existingSubs.map((r) => r.creator_id));
 
+    const otherBoundRows = this.db
+      .prepare(
+        `SELECT DISTINCT s.creator_id, s.source
+         FROM upstream_subscriptions s
+         WHERE s.source <> ? AND s.is_active = 1
+         ORDER BY s.source ASC`
+      )
+      .all(adapter.source) as Array<{ creator_id: number; source: string }>;
+    const otherBoundSourcesByCreatorId = new Map<number, string[]>();
+    for (const row of otherBoundRows) {
+      let arr = otherBoundSourcesByCreatorId.get(row.creator_id);
+      if (!arr) {
+        arr = [];
+        otherBoundSourcesByCreatorId.set(row.creator_id, arr);
+      }
+      arr.push(row.source);
+    }
+
     let exactUniqueCount = 0;
     let exactUniqueOwnedCount = 0;
     let exactUniqueRosterOnlyCount = 0;
@@ -1440,6 +1499,7 @@ export class UpstreamRadarService {
           recommendedCreatorId: bound.creator_id,
           recommendedLocalWorkCount: boundLocalWorkCount,
           isRosterOnly: boundLocalWorkCount === 0,
+          otherBoundSources: [...(otherBoundSourcesByCreatorId.get(bound.creator_id) ?? [])],
           candidates: []
         };
       }
@@ -1514,6 +1574,10 @@ export class UpstreamRadarService {
         recommendedCreatorId,
         recommendedLocalWorkCount,
         isRosterOnly,
+        otherBoundSources:
+          recommendedCreatorId !== null
+            ? [...(otherBoundSourcesByCreatorId.get(recommendedCreatorId) ?? [])]
+            : [],
         candidates
       };
       if (confidence === 'exact_unique' && recommendedCreatorId !== null && !exactPostByCreatorId.has(recommendedCreatorId)) {
@@ -1634,6 +1698,7 @@ export class UpstreamRadarService {
         aliases: creatorAliases,
         preference: creator.preference,
         localWorkCount: Number(creator.localWorkCount ?? 0),
+        otherBoundSources: [...(otherBoundSourcesByCreatorId.get(creator.id) ?? [])],
         suggestions: topSuggestions
       });
     }
@@ -1735,7 +1800,7 @@ export class UpstreamRadarService {
           );
         }
 
-        const parsedTitle = parseEcyttCollectionTitle(item.collectionTitle);
+        const parsedTitle = adapter.parseIndexCreatorNames(item.collectionTitle);
         const declaredCount = item.declaredWorkCount ?? parsedTitle.declaredWorkCount;
         const categoriesJson = JSON.stringify(item.categories ?? []);
 
@@ -1936,9 +2001,80 @@ export class UpstreamRadarService {
     return { deletedCount, cleanedEmptyCollectionCount };
   }
 
+  private resolveCreatorTargetSubscriptions(
+    creatorId: number,
+    options: { source?: string; subscriptionId?: number; defaultToEcytt?: boolean }
+  ): { adapter: UpstreamSourceAdapter; subscriptions: SubscriptionRow[] } {
+    if (options.subscriptionId !== undefined) {
+      const sub = this.db
+        .prepare(
+          `SELECT s.*, c.canonical_name AS creator_name, c.preference
+           FROM upstream_subscriptions s
+           JOIN archive_catalog_creators c ON c.id = s.creator_id
+           WHERE s.id=? AND s.creator_id=? AND s.is_active=1 AND c.is_active=1`
+        )
+        .get(options.subscriptionId, creatorId) as SubscriptionRow | undefined;
+      if (!sub) {
+        throw new UpstreamRadarError(`博主 #${creatorId} 不存在活跃订阅 #${options.subscriptionId}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+      }
+      if (options.source) {
+        const expected = this.requireAdapter(options.source);
+        if (sub.source !== expected.source) {
+          throw new UpstreamRadarError(
+            `订阅 #${options.subscriptionId} 属于上游源 ${sub.source}，与指定的 ${expected.source} 不一致。`,
+            'SOURCE_MISMATCH',
+            400
+          );
+        }
+      }
+      const adapter = this.requireAdapter(sub.source);
+      return { adapter, subscriptions: [sub] };
+    }
+
+    if (options.source) {
+      const adapter = this.requireAdapter(options.source);
+      const subs = this.db
+        .prepare(
+          `SELECT s.*, c.canonical_name AS creator_name, c.preference
+           FROM upstream_subscriptions s
+           JOIN archive_catalog_creators c ON c.id = s.creator_id
+           WHERE s.source=? AND s.creator_id=? AND s.is_active=1 AND c.is_active=1
+           ORDER BY s.id`
+        )
+        .all(adapter.source, creatorId) as unknown as SubscriptionRow[];
+      if (subs.length === 0) {
+        throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${adapter.source}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+      }
+      return { adapter, subscriptions: subs };
+    }
+
+    const allSubs = this.db
+      .prepare(
+        `SELECT s.*, c.canonical_name AS creator_name, c.preference
+         FROM upstream_subscriptions s
+         JOIN archive_catalog_creators c ON c.id = s.creator_id
+         WHERE s.creator_id=? AND s.is_active=1 AND c.is_active=1
+         ORDER BY CASE WHEN s.source='ecytt' THEN 0 ELSE 1 END, s.id`
+      )
+      .all(creatorId) as unknown as SubscriptionRow[];
+    const first = allSubs.find((s) => Boolean(getUpstreamAdapter(s.source)));
+    if (!first) {
+      const fallbackSource = options.defaultToEcytt ? 'ecytt' : '任意上游源';
+      throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${fallbackSource}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+    }
+    const adapter = this.requireAdapter(first.source);
+    return { adapter, subscriptions: allSubs.filter((s) => s.source === adapter.source) };
+  }
+
   ignoreEntries(creatorId: number, rawInput: unknown): { ignoredCount: number } {
     const parsed = ignoreUpstreamEntriesSchema.parse(rawInput);
-    const adapter = this.requireAdapter(parsed.source);
+    const resolvedTarget = this.resolveCreatorTargetSubscriptions(creatorId, {
+      source: parsed.source,
+      subscriptionId: parsed.subscriptionId,
+      defaultToEcytt: true
+    });
+    const adapter = resolvedTarget.adapter;
+    const targetSubId = parsed.subscriptionId ?? resolvedTarget.subscriptions[0]?.id;
     const now = new Date().toISOString();
     const isOrderCutoff = parsed.ignoreBeforeOrder !== undefined;
     const reason = isOrderCutoff
@@ -1952,13 +2088,13 @@ export class UpstreamRadarService {
 
     let targetEntryIds: number[] = [];
     if (isOrderCutoff) {
-      const rec = this.getCreatorReconciliation(creatorId, adapter.source);
+      const rec = this.getCreatorReconciliation(creatorId, adapter.source, { subscriptionId: targetSubId });
       const cutoff = parsed.ignoreBeforeOrder!;
       targetEntryIds = rec.buckets.netMissing
         .filter((e) => e.sourceOrder !== null && e.sourceOrder <= cutoff)
         .map((e) => e.entryId);
     } else if (parsed.ignoreAllCurrentNetMissing) {
-      const rec = this.getCreatorReconciliation(creatorId, adapter.source);
+      const rec = this.getCreatorReconciliation(creatorId, adapter.source, { subscriptionId: targetSubId });
       targetEntryIds = rec.buckets.netMissing.map((e) => e.entryId);
     } else {
       targetEntryIds = [...new Set(parsed.entryIds ?? [])];
@@ -1970,9 +2106,14 @@ export class UpstreamRadarService {
 
     let ignoredCount = 0;
     runInWriteTransaction(this.db, 'upstream_ignore_entries', () => {
-      const subs = this.db
-        .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id')
-        .all(adapter.source, creatorId) as Array<{ id: number }>;
+      const subs =
+        parsed.subscriptionId !== undefined
+          ? (this.db
+              .prepare('SELECT id FROM upstream_subscriptions WHERE id=? AND source=? AND creator_id=? AND is_active=1')
+              .all(parsed.subscriptionId, adapter.source, creatorId) as Array<{ id: number }>)
+          : (this.db
+              .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id')
+              .all(adapter.source, creatorId) as Array<{ id: number }>);
       if (subs.length === 0) {
         throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${adapter.source}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
       }
@@ -2012,14 +2153,24 @@ export class UpstreamRadarService {
 
   unignoreEntries(creatorId: number, rawInput: unknown): { restoredCount: number } {
     const parsed = unignoreUpstreamEntriesSchema.parse(rawInput);
-    const adapter = this.requireAdapter(parsed.source);
+    const resolvedTarget = this.resolveCreatorTargetSubscriptions(creatorId, {
+      source: parsed.source,
+      subscriptionId: parsed.subscriptionId,
+      defaultToEcytt: true
+    });
+    const adapter = resolvedTarget.adapter;
     const uniqueIds = [...new Set(parsed.entryIds ?? [])];
 
     let restoredCount = 0;
     runInWriteTransaction(this.db, 'upstream_unignore_entries', () => {
-      const subs = this.db
-        .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id')
-        .all(adapter.source, creatorId) as Array<{ id: number }>;
+      const subs =
+        parsed.subscriptionId !== undefined
+          ? (this.db
+              .prepare('SELECT id FROM upstream_subscriptions WHERE id=? AND source=? AND creator_id=? AND is_active=1')
+              .all(parsed.subscriptionId, adapter.source, creatorId) as Array<{ id: number }>)
+          : (this.db
+              .prepare('SELECT id FROM upstream_subscriptions WHERE source=? AND creator_id=? AND is_active=1 ORDER BY id')
+              .all(adapter.source, creatorId) as Array<{ id: number }>);
       if (subs.length === 0) {
         throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${adapter.source}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
       }
@@ -2590,23 +2741,27 @@ export class UpstreamRadarService {
    * Pure read-only calculation; inspects authoritative Works (including source-only Costuan Works),
    * local copies, live posts, active fulfillments, and legacyLocalCoverageSql risk counts.
    */
-  getCreatorReconciliation(creatorId: number, source = 'ecytt'): CreatorReconciliationResult {
-    const adapter = this.requireAdapter(source);
-    const config = this.getSourceConfig(adapter.source);
-    const sub = this.db
-      .prepare(
-        `SELECT s.*, c.canonical_name AS creator_name, c.preference
-         FROM upstream_subscriptions s
-         JOIN archive_catalog_creators c ON c.id = s.creator_id
-         WHERE s.source=? AND s.creator_id=? AND s.is_active=1 AND c.is_active=1
-         ORDER BY s.id LIMIT 1`
-      )
-      .get(adapter.source, creatorId) as SubscriptionRow | undefined;
-    if (!sub) {
-      throw new UpstreamRadarError(`博主 #${creatorId} 尚未订阅上游源 ${adapter.source}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+  getCreatorReconciliation(
+    creatorId: number,
+    source?: string,
+    options: { subscriptionId?: number } = {}
+  ): CreatorReconciliationResult {
+    const resolved = this.resolveCreatorTargetSubscriptions(creatorId, {
+      source,
+      subscriptionId: options.subscriptionId,
+      defaultToEcytt: true
+    });
+    const adapter = resolved.adapter;
+    const sub = resolved.subscriptions[0]!;
+    const allSources = this.listSources();
+    const configMap = new Map<string, UpstreamSourceSummaryView>(allSources.map((s) => [s.source, s]));
+    if (!configMap.has(adapter.source)) {
+      configMap.set(adapter.source, this.getSourceConfig(adapter.source));
     }
-    const configMap = new Map<string, UpstreamSourceSummaryView>([[adapter.source, config]]);
-    const batch = this.reconcileSubscriptionsBatch([sub], configMap, { includeBuckets: true });
+    const batch = this.reconcileSubscriptionsBatch([sub], configMap, {
+      includeBuckets: true,
+      includePeerMatches: true
+    });
     const result = batch.get(sub.id)!;
     return {
       source: adapter.source,
@@ -2640,7 +2795,7 @@ export class UpstreamRadarService {
   private reconcileSubscriptionsBatch(
     subscriptions: SubscriptionRow[],
     configBySource: ReadonlyMap<string, UpstreamSourceSummaryView>,
-    options: { includeBuckets: boolean }
+    options: { includeBuckets: boolean; includePeerMatches?: boolean }
   ): Map<
     number,
     {
@@ -2648,6 +2803,8 @@ export class UpstreamRadarService {
       localWorkCount: number;
       counts: CreatorReconciliationResult['counts'];
       netMissingEntryIds: number[];
+      netMissingCandidates: CrossSiteNetMissingCandidate[];
+      creatorNames: string[];
       buckets?: CreatorReconciliationResult['buckets'];
     }
   > {
@@ -2658,13 +2815,37 @@ export class UpstreamRadarService {
         localWorkCount: number;
         counts: CreatorReconciliationResult['counts'];
         netMissingEntryIds: number[];
+        netMissingCandidates: CrossSiteNetMissingCandidate[];
+        creatorNames: string[];
         buckets?: CreatorReconciliationResult['buckets'];
       }
     >();
     if (subscriptions.length === 0) return results;
 
+    const requestedSubIds = new Set(subscriptions.map((s) => s.id));
     const creatorIds = [...new Set(subscriptions.map((s) => s.creator_id))];
-    const subscriptionIds = subscriptions.map((s) => s.id);
+    const siblingSubs: SubscriptionRow[] = [];
+    if (options.includeBuckets && options.includePeerMatches) {
+      for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
+        const ph = chunk.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(
+            `SELECT s.*, c.canonical_name AS creator_name, c.preference
+             FROM upstream_subscriptions s
+             JOIN archive_catalog_creators c ON c.id = s.creator_id
+             WHERE s.creator_id IN (${ph}) AND s.is_active = 1 AND c.is_active = 1
+             ORDER BY s.id`
+          )
+          .all(...chunk) as unknown as SubscriptionRow[];
+        for (const row of rows) {
+          if (!requestedSubIds.has(row.id) && getUpstreamAdapter(row.source)) {
+            siblingSubs.push(row);
+          }
+        }
+      }
+    }
+    const effectiveSubs = siblingSubs.length > 0 ? [...subscriptions, ...siblingSubs] : subscriptions;
+    const subscriptionIds = effectiveSubs.map((s) => s.id);
 
     type WorkRow = { id: number; creator_id: number; display_title: string; primary_local_work_id: number | null };
     type LocalRow = {
@@ -2901,7 +3082,7 @@ export class UpstreamRadarService {
         collectionIdByKey.set(`${r.source}::${r.source_collection_id}`, r.id);
       }
     }
-    for (const sub of subscriptions) {
+    for (const sub of effectiveSubs) {
       const colId = collectionIdByKey.get(`${sub.source}::${sub.source_collection_id}`);
       if (colId !== undefined) subscribedCollectionIds.add(colId);
     }
@@ -3208,6 +3389,7 @@ export class UpstreamRadarService {
       likelyOwnedAmbiguousCount: number;
       netMissingCount: number;
       netMissingEntryIds: number[];
+      netMissingCandidates: CrossSiteNetMissingCandidate[];
       netMissingOrders: Array<number | null>;
       ignoredCount: number;
       hwmIgnoredCount: number;
@@ -3300,8 +3482,38 @@ export class UpstreamRadarService {
     const postIdsNeedingMediaCheck = new Set<number>();
     const intermediates: SubIntermediateState[] = [];
 
+    const buildSummaryCandidate = (
+      sub: SubscriptionRow,
+      entry: SnapshotEntryRow,
+      fallbackMedia?: ParsedMediaTail | null
+    ): CrossSiteNetMissingCandidate => {
+      const staging = activeStagingByEntryId.get(entry.id);
+      const mediaSummary = entry.media_summary ?? fallbackMedia?.mediaSummary ?? null;
+      const declaredImages = entry.declared_images ?? fallbackMedia?.declaredImages ?? null;
+      const declaredVideos = entry.declared_videos ?? fallbackMedia?.declaredVideos ?? null;
+      const declaredBytes = entry.declared_bytes ?? fallbackMedia?.declaredBytes ?? null;
+      return {
+        entryId: entry.id,
+        subscriptionId: sub.id,
+        creatorId: sub.creator_id,
+        source: sub.source,
+        sourceOrderLabel: entry.source_order_label,
+        cleanTitle: entry.clean_title,
+        isUpstreamPlaceholder: isUpstreamMissingPlaceholder({
+          cleanTitle: entry.clean_title,
+          rawTitle: entry.raw_title,
+          mediaSummary,
+          declaredImages,
+          declaredVideos,
+          declaredBytes
+        }),
+        stagingStatus: (staging?.status as CrossSiteNetMissingCandidate['stagingStatus']) ?? null,
+        stagingBatchId: staging?.batchId ?? null
+      };
+    };
+
     // Pass 1: Pure in-memory title matching & bucketing across all subscriptions
-    for (const sub of subscriptions) {
+    for (const sub of effectiveSubs) {
       const adapter = getUpstreamAdapter(sub.source);
       const cfg = configBySource.get(sub.source);
       const collectionUrl = adapter && cfg ? adapter.buildCollectionUrl(cfg.activeDomain, sub.source_collection_id) : null;
@@ -3324,6 +3536,7 @@ export class UpstreamRadarService {
           netMissingCount: 0,
           netMissingOrders: [],
           netMissingEntryIds: [],
+          netMissingCandidates: [],
           ignoredCount: 0,
           hwmIgnoredCount: 0,
           pendingExactDecisions: [],
@@ -3340,6 +3553,7 @@ export class UpstreamRadarService {
         let netMissingCount = 0;
         const netMissingOrders: Array<number | null> = [];
         const netMissingEntryIds: number[] = [];
+        const netMissingCandidates: CrossSiteNetMissingCandidate[] = [];
         let ignoredCount = 0;
         let hwmIgnoredCount = 0;
         const detailDecisions: PendingDetailDecision[] | undefined = options.includeBuckets ? [] : undefined;
@@ -3365,6 +3579,7 @@ export class UpstreamRadarService {
             netMissingCount += 1;
             netMissingOrders.push(entry.source_order);
             netMissingEntryIds.push(entry.id);
+            netMissingCandidates.push(buildSummaryCandidate(sub, entry, fallbackMedia));
             detailDecisions?.push({ kind: 'net_missing', entry, fallbackMedia });
           }
         }
@@ -3382,6 +3597,7 @@ export class UpstreamRadarService {
           netMissingCount,
           netMissingOrders,
           netMissingEntryIds,
+          netMissingCandidates,
           ignoredCount,
           hwmIgnoredCount,
           pendingExactDecisions: [],
@@ -3628,6 +3844,7 @@ export class UpstreamRadarService {
       let likelyOwnedAmbiguousCount = 0;
       let netMissingCount = 0;
       const netMissingEntryIds: number[] = [];
+      const netMissingCandidates: CrossSiteNetMissingCandidate[] = [];
       const netMissingOrders: Array<number | null> = [];
       let ignoredCount = 0;
       let hwmIgnoredCount = 0;
@@ -4489,6 +4706,7 @@ export class UpstreamRadarService {
 
         netMissingCount += 1;
         netMissingEntryIds.push(u.entry.id);
+        netMissingCandidates.push(buildSummaryCandidate(sub, u.entry, u.entryProfile.fallbackMedia));
         netMissingOrders.push(u.entry.source_order);
         if (detailDecisionsByIdx) {
           detailDecisionsByIdx[u.idx] = {
@@ -4516,6 +4734,7 @@ export class UpstreamRadarService {
         likelyOwnedAmbiguousCount,
         netMissingCount,
         netMissingEntryIds,
+        netMissingCandidates,
         netMissingOrders,
         ignoredCount,
         hwmIgnoredCount,
@@ -4627,8 +4846,40 @@ export class UpstreamRadarService {
       };
     };
 
+    // Compute read-only cross-site peer matches across net_missing entries ONLY for multi-source creators.
+    const peerMatchesByEntryId = new Map<number, UpstreamPeerEntryMatch[]>();
+    if (options.includeBuckets && options.includePeerMatches) {
+      const candidatesByCreator = new Map<number, CrossSiteNetMissingCandidate[]>();
+      const canonicalNameByCreator = new Map<number, string>();
+      for (const state of intermediates) {
+        canonicalNameByCreator.set(state.sub.creator_id, state.sub.creator_name);
+        if (state.netMissingCandidates.length === 0) continue;
+        let arr = candidatesByCreator.get(state.sub.creator_id);
+        if (!arr) {
+          arr = [];
+          candidatesByCreator.set(state.sub.creator_id, arr);
+        }
+        arr.push(...state.netMissingCandidates);
+      }
+      for (const [creatorId, creatorCandidates] of candidatesByCreator.entries()) {
+        const distinctSources = new Set(creatorCandidates.map((c) => c.source));
+        if (distinctSources.size < 2) continue;
+        const creatorNames = [
+          canonicalNameByCreator.get(creatorId) ?? '',
+          ...(aliasesByCreatorId.get(creatorId) ?? [])
+        ].filter(Boolean);
+        const matched = computeCrossSiteNetMissingMatches(creatorCandidates, creatorNames);
+        for (const [entryId, matches] of matched.peerMatchesByEntryId.entries()) {
+          peerMatchesByEntryId.set(entryId, matches);
+        }
+      }
+    }
+
     // Pass 2: Finalize counts (and detailed buckets when includeBuckets=true)
     for (const state of intermediates) {
+      if (!requestedSubIds.has(state.sub.id)) {
+        continue;
+      }
       let likelyOwnedConfirmable = 0;
       let likelyOwnedAmbiguous = state.likelyOwnedAmbiguousCount;
       let totalLegacyCostuanCoMigrations = 0;
@@ -4793,7 +5044,9 @@ export class UpstreamRadarService {
                 candidates: []
               });
               break;
-            case 'net_missing':
+            case 'net_missing': {
+              const peerMatches = peerMatchesByEntryId.get(base.entryId);
+              const hasPeerMatches = Boolean(peerMatches && peerMatches.length > 0);
               netMissing.push({
                 ...base,
                 bucket: 'net_missing',
@@ -4802,9 +5055,16 @@ export class UpstreamRadarService {
                 reason: '本地与其他来源均未收录的新增待补作品',
                 recommendedLocalWorkId: null,
                 legacyCostuanCoMigrationCount: 0,
-                candidates: []
+                candidates: [],
+                ...(hasPeerMatches
+                  ? {
+                      peerMatches: peerMatches!.map((m) => ({ ...m })),
+                      hasInFlightPeerStaging: peerMatches!.some((m) => m.stagingStatus !== null)
+                    }
+                  : {})
               });
               break;
+            }
           }
         }
         buckets = { netMissing, likelyOwnedUnaccepted, confirmedSatisfied, ignored };
@@ -4830,6 +5090,8 @@ export class UpstreamRadarService {
           hwmIgnoredCount: state.hwmIgnoredCount
         },
         netMissingEntryIds: state.netMissingEntryIds,
+        netMissingCandidates: state.netMissingCandidates,
+        creatorNames: [state.sub.creator_name, ...(aliasesByCreatorId.get(state.sub.creator_id) ?? [])],
         ...(buckets ? { buckets } : {})
       });
     }
@@ -4841,11 +5103,26 @@ export class UpstreamRadarService {
     return this.getOverviewInternal(source, ttlMs).items;
   }
 
+  private cloneOverviewPayload(payload: CachedOverviewPayload): CachedOverviewPayload {
+    const clonedCreatorNames: Record<number, string[]> = {};
+    for (const [key, names] of Object.entries(payload.creatorNamesByCreatorId)) {
+      clonedCreatorNames[Number(key)] = [...names];
+    }
+    return {
+      items: payload.items.map((item) => ({ ...item, counts: { ...item.counts } })),
+      ownedNetMissingEntryIds: [...payload.ownedNetMissingEntryIds],
+      netMissingCandidates: payload.netMissingCandidates.map((c) => ({ ...c })),
+      creatorNamesByCreatorId: clonedCreatorNames
+    };
+  }
+
   private getOverviewInternal(
     source?: string,
     ttlMs = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS
   ): CachedOverviewPayload {
-    if (!tableExists(this.db, 'upstream_subscriptions')) return { items: [], ownedNetMissingEntryIds: [] };
+    if (!tableExists(this.db, 'upstream_subscriptions')) {
+      return { items: [], ownedNetMissingEntryIds: [], netMissingCandidates: [], creatorNamesByCreatorId: {} };
+    }
     const filterSource = source ? this.requireAdapter(source).source : undefined;
     const cacheKey = filterSource ?? '*';
     const inTransaction = (this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction !== false;
@@ -4865,10 +5142,7 @@ export class UpstreamRadarService {
       ) {
         const markers = readSqliteChangeMarkers(this.db);
         if (markers.dataVersion === cached.dataVersion && markers.totalChanges === cached.totalChanges) {
-          return {
-            items: cached.value.items.map((item) => ({ ...item, counts: { ...item.counts } })),
-            ownedNetMissingEntryIds: [...cached.value.ownedNetMissingEntryIds]
-          };
+          return this.cloneOverviewPayload(cached.value);
         }
       }
       // If unfiltered overview '*' is already warmly cached, filter in memory with zero SQL!
@@ -4882,11 +5156,17 @@ export class UpstreamRadarService {
         ) {
           const markers = readSqliteChangeMarkers(this.db);
           if (markers.dataVersion === allCached.dataVersion && markers.totalChanges === allCached.totalChanges) {
+            const filteredItems = allCached.value.items
+              .filter((item) => item.source === filterSource)
+              .map((item) => ({ ...item, counts: { ...item.counts } }));
+            const filteredCandidates = allCached.value.netMissingCandidates
+              .filter((c) => c.source === filterSource)
+              .map((c) => ({ ...c }));
             return {
-              items: allCached.value.items
-                .filter((item) => item.source === filterSource)
-                .map((item) => ({ ...item, counts: { ...item.counts } })),
-              ownedNetMissingEntryIds: []
+              items: filteredItems,
+              ownedNetMissingEntryIds: [],
+              netMissingCandidates: filteredCandidates,
+              creatorNamesByCreatorId: {}
             };
           }
         }
@@ -4924,17 +5204,13 @@ export class UpstreamRadarService {
     if (!inTransaction && ttlMs > 0) {
       const markers = readSqliteChangeMarkers(this.db);
       const dbCache = getOrCreateDbReadCache(this.db);
-      const cloneOverviewValue = () => ({
-        items: payload.items.map((item) => ({ ...item, counts: { ...item.counts } })),
-        ownedNetMissingEntryIds: [...payload.ownedNetMissingEntryIds]
-      });
       dbCache.overviewBySource.set(cacheKey, {
         radarWriteVersion: upstreamRadarWriteVersion,
         galleryStatsVersion,
         dataVersion: markers.dataVersion,
         totalChanges: markers.totalChanges,
         expiresAt: now + ttlMs,
-        value: cloneOverviewValue()
+        value: this.cloneOverviewPayload(payload)
       });
       if (filterSource && !this.hasOtherSourceActiveSubscriptions(filterSource)) {
         dbCache.overviewBySource.set('*', {
@@ -4943,7 +5219,7 @@ export class UpstreamRadarService {
           dataVersion: markers.dataVersion,
           totalChanges: markers.totalChanges,
           expiresAt: now + ttlMs,
-          value: cloneOverviewValue()
+          value: this.cloneOverviewPayload(payload)
         });
       }
     }
@@ -4973,14 +5249,26 @@ export class UpstreamRadarService {
         localWorkCount: number;
         counts: CreatorReconciliationResult['counts'];
         netMissingEntryIds: number[];
+        netMissingCandidates: CrossSiteNetMissingCandidate[];
+        creatorNames: string[];
         buckets?: CreatorReconciliationResult['buckets'];
       }
     >
   ): CachedOverviewPayload {
     const ownedNetMissingEntryIds: number[] = [];
+    const netMissingCandidates: CrossSiteNetMissingCandidate[] = [];
+    const creatorNamesByCreatorId: Record<number, string[]> = {};
     const items: UpstreamRadarOverviewItem[] = activeSubs.map((sub) => {
       const reconciled = batchResults.get(sub.id)!;
       const trackingGroup = reconciled.localWorkCount > 0 ? 'owned' : 'roster_only';
+      if (!creatorNamesByCreatorId[sub.creator_id]) {
+        creatorNamesByCreatorId[sub.creator_id] = [...reconciled.creatorNames];
+      }
+      if (reconciled.netMissingCandidates.length > 0) {
+        for (const cand of reconciled.netMissingCandidates) {
+          netMissingCandidates.push(cand);
+        }
+      }
       if (trackingGroup === 'owned' && reconciled.netMissingEntryIds.length > 0) {
         for (const entryId of reconciled.netMissingEntryIds) {
           ownedNetMissingEntryIds.push(entryId);
@@ -5027,7 +5315,7 @@ export class UpstreamRadarService {
       return a.creatorName.localeCompare(b.creatorName, 'zh-Hans-CN');
     });
 
-    return { items, ownedNetMissingEntryIds };
+    return { items, ownedNetMissingEntryIds, netMissingCandidates, creatorNamesByCreatorId };
   }
 
   private loadScheduledStagingTaskMap(): Map<number, { batchId: string; status: string }> {
@@ -5118,7 +5406,13 @@ export class UpstreamRadarService {
               declaredVideos: entry.declaredVideos,
               declaredBytes: entry.declaredBytes
             }),
-          ...(orderCollision ? { orderCollision: true } : {})
+          ...(orderCollision ? { orderCollision: true } : {}),
+          ...(entry.peerMatches && entry.peerMatches.length > 0
+            ? {
+                peerMatches: entry.peerMatches.map((m) => ({ ...m })),
+                hasInFlightPeerStaging: Boolean(entry.hasInFlightPeerStaging)
+              }
+            : {})
         };
       });
 
@@ -5220,7 +5514,10 @@ export class UpstreamRadarService {
         if (options.onlyNew && entry.isHistorical) {
           continue;
         }
-        filteredEntries.push({ ...entry });
+        filteredEntries.push({
+          ...entry,
+          ...(entry.peerMatches ? { peerMatches: entry.peerMatches.map((m) => ({ ...m })) } : {})
+        });
         if (entry.isHistorical) {
           historicalNetMissingCount += 1;
         } else {
@@ -5255,7 +5552,7 @@ export class UpstreamRadarService {
 
     return {
       creators,
-      totalCreators: creators.length,
+      totalCreators: new Set(creators.map((c) => c.creatorId)).size,
       totalEntries,
       totalNewEntries,
       totalPlaceholderEntries,
@@ -5378,7 +5675,8 @@ export class UpstreamRadarService {
         }
         const activeTargetSubs = targetSubs.filter((sub) => Boolean(getUpstreamAdapter(sub.source)));
         const batchResults = this.reconcileSubscriptionsBatch(activeTargetSubs, configBySource, {
-          includeBuckets: true
+          includeBuckets: true,
+          includePeerMatches: true
         });
         baseCreators = this.buildBasePendingFeedCreators(activeTargetSubs, batchResults, scheduledTaskByEntryId);
       }
@@ -5407,23 +5705,22 @@ export class UpstreamRadarService {
       ) as unknown as SubscriptionRow[];
 
       const activeSubs = rows.filter((sub) => Boolean(getUpstreamAdapter(sub.source)));
-      const batchResults = this.reconcileSubscriptionsBatch(activeSubs, configBySource, { includeBuckets: true });
+      const batchResults = this.reconcileSubscriptionsBatch(activeSubs, configBySource, {
+        includeBuckets: true,
+        includePeerMatches: true
+      });
 
       if (!inTransaction && ttlMs > 0) {
         const overviewPayload = this.buildOverviewPayload(activeSubs, batchResults);
         const markers = readSqliteChangeMarkers(this.db);
         const dbCache = getOrCreateDbReadCache(this.db);
-        const cloneOverviewValue = () => ({
-          items: overviewPayload.items.map((item) => ({ ...item, counts: { ...item.counts } })),
-          ownedNetMissingEntryIds: [...overviewPayload.ownedNetMissingEntryIds]
-        });
         dbCache.overviewBySource.set(cacheKey, {
           radarWriteVersion: upstreamRadarWriteVersion,
           galleryStatsVersion,
           dataVersion: markers.dataVersion,
           totalChanges: markers.totalChanges,
           expiresAt: now + ttlMs,
-          value: cloneOverviewValue()
+          value: this.cloneOverviewPayload(overviewPayload)
         });
         if (canBackfillWildcard) {
           dbCache.overviewBySource.set('*', {
@@ -5432,7 +5729,7 @@ export class UpstreamRadarService {
             dataVersion: markers.dataVersion,
             totalChanges: markers.totalChanges,
             expiresAt: now + ttlMs,
-            value: cloneOverviewValue()
+            value: this.cloneOverviewPayload(overviewPayload)
           });
         }
       }
@@ -5446,7 +5743,10 @@ export class UpstreamRadarService {
       const cloneFeedValue = () => ({
         creators: baseCreators.map((group) => ({
           ...group,
-          entries: group.entries.map((entry) => ({ ...entry }))
+          entries: group.entries.map((entry) => ({
+            ...entry,
+            ...(entry.peerMatches ? { peerMatches: entry.peerMatches.map((m) => ({ ...m })) } : {})
+          }))
         }))
       });
       dbCache.pendingFeedBySource.set(cacheKey, {
@@ -5478,25 +5778,22 @@ export class UpstreamRadarService {
     });
   }
 
-  private computePipelineSummary(ownedNetMissingEntryIds: readonly number[]): UpstreamRadarPipelineSummary {
-    let unscheduledOwnedNetMissing = ownedNetMissingEntryIds.length;
+  private computePipelineSummary(
+    ownedClusters: readonly (readonly number[])[],
+    occupiedByEntry: ReadonlyMap<number, { taskId: number; entryId: number; batchId: string; status: string }>
+  ): UpstreamRadarPipelineSummary {
+    let unscheduledOwnedNetMissing = 0;
+    for (const cluster of ownedClusters) {
+      if (!cluster.some((entryId) => occupiedByEntry.has(entryId))) {
+        unscheduledOwnedNetMissing += 1;
+      }
+    }
     let stagingInFlightCount = 0;
     let stagingFailedCount = 0;
     let recycleFailedCount = 0;
     let unpackedReadyCount = 0;
 
     if (tableExists(this.db, 'upstream_staging_tasks') && tableExists(this.db, 'upstream_staging_batches')) {
-      // Guardrail 2 + §7.3(1): strictly mutually exclusive entry-by-entry partition via shared occupancy helper.
-      if (ownedNetMissingEntryIds.length > 0) {
-        const occupied = loadOccupiedStagingTasksByEntryId(this.db, { entryIds: ownedNetMissingEntryIds });
-        unscheduledOwnedNetMissing = 0;
-        for (const entryId of ownedNetMissingEntryIds) {
-          if (!occupied.has(entryId)) {
-            unscheduledOwnedNetMissing += 1;
-          }
-        }
-      }
-
       const stagingRow = this.db
         .prepare(
           `SELECT
@@ -5534,6 +5831,14 @@ export class UpstreamRadarService {
     };
   }
 
+  private cloneSummaryValue(summary: UpstreamRadarSummary): UpstreamRadarSummary {
+    return {
+      ...summary,
+      ...(summary.pipeline ? { pipeline: { ...summary.pipeline } } : {}),
+      ...(summary.bySource ? { bySource: summary.bySource.map((item) => ({ ...item })) } : {})
+    };
+  }
+
   getSummary(ttlMs = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS): UpstreamRadarSummary {
     const inTransaction = (this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction !== false;
     const galleryStatsVersion = getGalleryStatisticsInvalidationVersion();
@@ -5551,24 +5856,26 @@ export class UpstreamRadarService {
       ) {
         const markers = readSqliteChangeMarkers(this.db);
         if (markers.dataVersion === cached.dataVersion && markers.totalChanges === cached.totalChanges) {
-          return {
-            ...cached.value,
-            ...(cached.value.pipeline ? { pipeline: { ...cached.value.pipeline } } : {})
-          };
+          return this.cloneSummaryValue(cached.value);
         }
       }
     }
 
     const sources = this.listSources();
-    const { items: overview, ownedNetMissingEntryIds } = this.getOverviewInternal(undefined, ttlMs);
-    let ownedSubscribedCreators = 0;
-    let rosterOnlySubscribedCreators = 0;
-    let totalNetMissing = 0;
-    let creatorsWithNetMissing = 0;
-    let ownedNetMissing = 0;
-    let ownedCreatorsWithNetMissing = 0;
-    let rosterOnlyNetMissing = 0;
-    let rosterOnlyCreatorsWithNetMissing = 0;
+    const {
+      items: overview,
+      ownedNetMissingEntryIds,
+      netMissingCandidates,
+      creatorNamesByCreatorId
+    } = this.getOverviewInternal(undefined, ttlMs);
+
+    const subscribedCreatorIds = new Set<number>();
+    const ownedCreatorIds = new Set<number>();
+    const rosterOnlyCreatorIds = new Set<number>();
+    const creatorsWithNetMissingIds = new Set<number>();
+    const ownedCreatorsWithNetMissingIds = new Set<number>();
+    const rosterOnlyCreatorsWithNetMissingIds = new Set<number>();
+
     let totalLikelyOwned = 0;
     let totalLikelyOwnedConfirmable = 0;
     let ownedLikelyOwnedConfirmable = 0;
@@ -5582,17 +5889,15 @@ export class UpstreamRadarService {
       }
     }
     for (const item of overview) {
-      totalNetMissing += item.counts.netMissing;
-      if (item.counts.netMissing > 0) creatorsWithNetMissing += 1;
+      subscribedCreatorIds.add(item.creatorId);
+      if (item.counts.netMissing > 0) creatorsWithNetMissingIds.add(item.creatorId);
       if (item.trackingGroup === 'owned') {
-        ownedSubscribedCreators += 1;
-        ownedNetMissing += item.counts.netMissing;
-        if (item.counts.netMissing > 0) ownedCreatorsWithNetMissing += 1;
+        ownedCreatorIds.add(item.creatorId);
+        if (item.counts.netMissing > 0) ownedCreatorsWithNetMissingIds.add(item.creatorId);
         ownedLikelyOwnedConfirmable += item.counts.likelyOwnedConfirmable;
       } else {
-        rosterOnlySubscribedCreators += 1;
-        rosterOnlyNetMissing += item.counts.netMissing;
-        if (item.counts.netMissing > 0) rosterOnlyCreatorsWithNetMissing += 1;
+        rosterOnlyCreatorIds.add(item.creatorId);
+        if (item.counts.netMissing > 0) rosterOnlyCreatorsWithNetMissingIds.add(item.creatorId);
       }
       totalLikelyOwned += item.counts.likelyOwnedUnaccepted;
       totalLikelyOwnedConfirmable += item.counts.likelyOwnedConfirmable;
@@ -5600,19 +5905,119 @@ export class UpstreamRadarService {
       if (item.circuitBreakerTripped) circuitOpenCount += 1;
     }
 
-    const pipeline = this.computePipelineSummary(ownedNetMissingEntryIds);
+    // Load active staging occupancy ONCE for all owned net_missing entries across all sources.
+    const occupiedByEntry =
+      ownedNetMissingEntryIds.length > 0 &&
+      tableExists(this.db, 'upstream_staging_tasks') &&
+      tableExists(this.db, 'upstream_staging_batches')
+        ? loadOccupiedStagingTasksByEntryId(this.db, { entryIds: ownedNetMissingEntryIds })
+        : new Map<number, { taskId: number; entryId: number; batchId: string; status: string }>();
+
+    // Cross-site cluster deduplication for netMissing & unscheduledOwnedNetMissing (0 overhead for single-source creators).
+    const candidatesByCreator = new Map<number, CrossSiteNetMissingCandidate[]>();
+    for (const cand of netMissingCandidates) {
+      let list = candidatesByCreator.get(cand.creatorId);
+      if (!list) {
+        list = [];
+        candidatesByCreator.set(cand.creatorId, list);
+      }
+      list.push(cand);
+    }
+
+    let totalNetMissing = 0;
+    let ownedNetMissing = 0;
+    let rosterOnlyNetMissing = 0;
+    const ownedClusters: number[][] = [];
+    for (const [creatorId, creatorCandidates] of candidatesByCreator.entries()) {
+      const names = creatorNamesByCreatorId[creatorId] ?? [];
+      const { clusters } = computeCrossSiteNetMissingMatches(creatorCandidates, names);
+      totalNetMissing += clusters.length;
+      if (ownedCreatorIds.has(creatorId)) {
+        ownedNetMissing += clusters.length;
+        for (const cluster of clusters) {
+          ownedClusters.push(cluster);
+        }
+      } else {
+        rosterOnlyNetMissing += clusters.length;
+      }
+    }
+
+    // Per-source breakdown for transparent top-bar tooltip & single-source consistency.
+    const overviewBySource = new Map<string, UpstreamRadarOverviewItem[]>();
+    for (const item of overview) {
+      let arr = overviewBySource.get(item.source);
+      if (!arr) {
+        arr = [];
+        overviewBySource.set(item.source, arr);
+      }
+      arr.push(item);
+    }
+    const unscheduledOwnedCountBySource = new Map<string, number>();
+    for (const cand of netMissingCandidates) {
+      if (!ownedCreatorIds.has(cand.creatorId)) continue;
+      if (!occupiedByEntry.has(cand.entryId)) {
+        unscheduledOwnedCountBySource.set(cand.source, (unscheduledOwnedCountBySource.get(cand.source) ?? 0) + 1);
+      }
+    }
+
+    const bySource: UpstreamRadarSourceBreakdown[] = sources.map((src) => {
+      const srcItems = overviewBySource.get(src.source) ?? [];
+      const srcSubCreators = new Set<number>();
+      const srcOwnedCreators = new Set<number>();
+      const srcRosterCreators = new Set<number>();
+      const srcCreatorsWithGap = new Set<number>();
+      const srcOwnedCreatorsWithGap = new Set<number>();
+      let srcTotalGap = 0;
+      let srcOwnedGap = 0;
+      let srcRosterGap = 0;
+      let srcCircuitOpen = 0;
+      for (const item of srcItems) {
+        srcSubCreators.add(item.creatorId);
+        srcTotalGap += item.counts.netMissing;
+        if (item.counts.netMissing > 0) srcCreatorsWithGap.add(item.creatorId);
+        if (item.trackingGroup === 'owned') {
+          srcOwnedCreators.add(item.creatorId);
+          srcOwnedGap += item.counts.netMissing;
+          if (item.counts.netMissing > 0) srcOwnedCreatorsWithGap.add(item.creatorId);
+        } else {
+          srcRosterCreators.add(item.creatorId);
+          srcRosterGap += item.counts.netMissing;
+        }
+        if (item.circuitBreakerTripped) srcCircuitOpen += 1;
+      }
+      return {
+        source: src.source,
+        displayName: src.displayName,
+        enabled: src.enabled,
+        supportsAutomatedStaging: src.supportsAutomatedStaging,
+        subscribedCreators: srcSubCreators.size,
+        ownedSubscribedCreators: srcOwnedCreators.size,
+        rosterOnlySubscribedCreators: srcRosterCreators.size,
+        totalNetMissing: srcTotalGap,
+        ownedNetMissing: srcOwnedGap,
+        unscheduledOwnedNetMissing: unscheduledOwnedCountBySource.get(src.source) ?? 0,
+        rosterOnlyNetMissing: srcRosterGap,
+        creatorsWithNetMissing: srcCreatorsWithGap.size,
+        ownedCreatorsWithNetMissing: srcOwnedCreatorsWithGap.size,
+        circuitOpenCount: srcCircuitOpen,
+        lastSyncedAt: src.lastSyncedAt,
+        lastSyncStatus: src.lastSyncStatus
+      };
+    });
+
+    const pipeline = this.computePipelineSummary(ownedClusters, occupiedByEntry);
 
     const value: UpstreamRadarSummary = {
       enabledSources: sources.filter((s) => s.enabled).length,
-      subscribedCreators: overview.length,
-      ownedSubscribedCreators,
-      rosterOnlySubscribedCreators,
+      subscribedCreators: subscribedCreatorIds.size,
+      ownedSubscribedCreators: ownedCreatorIds.size,
+      rosterOnlySubscribedCreators: rosterOnlyCreatorIds.size,
       totalNetMissing,
-      creatorsWithNetMissing,
+      creatorsWithNetMissing: creatorsWithNetMissingIds.size,
       ownedNetMissing,
-      ownedCreatorsWithNetMissing,
+      ownedCreatorsWithNetMissing: ownedCreatorsWithNetMissingIds.size,
       rosterOnlyNetMissing,
-      rosterOnlyCreatorsWithNetMissing,
+      rosterOnlyCreatorsWithNetMissing: rosterOnlyCreatorsWithNetMissingIds.size,
       actionableBadgeCount: ownedNetMissing,
       totalLikelyOwned,
       totalLikelyOwnedConfirmable,
@@ -5620,7 +6025,8 @@ export class UpstreamRadarService {
       totalIgnored,
       circuitOpenCount,
       lastSyncedAt,
-      pipeline
+      pipeline,
+      bySource
     };
 
     if (!inTransaction && ttlMs > 0) {
@@ -5632,10 +6038,7 @@ export class UpstreamRadarService {
         dataVersion: markers.dataVersion,
         totalChanges: markers.totalChanges,
         expiresAt: now + ttlMs,
-        value: {
-          ...value,
-          ...(value.pipeline ? { pipeline: { ...value.pipeline } } : {})
-        }
+        value: this.cloneSummaryValue(value)
       };
     }
 
@@ -6151,7 +6554,17 @@ export class UpstreamRadarService {
     rawInput: unknown
   ): ConfirmLegacyCoverageReceipt {
     const parsed = confirmLegacyCoverageSchema.parse(rawInput);
-    const adapter = this.requireAdapter(parsed.source);
+    let resolvedSource = parsed.source;
+    if (!resolvedSource && parsed.subscriptionId !== undefined) {
+      const subSourceRow = this.db
+        .prepare('SELECT source FROM upstream_subscriptions WHERE id=? AND creator_id=? AND is_active=1')
+        .get(parsed.subscriptionId, creatorId) as { source: string } | undefined;
+      if (!subSourceRow) {
+        throw new UpstreamRadarError(`博主 #${creatorId} 不存在活跃订阅 #${parsed.subscriptionId}。`, 'SUBSCRIPTION_NOT_FOUND', 404);
+      }
+      resolvedSource = subSourceRow.source;
+    }
+    const adapter = this.requireAdapter(resolvedSource!);
     const reason = parsed.reason ?? `用户在更新雷达确认本地已有作品满足 ${adapter.source} 来源条目`;
     const now = new Date().toISOString();
 
@@ -6192,14 +6605,24 @@ export class UpstreamRadarService {
         throw new UpstreamRadarError(`规范博主 #${creatorId} 不存在或已停用。`, 'CREATOR_NOT_FOUND', 404);
       }
 
-      const sub = this.db
-        .prepare(
-          `SELECT id, source_collection_id, collection_title, declared_work_count
-           FROM upstream_subscriptions
-           WHERE source=? AND creator_id=? AND is_active=1
-           ORDER BY id LIMIT 1`
-        )
-        .get(adapter.source, creatorId) as
+      const sub = (
+        parsed.subscriptionId !== undefined
+          ? this.db
+              .prepare(
+                `SELECT id, source_collection_id, collection_title, declared_work_count
+                 FROM upstream_subscriptions
+                 WHERE id=? AND source=? AND creator_id=? AND is_active=1`
+              )
+              .get(parsed.subscriptionId, adapter.source, creatorId)
+          : this.db
+              .prepare(
+                `SELECT id, source_collection_id, collection_title, declared_work_count
+                 FROM upstream_subscriptions
+                 WHERE source=? AND creator_id=? AND is_active=1
+                 ORDER BY id LIMIT 1`
+              )
+              .get(adapter.source, creatorId)
+      ) as
         | { id: number; source_collection_id: string; collection_title: string; declared_work_count: number | null }
         | undefined;
       if (!sub) {

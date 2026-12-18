@@ -194,6 +194,7 @@
         :creator-options="creatorOptions"
         :loading-creator-options="loadingCreatorOptions"
         :manual-cache-reset-token="manualCacheResetToken"
+        :registered-sources="registeredSources"
         :working="working"
         :scanning="scanning"
         @scan-inbox="handleScanInbox"
@@ -212,6 +213,7 @@
       :settings="settings"
       :validation="validation"
       :passwords="passwords"
+      :registered-sources="registeredSources"
       :working="working"
       :error="error"
       :notice="notice"
@@ -247,6 +249,7 @@ import {
   executeUpstreamUnpackItem,
   fetchUpstreamDeliveries,
   fetchUpstreamOverview,
+  fetchUpstreamSources,
   fetchUpstreamStagingBatches,
   fetchUpstreamUnpackJobs,
   fetchUpstreamUnpackPasswords,
@@ -312,6 +315,7 @@ const validation = ref<UpstreamUnpackValidationView | null>(null);
 const passwords = ref<UpstreamPasswordEntryView[]>([]);
 const scanResult = ref<UpstreamUnpackScanResult | null>(null);
 const jobs = ref<UpstreamUnpackJobView[]>([]);
+const registeredSources = ref<string[]>([]);
 
 // Lazily fetched ONLY when manual drop-in archives exist after scan
 const creatorOptions = ref<Array<{ creatorId: number; creatorName: string }>>([]);
@@ -566,12 +570,15 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     error.value = '';
   }
   try {
-    const [batchRes, deliveryRes, settingsRes, passwordRes, jobsRes] = await Promise.all([
+    const [batchRes, deliveryRes, settingsRes, passwordRes, jobsRes, sourcesRes] = await Promise.all([
       fetchUpstreamStagingBatches(),
       fetchUpstreamDeliveries(),
       fetchUpstreamUnpackSettings(),
       fetchUpstreamUnpackPasswords(),
       fetchUpstreamUnpackJobs({ limit: 200 }),
+      typeof fetchUpstreamSources === 'function'
+        ? fetchUpstreamSources().catch(() => ({ sources: [] }))
+        : Promise.resolve({ sources: [] }),
       ...(shouldRefreshScan ? [handleScanInboxQuiet({ skipManualCandidateReset })] : [])
     ]);
     if (unmounted) return;
@@ -580,6 +587,9 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     settings.value = settingsRes;
     passwords.value = passwordRes.items;
     jobs.value = jobsRes.jobs;
+    if (sourcesRes && Array.isArray(sourcesRes.sources)) {
+      registeredSources.value = sourcesRes.sources.map((s) => s.source);
+    }
     initialLoaded.value = true;
     seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('staging');
 

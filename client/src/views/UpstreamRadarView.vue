@@ -6,13 +6,24 @@
         <div class="min-w-0 flex-1 space-y-1.5">
           <div class="flex flex-wrap items-center gap-2">
             <h2 class="m-0 text-lg font-semibold">追更雷达</h2>
-            <span
-              v-if="activeSource"
-              class="rounded-full border border-border px-2.5 py-0.5 text-xs text-muted"
-              data-test="active-domain-pill"
-            >
-              {{ activeSource.activeDomain ? `镜像：${activeSource.activeDomain}` : '未配置镜像域名' }}
-            </span>
+            <template v-if="headerDomainSources.length === 1">
+              <span
+                class="rounded-full border border-border px-2.5 py-0.5 text-xs text-muted"
+                data-test="active-domain-pill"
+              >
+                {{ headerDomainSources[0]!.activeDomain ? `镜像：${headerDomainSources[0]!.activeDomain}` : '未配置镜像域名' }}
+              </span>
+            </template>
+            <template v-else-if="headerDomainSources.length > 1">
+              <span
+                v-for="src in headerDomainSources"
+                :key="src.source"
+                class="rounded-full border border-border px-2.5 py-0.5 text-xs text-muted"
+                :data-test="src.source === headerDomainSources[0]!.source ? 'active-domain-pill' : `active-domain-pill-${src.source}`"
+              >
+                {{ src.source }}：{{ src.activeDomain || '未配置' }}
+              </span>
+            </template>
             <span
               v-if="summary && summary.circuitOpenCount > 0"
               class="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-semibold text-amber-700 dark:text-amber-300"
@@ -146,36 +157,71 @@
         </div>
       </div>
 
-      <!-- Dual View Mode Switcher (Default: Pending Feed per D3-a) -->
+      <!-- Dual View Mode Switcher + Peer Multi-Source Filter Bar -->
       <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3">
-        <div
-          class="inline-flex rounded-lg border border-border bg-bg/60 p-0.5 text-xs"
-          role="tablist"
-          aria-label="追更雷达视图切换"
-          data-test="radar-view-mode-switcher"
-        >
-          <button
-            type="button"
-            role="tab"
-            :aria-selected="viewMode === 'feed'"
-            class="rounded-md px-3 py-1 font-medium transition-colors"
-            :class="viewMode === 'feed' ? 'bg-accent text-white shadow-xs' : 'text-muted hover:text-foreground'"
-            data-test="radar-view-mode-feed"
-            @click="setViewMode('feed')"
+        <div class="flex flex-wrap items-center gap-2">
+          <div
+            class="inline-flex rounded-lg border border-border bg-bg/60 p-0.5 text-xs"
+            role="tablist"
+            aria-label="追更雷达视图切换"
+            data-test="radar-view-mode-switcher"
           >
-            待补新更总览<template v-if="pendingFeed">（{{ pendingFeed.totalEntries }}）</template>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            :aria-selected="viewMode === 'creators'"
-            class="rounded-md px-3 py-1 font-medium transition-colors"
-            :class="viewMode === 'creators' ? 'bg-accent text-white shadow-xs' : 'text-muted hover:text-foreground'"
-            data-test="radar-view-mode-creators"
-            @click="setViewMode('creators')"
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="viewMode === 'feed'"
+              class="rounded-md px-3 py-1 font-medium transition-colors"
+              :class="viewMode === 'feed' ? 'bg-accent text-white shadow-xs' : 'text-muted hover:text-foreground'"
+              data-test="radar-view-mode-feed"
+              @click="setViewMode('feed')"
+            >
+              待补新更总览<template v-if="pendingFeed">（{{ pendingFeed.totalEntries }}）</template>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="viewMode === 'creators'"
+              class="rounded-md px-3 py-1 font-medium transition-colors"
+              :class="viewMode === 'creators' ? 'bg-accent text-white shadow-xs' : 'text-muted hover:text-foreground'"
+              data-test="radar-view-mode-creators"
+              @click="setViewMode('creators')"
+            >
+              按博主浏览（{{ ownedUniqueCreatorCount }}）
+            </button>
+          </div>
+
+          <!-- Peer Source Filter Strip: shown ONLY when >= 2 active/configured sources exist -->
+          <div
+            v-if="visibleSources.length >= 2"
+            class="inline-flex flex-wrap items-center gap-1 rounded-lg border border-border bg-bg/50 p-0.5 text-xs"
+            role="group"
+            aria-label="按上游站点筛选"
+            data-test="radar-source-filter-bar"
           >
-            按博主浏览（{{ ownedOverviewItems.length }}）
-          </button>
+            <button
+              type="button"
+              class="rounded-md px-2.5 py-1 font-medium transition-colors"
+              :class="selectedSourceFilter === 'all' ? 'bg-surface font-semibold text-foreground shadow-xs' : 'text-muted hover:text-foreground'"
+              data-test="radar-source-filter-all"
+              @click="setSourceFilter('all')"
+            >
+              全部站点（{{ visibleSources.length }}）
+            </button>
+            <button
+              v-for="src in visibleSources"
+              :key="src.source"
+              type="button"
+              class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors"
+              :class="selectedSourceFilter === src.source ? 'bg-surface font-semibold text-foreground shadow-xs' : 'text-muted hover:text-foreground'"
+              :data-test="`radar-source-filter-${src.source}`"
+              @click="setSourceFilter(src.source)"
+            >
+              <span class="font-mono">{{ src.source }}</span>
+              <span v-if="src.supportsAutomatedStaging === false" class="text-[0.65rem] text-amber-700 dark:text-amber-300" title="暂不支持自动转存，支持追更与手动解包">
+                仅追更
+              </span>
+            </button>
+          </div>
         </div>
 
         <span
@@ -188,22 +234,25 @@
       </div>
 
       <div
-        v-if="hasPersistentPartialSyncAlert"
+        v-for="alertSrc in persistentPartialSyncAlertSources"
+        :key="`partial-${alertSrc.source}`"
         class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
         role="alert"
         data-test="radar-partial-sync-alert"
+        :data-source="alertSrc.source"
       >
         <span>
-          {{ activeSource?.lastSyncError || '上次增量同步未完整完成，游标未前推，请执行一次全量核查以防漏检。' }}
+          <strong v-if="visibleSources.length >= 2" class="mr-1 font-mono">[{{ alertSrc.source }}]</strong>
+          {{ alertSrc.lastSyncError || '上次增量同步未完整完成，游标未前推，请执行一次全量核查以防漏检。' }}
         </span>
         <button
           type="button"
           class="btn-ghost shrink-0 border-amber-500/40 px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-500/15 dark:text-amber-100"
-          :disabled="busy || !hasConfiguredDomain || overview.length === 0"
+          :disabled="busy || alertSrc.mirrorDomains.length === 0 || overview.length === 0"
           data-test="partial-alert-full-sync-btn"
-          @click="runSync({ force: true })"
+          @click="runSync({ source: alertSrc.source, force: true })"
         >
-          {{ syncing ? '正在全量核查...' : '全量核查全部订阅' }}
+          {{ syncing ? '正在全量核查...' : visibleSources.length >= 2 ? `全量核查 ${alertSrc.source}` : '全量核查全部订阅' }}
         </button>
       </div>
       <div
@@ -222,14 +271,24 @@
           前往转存与解包 →
         </RouterLink>
       </div>
-      <p
+      <div
         v-if="error"
-        class="m-0 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
         role="alert"
         data-test="radar-error"
       >
-        {{ error }}
-      </p>
+        <span>{{ error }}</span>
+        <button
+          v-if="pendingPeerDuplicateRetry"
+          type="button"
+          class="btn-ghost shrink-0 border-red-500/40 px-2.5 py-0.5 text-xs font-semibold text-red-800 hover:bg-red-500/15 dark:text-red-200"
+          :disabled="busy"
+          data-test="force-peer-duplicate-btn"
+          @click="retryPendingPeerDuplicateOverride"
+        >
+          仍强制加入批次
+        </button>
+      </div>
     </div>
 
     <!-- View A (Default): Cross-Creator Pending New Releases Feed + Shared Cart -->
@@ -248,6 +307,7 @@
       v-model:target-staging-batch-id="targetStagingBatchId"
       :any-modal-open="anyModalOpen"
       :ambiguous-skip-targets="lastAmbiguousSkipTargets"
+      :unsupported-staging-sources="unsupportedStagingSources"
       @refresh="loadAll"
       @open-config="openConfigModal"
       @open-cold-start="openColdStartWizard"
@@ -266,10 +326,11 @@
         <RadarCreatorSidebar
           :overview="overview"
           :filtered-overview="filteredOverview"
-          :owned-count="ownedOverviewItems.length"
-          :roster-only-count="rosterOnlyOverviewItems.length"
+          :owned-count="ownedUniqueCreatorCount"
+          :roster-only-count="rosterOnlyUniqueCreatorCount"
           :selected-creator-id="selectedCreatorId"
           :has-configured-domain="hasConfiguredDomain"
+          :show-source-badges="visibleSources.length >= 2"
           :loading="loading"
           :busy="busy"
           v-model:active-creator-group="activeCreatorGroup"
@@ -281,7 +342,7 @@
           v-model:creator-only-confirmable="creatorOnlyConfirmable"
           v-model:confirming-batch-remove-roster="confirmingBatchRemoveRoster"
           @refresh="loadAll"
-          @select-creator="selectCreator"
+          @select-creator="(id) => selectCreator(id)"
           @batch-remove-roster="batchRemoveRosterSubscriptions"
           @open-config="openConfigModal"
           @open-cold-start="openColdStartWizard"
@@ -289,7 +350,10 @@
 
         <RadarCreatorDetailPanel
           :reconciliation="reconciliation"
+          :creator-subscriptions="selectedCreatorSubscriptions"
           :has-configured-domain="hasConfiguredDomain"
+          :source-has-configured-domain="reconciliationSourceHasDomain"
+          :source-supports-automated-staging="reconciliationSourceSupportsAutomatedStaging"
           :busy="busy"
           :open-staging-batches="openStagingBatches"
           v-model:target-staging-batch-id="targetStagingBatchId"
@@ -298,11 +362,12 @@
           :cart-entry-ids="cartEntryIdSet"
           @toggle-cart-entry="handleToggleCartEntry"
           @set-cart-entries="handleSetCartEntries"
-          @sync-creator="(creatorId) => runSync({ creatorId, force: true })"
+          @select-subscription="selectCreatorSubscription"
+          @sync-creator="({ creatorId, source, subscriptionId }) => runSync({ creatorId, source, subscriptionId, force: true })"
           @request-remove-subscription="requestRemoveSubscription"
           @confirm-remove-subscription="removeCurrentSubscription"
           @cancel-remove-subscription="confirmingRemoveSubId = null"
-          @enqueue-selected="enqueueSelectedToStaging"
+          @enqueue-selected="(ids) => enqueueSelectedToStaging(ids)"
           @enqueue-creator="enqueueWholeCreatorToStaging"
           @ignore-before-order="ignoreBeforeOrderCutoff"
           @ignore-all-missing="ignoreAllCurrentMissing"
@@ -318,7 +383,7 @@
         />
       </div>
 
-      <!-- Cross-Creator Shared Cart Bar stays accessible when cart holds items from other creators -->
+      <!-- Cross-Creator Shared Cart Bar stays accessible when cart holds items from other creators or other sources -->
       <RadarStagingCartBar
         v-if="cartHasOtherCreators"
         :cart-items="cartItems"
@@ -327,6 +392,7 @@
         :busy="busy"
         :any-modal-open="anyModalOpen"
         :ambiguous-skip-targets="lastAmbiguousSkipTargets"
+        :unsupported-staging-sources="unsupportedStagingSources"
         @clear="clearCartSelection"
         @submit="enqueueCartToStaging"
         @switch-to-new-batch="switchCartToNewBatch"
@@ -336,29 +402,35 @@
     <!-- Progressive Disclosure Modals via Shared UpstreamModalShell -->
     <RadarSourceConfigModal
       :open="showConfig"
-      :selected-source="selectedSource"
-      :active-source="activeSource"
+      :sources="sources"
+      :initial-source="preferredModalSource"
       :busy="busy"
       :error="error"
       :notice="notice"
       @close="showConfig = false"
       @save="saveConfig"
+      @sync-source="({ source, force }) => runSync({ source, force })"
     />
 
     <RadarColdStartModal
       :open="showColdStart"
+      :sources="sources"
+      :selected-source="coldStartSource"
       :preview="coldStartPreview"
       :scanning-index="scanningIndex"
       :busy="busy"
       :error="error"
       :notice="notice"
       @close="showColdStart = false"
+      @change-source="changeColdStartSource"
       @scan="scanColdStartIndex"
       @commit="commitColdStartSelections"
     />
 
     <RadarBacklogModal
       :open="showGlobalBacklog"
+      :sources="backlogEligibleSources"
+      :selected-source="backlogSource"
       :preview="backlogPreview"
       :loading="backlogLoading"
       :working="backlogWorking"
@@ -366,6 +438,7 @@
       :error="error"
       :notice="notice"
       @close="showGlobalBacklog = false"
+      @change-source="changeBacklogSource"
       @refresh="loadGlobalBacklogPreview"
       @execute-hwm="executeGlobalHwmCleanup"
       @restore-hwm="executeGlobalHwmRestore"
@@ -473,7 +546,7 @@ function emitRadarUpdated(actionableBadgeCount?: number) {
 }
 
 const viewMode = ref<RadarViewMode>(readStoredRadarViewMode());
-const selectedSource = ref('ecytt');
+const selectedSourceFilter = ref<string>('all');
 const sources = ref<UpstreamSourceSummary[]>([]);
 const overview = ref<UpstreamRadarOverviewItem[]>([]);
 const pendingFeed = ref<UpstreamPendingFeedResult | null>(null);
@@ -481,6 +554,8 @@ const pendingFeedLoading = ref(false);
 const pendingFeedError = ref('');
 const hasLoadedOnce = ref(false);
 const selectedCreatorId = ref<number | null>(null);
+const selectedSubscriptionId = ref<number | null>(null);
+const selectedDetailSource = ref<string | null>(null);
 const reconciliation = ref<CreatorReconciliationResult | null>(null);
 let selectCreatorSeq = 0;
 let suppressNextGroupAutoSelect = false;
@@ -490,6 +565,11 @@ const confirmingIgnoreAllMissing = ref(false);
 
 // Cross-view shared staging cart (held in parent so switching feed <-> creators never loses selection)
 const cartSelection = ref<Map<number, RadarCartItem>>(new Map());
+const pendingPeerDuplicateRetry = ref<
+  | { kind: 'entries'; entryIds: number[]; explicitSource: string | null | undefined }
+  | { kind: 'whole_creator'; creatorId: number; source: string; subscriptionId: number; creatorName: string }
+  | null
+>(null);
 
 // Sidebar filters
 const activeCreatorGroup = ref<CreatorGroupMode>('owned');
@@ -511,8 +591,10 @@ const maintenanceMenuContainerRef = ref<HTMLElement | null>(null);
 const showHelpModal = ref(false);
 const showConfig = ref(false);
 const showColdStart = ref(false);
+const coldStartSource = ref('');
 const coldStartPreview = ref<ColdStartPreviewResult | null>(null);
 const showGlobalBacklog = ref(false);
+const backlogSource = ref('');
 const backlogLoading = ref(false);
 const backlogWorking = ref(false);
 const backlogProgressText = ref('');
@@ -525,19 +607,90 @@ const confirming = ref(false);
 const notice = ref('');
 const error = ref('');
 
-const activeSource = computed(() => sources.value.find((s) => s.source === selectedSource.value) ?? sources.value[0] ?? null);
-const hasConfiguredDomain = computed(() => Boolean(activeSource.value && activeSource.value.mirrorDomains.length > 0));
-const hasPersistentPartialSyncAlert = computed(() => {
-  const src = activeSource.value;
-  if (!src) return false;
-  return src.lastSyncStatus === 'partial' || (src.lastSyncStatus === 'circuit_open' && Boolean(src.lastSyncError));
+// Semantic red line: `enabled` is ONLY background scheduler toggle; NEVER hide a configured manual source!
+// Unconfigured AND 0-subscription AND disabled sources stay quiet so they never pollute top filters.
+const visibleSources = computed(() =>
+  sources.value.filter((s) => s.mirrorDomains.length > 0 || s.subscriptionCount > 0 || s.enabled)
+);
+const configuredSources = computed(() => sources.value.filter((s) => s.mirrorDomains.length > 0));
+const activeSourceFilterParam = computed<string | undefined>(() =>
+  selectedSourceFilter.value !== 'all' && visibleSources.value.some((s) => s.source === selectedSourceFilter.value)
+    ? selectedSourceFilter.value
+    : undefined
+);
+const headerDomainSources = computed<UpstreamSourceSummary[]>(() => {
+  if (activeSourceFilterParam.value) {
+    const matched = sources.value.find((s) => s.source === activeSourceFilterParam.value);
+    return matched ? [matched] : [];
+  }
+  if (visibleSources.value.length > 0) return visibleSources.value;
+  return sources.value.length > 0 ? [sources.value[0]!] : [];
 });
+const hasConfiguredDomain = computed(() => {
+  if (activeSourceFilterParam.value) {
+    const matched = sources.value.find((s) => s.source === activeSourceFilterParam.value);
+    return Boolean(matched && matched.mirrorDomains.length > 0);
+  }
+  return configuredSources.value.length > 0;
+});
+const persistentPartialSyncAlertSources = computed(() => {
+  const scope = activeSourceFilterParam.value
+    ? sources.value.filter((s) => s.source === activeSourceFilterParam.value)
+    : visibleSources.value.length > 0
+      ? visibleSources.value
+      : sources.value;
+  return scope.filter(
+    (src) => src.lastSyncStatus === 'partial' || (src.lastSyncStatus === 'circuit_open' && Boolean(src.lastSyncError))
+  );
+});
+const preferredModalSource = computed(
+  () =>
+    activeSourceFilterParam.value ??
+    reconciliation.value?.source ??
+    configuredSources.value[0]?.source ??
+    visibleSources.value[0]?.source ??
+    sources.value[0]?.source ??
+    ''
+);
+const backlogEligibleSources = computed(() => {
+  const withSubs = sources.value.filter((s) => s.subscriptionCount > 0);
+  return withSubs.length > 0 ? withSubs : sources.value;
+});
+const unsupportedStagingSources = computed<ReadonlySet<string>>(
+  () => new Set(sources.value.filter((s) => s.supportsAutomatedStaging === false).map((s) => s.source))
+);
 const busy = computed(
   () => loading.value || syncing.value || scanningIndex.value || confirming.value || backlogLoading.value || backlogWorking.value
 );
 
 const ownedOverviewItems = computed(() => overview.value.filter((item) => isOwnedItem(item)));
 const rosterOnlyOverviewItems = computed(() => overview.value.filter((item) => !isOwnedItem(item)));
+const ownedUniqueCreatorCount = computed(() => new Set(ownedOverviewItems.value.map((i) => i.creatorId)).size);
+const rosterOnlyUniqueCreatorCount = computed(() => new Set(rosterOnlyOverviewItems.value.map((i) => i.creatorId)).size);
+
+const selectedCreatorSubscriptions = computed(() =>
+  selectedCreatorId.value !== null ? overview.value.filter((i) => i.creatorId === selectedCreatorId.value) : []
+);
+const reconciliationSourceSummary = computed(() =>
+  reconciliation.value ? (sources.value.find((s) => s.source === reconciliation.value!.source) ?? null) : null
+);
+const reconciliationSourceSupportsAutomatedStaging = computed(
+  () => reconciliationSourceSummary.value?.supportsAutomatedStaging !== false
+);
+const reconciliationSourceHasDomain = computed(() =>
+  reconciliationSourceSummary.value ? reconciliationSourceSummary.value.mirrorDomains.length > 0 : hasConfiguredDomain.value
+);
+
+function hasMultipleSameSourceSubscriptions(creatorId: number, source: string): boolean {
+  let count = 0;
+  for (const item of overview.value) {
+    if (item.creatorId === creatorId && item.source === source) {
+      count += 1;
+      if (count > 1) return true;
+    }
+  }
+  return false;
+}
 
 const openStagingBatches = computed(() => stagingBatches.value.filter((b) => isStagingBatchAppendable(b)));
 const activeStagingInFlightCount = computed(() =>
@@ -559,8 +712,18 @@ const cartCreatorCount = computed(() => {
 const cartHasOtherCreators = computed(
   () =>
     cartSelection.value.size > 0 &&
-    [...cartSelection.value.values()].some((item) => item.creatorId !== selectedCreatorId.value)
+    [...cartSelection.value.values()].some(
+      (item) =>
+        item.creatorId !== selectedCreatorId.value ||
+        (reconciliation.value !== null && item.source !== reconciliation.value.source)
+    )
 );
+
+async function setSourceFilter(nextSource: string) {
+  if (selectedSourceFilter.value === nextSource) return;
+  selectedSourceFilter.value = nextSource;
+  await loadAll();
+}
 
 function setViewMode(mode: RadarViewMode, options?: { skipAutoSelect?: boolean }) {
   viewMode.value = mode;
@@ -648,8 +811,9 @@ function pruneCartAgainstPendingFeed(
   // - roster_only creators: excluded from pendingFeed by design, preserved until refreshed via selectCreator().
   const next = new Map(cartSelection.value);
   let changed = false;
+  const activeFilter = activeSourceFilterParam.value;
   for (const [entryId, item] of next.entries()) {
-    if (item.source !== selectedSource.value) continue;
+    if (activeFilter && item.source !== activeFilter) continue;
     const ovItem = overviewByKey.get(`${item.source}::${item.creatorId}`);
     if (ovItem && !isOwnedItem(ovItem)) {
       continue;
@@ -664,7 +828,12 @@ function pruneCartAgainstPendingFeed(
   }
 }
 
-function inspectCreatorFromFeed(creatorId: number) {
+function inspectCreatorFromFeed(
+  payload: number | { creatorId: number; source: string; subscriptionId: number }
+) {
+  const creatorId = typeof payload === 'number' ? payload : payload.creatorId;
+  const source = typeof payload === 'number' ? undefined : payload.source;
+  const subscriptionId = typeof payload === 'number' ? undefined : payload.subscriptionId;
   // Clear conflicting sidebar search & quick filters so the target creator is guaranteed visible
   creatorSearch.value = '';
   creatorOnlyWithMissing.value = false;
@@ -672,24 +841,31 @@ function inspectCreatorFromFeed(creatorId: number) {
   creatorOnlyLiked.value = false;
   creatorOnlyConfirmable.value = false;
   selectedCreatorId.value = creatorId;
+  if (source) selectedDetailSource.value = source;
+  if (subscriptionId) selectedSubscriptionId.value = subscriptionId;
   if (activeCreatorGroup.value !== 'owned') {
     suppressNextGroupAutoSelect = true;
     activeCreatorGroup.value = 'owned';
   }
   setViewMode('creators', { skipAutoSelect: true });
-  void selectCreator(creatorId);
+  void selectCreator(creatorId, { source, subscriptionId });
+}
+
+function selectCreatorSubscription(payload: { creatorId: number; source: string; subscriptionId: number }) {
+  void selectCreator(payload.creatorId, { source: payload.source, subscriptionId: payload.subscriptionId });
 }
 
 const summary = computed<UpstreamRadarSummary | null>(() => {
   if (!hasLoadedOnce.value) return null;
-  let ownedSubscribedCreators = 0;
-  let rosterOnlySubscribedCreators = 0;
+  const subscribedCreatorIds = new Set<number>();
+  const ownedCreatorIds = new Set<number>();
+  const rosterOnlyCreatorIds = new Set<number>();
+  const creatorsWithNetMissingIds = new Set<number>();
+  const ownedCreatorsWithNetMissingIds = new Set<number>();
+  const rosterOnlyCreatorsWithNetMissingIds = new Set<number>();
   let totalNetMissing = 0;
-  let creatorsWithNetMissing = 0;
   let ownedNetMissing = 0;
-  let ownedCreatorsWithNetMissing = 0;
   let rosterOnlyNetMissing = 0;
-  let rosterOnlyCreatorsWithNetMissing = 0;
   let totalLikelyOwned = 0;
   let totalLikelyOwnedConfirmable = 0;
   let ownedLikelyOwnedConfirmable = 0;
@@ -697,23 +873,28 @@ const summary = computed<UpstreamRadarSummary | null>(() => {
   let circuitOpenCount = 0;
   let lastSyncedAt: string | null = null;
 
-  for (const s of sources.value) {
+  const activeSourcesScope = activeSourceFilterParam.value
+    ? sources.value.filter((s) => s.source === activeSourceFilterParam.value)
+    : sources.value;
+
+  for (const s of activeSourcesScope) {
     if (s.lastSyncedAt && (!lastSyncedAt || s.lastSyncedAt > lastSyncedAt)) {
       lastSyncedAt = s.lastSyncedAt;
     }
   }
   for (const item of overview.value) {
+    subscribedCreatorIds.add(item.creatorId);
     totalNetMissing += item.counts.netMissing;
-    if (item.counts.netMissing > 0) creatorsWithNetMissing += 1;
+    if (item.counts.netMissing > 0) creatorsWithNetMissingIds.add(item.creatorId);
     if (isOwnedItem(item)) {
-      ownedSubscribedCreators += 1;
+      ownedCreatorIds.add(item.creatorId);
       ownedNetMissing += item.counts.netMissing;
-      if (item.counts.netMissing > 0) ownedCreatorsWithNetMissing += 1;
+      if (item.counts.netMissing > 0) ownedCreatorsWithNetMissingIds.add(item.creatorId);
       ownedLikelyOwnedConfirmable += item.counts.likelyOwnedConfirmable;
     } else {
-      rosterOnlySubscribedCreators += 1;
+      rosterOnlyCreatorIds.add(item.creatorId);
       rosterOnlyNetMissing += item.counts.netMissing;
-      if (item.counts.netMissing > 0) rosterOnlyCreatorsWithNetMissing += 1;
+      if (item.counts.netMissing > 0) rosterOnlyCreatorsWithNetMissingIds.add(item.creatorId);
     }
     totalLikelyOwned += item.counts.likelyOwnedUnaccepted;
     totalLikelyOwnedConfirmable += item.counts.likelyOwnedConfirmable;
@@ -721,16 +902,16 @@ const summary = computed<UpstreamRadarSummary | null>(() => {
     if (item.circuitBreakerTripped) circuitOpenCount += 1;
   }
   return {
-    enabledSources: sources.value.filter((s) => s.enabled).length,
-    subscribedCreators: overview.value.length,
-    ownedSubscribedCreators,
-    rosterOnlySubscribedCreators,
+    enabledSources: activeSourcesScope.filter((s) => s.enabled).length,
+    subscribedCreators: subscribedCreatorIds.size,
+    ownedSubscribedCreators: ownedCreatorIds.size,
+    rosterOnlySubscribedCreators: rosterOnlyCreatorIds.size,
     totalNetMissing,
-    creatorsWithNetMissing,
+    creatorsWithNetMissing: creatorsWithNetMissingIds.size,
     ownedNetMissing,
-    ownedCreatorsWithNetMissing,
+    ownedCreatorsWithNetMissing: ownedCreatorsWithNetMissingIds.size,
     rosterOnlyNetMissing,
-    rosterOnlyCreatorsWithNetMissing,
+    rosterOnlyCreatorsWithNetMissing: rosterOnlyCreatorsWithNetMissingIds.size,
     actionableBadgeCount: ownedNetMissing,
     totalLikelyOwned,
     totalLikelyOwnedConfirmable,
@@ -822,8 +1003,9 @@ async function loadPendingFeedQuiet(): Promise<UpstreamPendingFeedResult | null>
   pendingFeedLoading.value = true;
   pendingFeedError.value = '';
   try {
+    const filterSrc = activeSourceFilterParam.value;
     const res = await fetchUpstreamPendingFeed({
-      source: selectedSource.value,
+      ...(filterSrc ? { source: filterSrc } : {}),
       excludeInFlight: true
     });
     if (res && Array.isArray(res.creators)) {
@@ -843,16 +1025,24 @@ async function loadPendingFeedQuiet(): Promise<UpstreamPendingFeedResult | null>
 async function loadAll() {
   loading.value = true;
   error.value = '';
+  pendingPeerDuplicateRetry.value = null;
   confirmingRemoveSubId.value = null;
   confirmingBatchRemoveRoster.value = false;
   confirmingIgnoreAllMissing.value = false;
   try {
+    const filterSrc = activeSourceFilterParam.value;
     const [feedRes, srcRes, ovRes] = await Promise.all([
       loadPendingFeedQuiet(),
       fetchUpstreamSources(),
-      fetchUpstreamOverview(selectedSource.value)
+      fetchUpstreamOverview(filterSrc)
     ]);
     sources.value = srcRes.sources;
+    if (
+      selectedSourceFilter.value !== 'all' &&
+      !srcRes.sources.some((s) => s.source === selectedSourceFilter.value)
+    ) {
+      selectedSourceFilter.value = 'all';
+    }
     overview.value = ovRes.items;
     hasLoadedOnce.value = true;
     seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('radar');
@@ -881,6 +1071,8 @@ async function loadAll() {
     } else {
       selectCreatorSeq += 1;
       selectedCreatorId.value = null;
+      selectedSubscriptionId.value = null;
+      selectedDetailSource.value = null;
       reconciliation.value = null;
     }
   } catch (cause) {
@@ -890,16 +1082,63 @@ async function loadAll() {
   }
 }
 
-async function selectCreator(creatorId: number) {
+async function selectCreator(
+  creatorId: number,
+  options: { source?: string; subscriptionId?: number } = {}
+) {
   const seq = ++selectCreatorSeq;
+  const previousCreatorId = selectedCreatorId.value;
   selectedCreatorId.value = creatorId;
   confirmingRemoveSubId.value = null;
   confirmingIgnoreAllMissing.value = false;
   error.value = '';
+  pendingPeerDuplicateRetry.value = null;
+
+  const creatorSubs = overview.value.filter((item) => item.creatorId === creatorId);
+  const filteredCreatorSubs = filteredOverview.value.filter((item) => item.creatorId === creatorId);
+  let targetSub: UpstreamRadarOverviewItem | undefined;
+  if (options.subscriptionId !== undefined) {
+    targetSub = creatorSubs.find((item) => item.subscriptionId === options.subscriptionId);
+  }
+  if (!targetSub && options.source) {
+    targetSub = creatorSubs.find((item) => item.source === options.source);
+  }
+  if (!targetSub && previousCreatorId === creatorId && selectedSubscriptionId.value !== null) {
+    targetSub = creatorSubs.find((item) => item.subscriptionId === selectedSubscriptionId.value);
+  }
+  if (!targetSub && previousCreatorId === creatorId && selectedDetailSource.value) {
+    targetSub = creatorSubs.find((item) => item.source === selectedDetailSource.value);
+  }
+  if (!targetSub) {
+    targetSub = filteredCreatorSubs[0] ?? creatorSubs[0];
+  }
+
+  const targetSource =
+    targetSub?.source ??
+    options.source ??
+    activeSourceFilterParam.value ??
+    visibleSources.value[0]?.source ??
+    sources.value[0]?.source ??
+    'ecytt';
+  const passSubId =
+    targetSub && hasMultipleSameSourceSubscriptions(creatorId, targetSource)
+      ? targetSub.subscriptionId
+      : undefined;
+
+  selectedDetailSource.value = targetSource;
+  selectedSubscriptionId.value = targetSub?.subscriptionId ?? options.subscriptionId ?? null;
+
   try {
-    const nextRec = await fetchCreatorReconciliation(creatorId, selectedSource.value);
+    const nextRec =
+      passSubId !== undefined
+        ? await fetchCreatorReconciliation(creatorId, targetSource, passSubId)
+        : await fetchCreatorReconciliation(creatorId, targetSource);
     if (seq !== selectCreatorSeq) return;
     reconciliation.value = nextRec ? { ...nextRec } : null;
+    if (nextRec) {
+      selectedDetailSource.value = nextRec.source;
+      selectedSubscriptionId.value = nextRec.subscriptionId;
+    }
     if (nextRec && cartSelection.value.size > 0) {
       const validIds = new Set(
         nextRec.buckets.netMissing.filter((entry) => !entry.stagingStatus).map((entry) => entry.entryId)
@@ -938,6 +1177,7 @@ function clearFeedbackMessages() {
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
+  pendingPeerDuplicateRetry.value = null;
 }
 
 function openConfigModal() {
@@ -947,19 +1187,28 @@ function openConfigModal() {
 }
 
 async function saveConfig(payload: {
+  source: string;
   enabled: boolean;
   mirrorDomains: string[];
   categorySlugs: string[];
   syncIntervalMinutes: number;
 }) {
+  const targetSource = payload.source || preferredModalSource.value;
+  if (!targetSource) return;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
+  pendingPeerDuplicateRetry.value = null;
   loading.value = true;
   try {
-    await updateUpstreamSource(selectedSource.value, payload);
+    await updateUpstreamSource(targetSource, {
+      enabled: payload.enabled,
+      mirrorDomains: payload.mirrorDomains,
+      categorySlugs: payload.categorySlugs,
+      syncIntervalMinutes: payload.syncIntervalMinutes
+    });
     showConfig.value = false;
-    notice.value = '上游网站与巡检设置已保存。';
+    notice.value = `上游网站（${targetSource}）设置已保存。`;
     await loadAll();
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
@@ -972,19 +1221,38 @@ async function saveConfig(payload: {
 async function openColdStartWizard() {
   showMaintenanceMenu.value = false;
   clearFeedbackMessages();
+  const nextSource =
+    activeSourceFilterParam.value ??
+    configuredSources.value[0]?.source ??
+    sources.value[0]?.source ??
+    'ecytt';
+  if (coldStartSource.value !== nextSource) {
+    coldStartSource.value = nextSource;
+    coldStartPreview.value = null;
+  }
   showColdStart.value = true;
   if (!coldStartPreview.value) {
     await scanColdStartIndex();
   }
 }
 
+async function changeColdStartSource(nextSource: string) {
+  if (!nextSource || coldStartSource.value === nextSource) return;
+  coldStartSource.value = nextSource;
+  coldStartPreview.value = null;
+  await scanColdStartIndex();
+}
+
 async function scanColdStartIndex() {
+  const targetSource = coldStartSource.value || preferredModalSource.value || 'ecytt';
+  coldStartSource.value = targetSource;
   scanningIndex.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
+  pendingPeerDuplicateRetry.value = null;
   try {
-    coldStartPreview.value = await previewUpstreamColdStart(selectedSource.value);
+    coldStartPreview.value = await previewUpstreamColdStart(targetSource);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '拉取上游目录索引失败';
   } finally {
@@ -992,15 +1260,17 @@ async function scanColdStartIndex() {
   }
 }
 
-async function commitColdStartSelections(bindings: ColdStartBindingSubmission[]) {
+async function commitColdStartSelections(bindings: ColdStartBindingSubmission[], explicitSource?: string) {
   if (!bindings.length) return;
+  const targetSource = explicitSource || coldStartPreview.value?.source || coldStartSource.value || 'ecytt';
   loading.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
+  pendingPeerDuplicateRetry.value = null;
   try {
-    const res = await commitUpstreamBindings(selectedSource.value, bindings);
-    notice.value = `已成功绑定 ${res.boundCount} 位博主，可点击「检查新更新」拉取最新目录清单。`;
+    const res = await commitUpstreamBindings(targetSource, bindings);
+    notice.value = `已成功绑定 ${res.boundCount} 位博主（${targetSource}），可点击「检查新更新」拉取最新目录清单。`;
     showColdStart.value = false;
     coldStartPreview.value = null;
     await loadAll();
@@ -1017,25 +1287,82 @@ function runFullSyncFromMenu() {
   void runSync({ force: true });
 }
 
-async function runSync(options: { creatorId?: number; force?: boolean } = {}) {
+async function runSync(options: { creatorId?: number; source?: string; subscriptionId?: number; force?: boolean } = {}) {
   syncing.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
+  pendingPeerDuplicateRetry.value = null;
   try {
-    const result = await triggerUpstreamSync(selectedSource.value, options);
-    notice.value =
-      `检查完成：更新 ${result.updatedCount} 篇、无变化 ${result.unchangedCount} 篇` +
-      (result.circuitOpenCount > 0 ? `、熔断保护 ${result.circuitOpenCount} 篇` : '') +
-      (result.errorCount > 0 ? `、失败 ${result.errorCount} 篇` : '') +
-      (result.incrementalTruncated
-        ? '（增量变更超单次页数上限，游标未前推，请执行全量检查以防漏检）'
-        : result.isComplete === false
-          ? result.isTargeted
-            ? '（本次定向刷新未能完整返回目标订阅正文，请稍后重试）'
-            : '（本次同步未完整返回全部订阅正文，游标未前推）'
-          : '') +
-      '。';
+    const targetSources: string[] = [];
+    if (options.source) {
+      targetSources.push(options.source);
+    } else if (activeSourceFilterParam.value) {
+      targetSources.push(activeSourceFilterParam.value);
+    } else {
+      const configuredWithSubs = configuredSources.value.filter((s) => s.subscriptionCount > 0).map((s) => s.source);
+      if (configuredWithSubs.length > 0) {
+        targetSources.push(...configuredWithSubs);
+      } else if (configuredSources.value.length > 0) {
+        targetSources.push(configuredSources.value[0]!.source);
+      } else if (sources.value.length > 0) {
+        targetSources.push(sources.value[0]!.source);
+      } else {
+        targetSources.push('ecytt');
+      }
+    }
+
+    const syncPayload = {
+      ...(options.creatorId !== undefined ? { creatorId: options.creatorId } : {}),
+      ...(options.subscriptionId !== undefined ? { subscriptionId: options.subscriptionId } : {}),
+      ...(options.force !== undefined ? { force: options.force } : {})
+    };
+
+    if (targetSources.length === 1) {
+      const result = await triggerUpstreamSync(targetSources[0]!, syncPayload);
+      notice.value =
+        `检查完成：更新 ${result.updatedCount} 篇、无变化 ${result.unchangedCount} 篇` +
+        (result.circuitOpenCount > 0 ? `、熔断保护 ${result.circuitOpenCount} 篇` : '') +
+        (result.errorCount > 0 ? `、失败 ${result.errorCount} 篇` : '') +
+        (result.incrementalTruncated
+          ? '（增量变更超单次页数上限，游标未前推，请执行全量检查以防漏检）'
+          : result.isComplete === false
+            ? result.isTargeted
+              ? '（本次定向刷新未能完整返回目标订阅正文，请稍后重试）'
+              : '（本次同步未完整返回全部订阅正文，游标未前推）'
+            : '') +
+        '。';
+    } else {
+      let totalUpdated = 0;
+      let totalUnchanged = 0;
+      let totalCircuitOpen = 0;
+      let totalError = 0;
+      const incompleteSources: string[] = [];
+      const failedSourceErrors: string[] = [];
+      for (const src of targetSources) {
+        try {
+          const result = await triggerUpstreamSync(src, syncPayload);
+          totalUpdated += result.updatedCount;
+          totalUnchanged += result.unchangedCount;
+          totalCircuitOpen += result.circuitOpenCount;
+          totalError += result.errorCount;
+          if (result.incrementalTruncated || result.isComplete === false) {
+            incompleteSources.push(src);
+          }
+        } catch (cause) {
+          failedSourceErrors.push(`${src}：${cause instanceof Error ? cause.message : '同步失败'}`);
+        }
+      }
+      notice.value =
+        `多站检查完成（${targetSources.length} 个站点）：更新 ${totalUpdated} 篇、无变化 ${totalUnchanged} 篇` +
+        (totalCircuitOpen > 0 ? `、熔断保护 ${totalCircuitOpen} 篇` : '') +
+        (totalError > 0 ? `、失败 ${totalError} 篇` : '') +
+        (incompleteSources.length > 0 ? `（${incompleteSources.join(' / ')} 未完整同步，游标未前推）` : '') +
+        '。';
+      if (failedSourceErrors.length > 0) {
+        error.value = `部分站点检查失败：${failedSourceErrors.join('；')}`;
+      }
+    }
     await loadAll();
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
@@ -1058,18 +1385,32 @@ function formatAmbiguousSkipNote(
   return `，已拦截同编号冲突 ${count} 条${sampleText}并保留勾选`;
 }
 
-async function enqueueSelectedToStaging(entryIds: number[], explicitSource?: string) {
+function isPeerDuplicateError(cause: unknown): boolean {
+  if (cause && typeof cause === 'object' && 'code' in cause && (cause as { code?: unknown }).code === 'PEER_SOURCE_ALREADY_IN_FLIGHT') {
+    return true;
+  }
+  return cause instanceof Error && cause.message.includes('已在其他上游源');
+}
+
+async function enqueueSelectedToStaging(
+  entryIds: number[],
+  explicitSource?: string | null,
+  options: { allowPeerDuplicate?: boolean } = {}
+) {
   if (entryIds.length === 0) return;
-  const resolvedSource = explicitSource ?? reconciliation.value?.source;
+  // Critical mixed-source cart fix: explicitSource === null means multi-source cart -> OMIT `source`!
+  const resolvedSource = explicitSource === null ? undefined : (explicitSource ?? reconciliation.value?.source);
   loading.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
+  pendingPeerDuplicateRetry.value = null;
   try {
     const res = await createOrAppendUpstreamStagingBatch({
       ...(targetStagingBatchId.value ? { batchId: targetStagingBatchId.value } : {}),
       entryIds,
-      ...(resolvedSource ? { source: resolvedSource } : {})
+      ...(resolvedSource ? { source: resolvedSource } : {}),
+      ...(options.allowPeerDuplicate ? { allowPeerDuplicate: true } : {})
     });
     // Keep entries that were skipped due to same-order/same-filename collision selected in cart so the user sees them.
     const skippedAmbiguous = res.skippedAmbiguousTargets ?? [];
@@ -1081,6 +1422,9 @@ async function enqueueSelectedToStaging(entryIds: number[], explicitSource?: str
     notice.value =
       `已将 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
       (res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : '') +
+      (res.skippedPeerInFlightCount && res.skippedPeerInFlightCount > 0
+        ? `，自动跳过他站已在途 ${res.skippedPeerInFlightCount} 条`
+        : '') +
       (res.skippedIneligibleCount && res.skippedIneligibleCount > 0
         ? `，跳过已忽略/已核销 ${res.skippedIneligibleCount} 条`
         : '') +
@@ -1090,23 +1434,28 @@ async function enqueueSelectedToStaging(entryIds: number[], explicitSource?: str
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '加入转存批次失败';
+    if (!options.allowPeerDuplicate && isPeerDuplicateError(cause)) {
+      pendingPeerDuplicateRetry.value = { kind: 'entries', entryIds: [...entryIds], explicitSource };
+    }
   } finally {
     loading.value = false;
   }
 }
 
-async function enqueueCartToStaging() {
+async function enqueueCartToStaging(options: { allowPeerDuplicate?: boolean } = {}) {
   const items = cartItems.value;
   if (items.length === 0) return;
   const uniqueSources = new Set(items.map((item) => item.source));
-  const singleSource = uniqueSources.size === 1 ? [...uniqueSources][0] : undefined;
+  // Pass `null` when mixed-source so enqueueSelectedToStaging NEVER injects reconciliation.value?.source!
+  const singleSource = uniqueSources.size === 1 ? [...uniqueSources][0]! : null;
   await enqueueSelectedToStaging(
     items.map((item) => item.entryId),
-    singleSource
+    singleSource,
+    options
   );
 }
 
-async function enqueueWholeCreatorToStaging() {
+async function enqueueWholeCreatorToStaging(options: { allowPeerDuplicate?: boolean } = {}) {
   if (!reconciliation.value) return;
   const targetCreatorId = reconciliation.value.creatorId;
   const targetSource = reconciliation.value.source;
@@ -1116,11 +1465,13 @@ async function enqueueWholeCreatorToStaging() {
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
+  pendingPeerDuplicateRetry.value = null;
   try {
     const res = await createOrAppendUpstreamStagingBatch({
       ...(targetStagingBatchId.value ? { batchId: targetStagingBatchId.value } : {}),
       subscriptionIds: [targetSubscriptionId],
-      source: targetSource
+      source: targetSource,
+      ...(options.allowPeerDuplicate ? { allowPeerDuplicate: true } : {})
     });
     // Clear this creator's successfully enqueued entries from cart while retaining ambiguous collisions
     const ambiguousIds = new Set((res.skippedAmbiguousTargets ?? []).map((item) => item.entryId));
@@ -1137,14 +1488,37 @@ async function enqueueWholeCreatorToStaging() {
     notice.value =
       `已将 ${targetCreatorName} 的 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
       (res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : '') +
+      (res.skippedPeerInFlightCount && res.skippedPeerInFlightCount > 0
+        ? `，自动跳过他站已在途 ${res.skippedPeerInFlightCount} 条`
+        : '') +
       formatAmbiguousSkipNote(res.skippedAmbiguousTargetCount, res.skippedAmbiguousTargets) +
       '）。';
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '整位博主加入转存批次失败';
+    if (!options.allowPeerDuplicate && isPeerDuplicateError(cause)) {
+      pendingPeerDuplicateRetry.value = {
+        kind: 'whole_creator',
+        creatorId: targetCreatorId,
+        source: targetSource,
+        subscriptionId: targetSubscriptionId,
+        creatorName: targetCreatorName
+      };
+    }
   } finally {
     loading.value = false;
+  }
+}
+
+async function retryPendingPeerDuplicateOverride() {
+  const retry = pendingPeerDuplicateRetry.value;
+  if (!retry) return;
+  pendingPeerDuplicateRetry.value = null;
+  if (retry.kind === 'entries') {
+    await enqueueSelectedToStaging(retry.entryIds, retry.explicitSource, { allowPeerDuplicate: true });
+  } else {
+    await enqueueWholeCreatorToStaging({ allowPeerDuplicate: true });
   }
 }
 
@@ -1172,7 +1546,7 @@ async function ignoreEntryFromFeed(payload: { creatorId: number; source: string;
 async function submitCoverageInChunks(
   creatorId: number,
   items: Array<{ entryId: number; localWorkId: number }>,
-  options: { prefix: string; reason?: string; skipRefreshOnError?: boolean }
+  options: { source: string; subscriptionId?: number; prefix: string; reason?: string; skipRefreshOnError?: boolean }
 ) {
   const duplicateLocalIds = findDuplicateLocalWorkIds(items);
   if (duplicateLocalIds.length > 0) {
@@ -1195,7 +1569,8 @@ async function submitCoverageInChunks(
           ? crypto.randomUUID()
           : `${options.prefix}-${Date.now()}-${batchIndex}`;
       const receipt = await confirmLegacyLocalCoverage(creatorId, {
-        source: selectedSource.value,
+        source: options.source,
+        ...(options.subscriptionId !== undefined ? { subscriptionId: options.subscriptionId } : {}),
         requestKey,
         ...(options.reason ? { reason: options.reason } : {}),
         items: chunk
@@ -1230,15 +1605,35 @@ async function openGlobalBacklogModal() {
   showMaintenanceMenu.value = false;
   clearFeedbackMessages();
   backlogProgressText.value = '';
+  const nextSource =
+    activeSourceFilterParam.value ??
+    reconciliation.value?.source ??
+    backlogEligibleSources.value[0]?.source ??
+    sources.value[0]?.source ??
+    'ecytt';
+  if (backlogSource.value !== nextSource) {
+    backlogSource.value = nextSource;
+    backlogPreview.value = null;
+  }
   showGlobalBacklog.value = true;
   await loadGlobalBacklogPreview();
 }
 
+async function changeBacklogSource(nextSource: string) {
+  if (!nextSource || backlogSource.value === nextSource) return;
+  backlogSource.value = nextSource;
+  backlogPreview.value = null;
+  backlogProgressText.value = '';
+  await loadGlobalBacklogPreview();
+}
+
 async function loadGlobalBacklogPreview() {
+  const targetSource = backlogSource.value || preferredModalSource.value || 'ecytt';
+  backlogSource.value = targetSource;
   backlogLoading.value = true;
   error.value = '';
   try {
-    backlogPreview.value = await fetchUpstreamBacklogPreview(selectedSource.value);
+    backlogPreview.value = await fetchUpstreamBacklogPreview(targetSource);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '加载全库旧账预览失败';
   } finally {
@@ -1248,6 +1643,7 @@ async function loadGlobalBacklogPreview() {
 
 async function executeGlobalHwmCleanup(creators: BacklogPreviewHwmCreator[]) {
   if (!creators.length) return;
+  const targetSource = backlogPreview.value?.source || backlogSource.value || 'ecytt';
   backlogWorking.value = true;
   backlogProgressText.value = '';
   error.value = '';
@@ -1260,11 +1656,11 @@ async function executeGlobalHwmCleanup(creators: BacklogPreviewHwmCreator[]) {
         maxOrderByCreatorId[String(c.creatorId)] = c.reliableHighWaterMark;
       }
     }
-    const res = await ignoreUpstreamHistoricalBacklog(selectedSource.value, {
+    const res = await ignoreUpstreamHistoricalBacklog(targetSource, {
       creatorIds: creators.map((c) => c.creatorId),
       maxOrderByCreatorId
     });
-    notice.value = `历史旧账清理完成：已忽略 ${res.affectedCreators} 位博主的 ${res.ignoredCount} 条历史旧账，保留 ${res.preservedNewCount} 条真新更（可随时一键撤销）。`;
+    notice.value = `历史旧账清理完成（${targetSource}）：已忽略 ${res.affectedCreators} 位博主的 ${res.ignoredCount} 条历史旧账，保留 ${res.preservedNewCount} 条真新更（可随时一键撤销）。`;
     await loadAll();
     await loadGlobalBacklogPreview();
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
@@ -1276,14 +1672,15 @@ async function executeGlobalHwmCleanup(creators: BacklogPreviewHwmCreator[]) {
 }
 
 async function executeGlobalHwmRestore() {
+  const targetSource = backlogPreview.value?.source || backlogSource.value || 'ecytt';
   backlogWorking.value = true;
   backlogProgressText.value = '';
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
   try {
-    const res = await restoreUpstreamHistoricalBacklog(selectedSource.value, {});
-    notice.value = `已撤销 ${res.affectedCreators} 位博主的 ${res.restoredCount} 条历史旧账清理记录（手工忽略条目保持不变）。`;
+    const res = await restoreUpstreamHistoricalBacklog(targetSource, {});
+    notice.value = `已撤销 ${res.affectedCreators} 位博主的 ${res.restoredCount} 条历史旧账清理记录（${targetSource}，手工忽略条目保持不变）。`;
     await loadAll();
     await loadGlobalBacklogPreview();
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
@@ -1296,6 +1693,7 @@ async function executeGlobalHwmRestore() {
 
 async function executeGlobalTier0Confirm(creators: BacklogPreviewTier0Creator[]) {
   if (!creators.length) return;
+  const targetSource = backlogPreview.value?.source || backlogSource.value || 'ecytt';
   backlogWorking.value = true;
   error.value = '';
   notice.value = '';
@@ -1311,6 +1709,7 @@ async function executeGlobalTier0Confirm(creators: BacklogPreviewTier0Creator[])
     for (const creator of creators) {
       try {
         const receipt = await submitCoverageInChunks(creator.creatorId, creator.items, {
+          source: targetSource,
           prefix: `global-tier0-${creator.creatorId}`,
           skipRefreshOnError: true
         });
@@ -1333,7 +1732,7 @@ async function executeGlobalTier0Confirm(creators: BacklogPreviewTier0Creator[])
     }
 
     notice.value =
-      `全库精确核销完成：已完成 ${completedCreators} / ${totalCreators} 位博主，累计签认 ${totalConfirmed} 条` +
+      `全库精确核销完成（${targetSource}）：已完成 ${completedCreators} / ${totalCreators} 位博主，累计签认 ${totalConfirmed} 条` +
       (totalCoMigrated > 0 ? `，并同步协同迁移 ${totalCoMigrated} 条既有来源旧覆盖（零回退）` : '') +
       '。';
     await loadAll();
@@ -1346,6 +1745,7 @@ async function executeGlobalTier0Confirm(creators: BacklogPreviewTier0Creator[])
 
 async function executeGlobalManualConfirm(groups: SelectedGlobalManualGroup[]) {
   if (!groups.length) return;
+  const targetSource = backlogPreview.value?.source || backlogSource.value || 'ecytt';
   backlogWorking.value = true;
   error.value = '';
   notice.value = '';
@@ -1362,6 +1762,7 @@ async function executeGlobalManualConfirm(groups: SelectedGlobalManualGroup[]) {
       try {
         const items = group.entries.map((e) => ({ entryId: e.entryId, localWorkId: e.localWorkId }));
         const receipt = await submitCoverageInChunks(group.creatorId, items, {
+          source: targetSource,
           prefix: `global-manual-${group.creatorId}`,
           reason: '用户在追更雷达全库双吻合核对中批量确认本地作品归属',
           skipRefreshOnError: true
@@ -1385,7 +1786,7 @@ async function executeGlobalManualConfirm(groups: SelectedGlobalManualGroup[]) {
     }
 
     notice.value =
-      `全库双吻合人工核对确认完成：已完成 ${completedCreators} / ${totalCreators} 位博主，累计签认 ${totalConfirmed} 条` +
+      `全库双吻合人工核对确认完成（${targetSource}）：已完成 ${completedCreators} / ${totalCreators} 位博主，累计签认 ${totalConfirmed} 条` +
       (totalCoMigrated > 0 ? `，并同步协同迁移 ${totalCoMigrated} 条既有来源旧覆盖（零回退）` : '') +
       '。';
     await loadAll();
@@ -1398,12 +1799,16 @@ async function executeGlobalManualConfirm(groups: SelectedGlobalManualGroup[]) {
 
 async function confirmAllLegacyOwned(confirmableItems: Array<{ entryId: number; localWorkId: number }>) {
   if (!reconciliation.value || !confirmableItems.length) return;
+  const rec = reconciliation.value;
+  const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   confirming.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
   try {
-    const receipt = await submitCoverageInChunks(reconciliation.value.creatorId, confirmableItems, {
+    const receipt = await submitCoverageInChunks(rec.creatorId, confirmableItems, {
+      source: rec.source,
+      subscriptionId: passSubId,
       prefix: 'legacy'
     });
     if (!receipt) return;
@@ -1426,12 +1831,16 @@ async function confirmAllLegacyOwned(confirmableItems: Array<{ entryId: number; 
 
 async function confirmManualSelectedBatch(manualItems: Array<{ entryId: number; localWorkId: number }>) {
   if (!reconciliation.value || !manualItems.length) return;
+  const rec = reconciliation.value;
+  const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   confirming.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
   try {
-    const receipt = await submitCoverageInChunks(reconciliation.value.creatorId, manualItems, {
+    const receipt = await submitCoverageInChunks(rec.creatorId, manualItems, {
+      source: rec.source,
+      subscriptionId: passSubId,
       prefix: 'manual-batch',
       reason: '用户在追更雷达人工核对后批量确认唯一候选本地作品归属'
     });
@@ -1459,13 +1868,16 @@ async function assignSingleCandidate(
   expectedDeclarationFingerprint?: string
 ) {
   if (!reconciliation.value) return;
+  const rec = reconciliation.value;
+  const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   confirming.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
   try {
-    const receipt = await confirmLegacyLocalCoverage(reconciliation.value.creatorId, {
-      source: selectedSource.value,
+    const receipt = await confirmLegacyLocalCoverage(rec.creatorId, {
+      source: rec.source,
+      ...(passSubId !== undefined ? { subscriptionId: passSubId } : {}),
       requestKey:
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
           ? crypto.randomUUID()
@@ -1498,13 +1910,16 @@ async function assignSingleCandidate(
 
 async function ignoreSingleEntry(entryId: number) {
   if (!reconciliation.value) return;
+  const rec = reconciliation.value;
+  const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   loading.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
   try {
-    const res = await ignoreUpstreamEntries(reconciliation.value.creatorId, {
-      source: selectedSource.value,
+    const res = await ignoreUpstreamEntries(rec.creatorId, {
+      source: rec.source,
+      ...(passSubId !== undefined ? { subscriptionId: passSubId } : {}),
       entryIds: [entryId]
     });
     removeEntryIdsFromCart([entryId]);
@@ -1520,13 +1935,16 @@ async function ignoreSingleEntry(entryId: number) {
 
 async function ignoreBeforeOrderCutoff(cutoffOrder: number) {
   if (!reconciliation.value || cutoffOrder <= 0) return;
+  const rec = reconciliation.value;
+  const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   loading.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
   try {
-    const res = await ignoreUpstreamEntries(reconciliation.value.creatorId, {
-      source: selectedSource.value,
+    const res = await ignoreUpstreamEntries(rec.creatorId, {
+      source: rec.source,
+      ...(passSubId !== undefined ? { subscriptionId: passSubId } : {}),
       ignoreBeforeOrder: cutoffOrder
     });
     notice.value = `已忽略 NO.${cutoffOrder} 及更早的 ${res.ignoredCount} 条历史旧账，保留更新条目（可在「已忽略」或清理历史旧账中一键撤销）。`;
@@ -1541,13 +1959,16 @@ async function ignoreBeforeOrderCutoff(cutoffOrder: number) {
 
 async function ignoreAllCurrentMissing() {
   if (!reconciliation.value) return;
+  const rec = reconciliation.value;
+  const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   loading.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
   try {
-    const res = await ignoreUpstreamEntries(reconciliation.value.creatorId, {
-      source: selectedSource.value,
+    const res = await ignoreUpstreamEntries(rec.creatorId, {
+      source: rec.source,
+      ...(passSubId !== undefined ? { subscriptionId: passSubId } : {}),
       ignoreAllCurrentNetMissing: true
     });
     confirmingIgnoreAllMissing.value = false;
@@ -1563,13 +1984,16 @@ async function ignoreAllCurrentMissing() {
 
 async function unignoreSingleEntry(entryId: number) {
   if (!reconciliation.value) return;
+  const rec = reconciliation.value;
+  const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   loading.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
   try {
-    const res = await unignoreUpstreamEntries(reconciliation.value.creatorId, {
-      source: selectedSource.value,
+    const res = await unignoreUpstreamEntries(rec.creatorId, {
+      source: rec.source,
+      ...(passSubId !== undefined ? { subscriptionId: passSubId } : {}),
       entryIds: [entryId]
     });
     notice.value = `已恢复追踪 ${res.restoredCount} 条条目。`;
@@ -1584,13 +2008,16 @@ async function unignoreSingleEntry(entryId: number) {
 
 async function unignoreAllEntries() {
   if (!reconciliation.value) return;
+  const rec = reconciliation.value;
+  const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   loading.value = true;
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
   try {
-    const res = await unignoreUpstreamEntries(reconciliation.value.creatorId, {
-      source: selectedSource.value,
+    const res = await unignoreUpstreamEntries(rec.creatorId, {
+      source: rec.source,
+      ...(passSubId !== undefined ? { subscriptionId: passSubId } : {}),
       unignoreAll: true
     });
     notice.value = `已全部恢复追踪 ${res.restoredCount} 条条目。`;
