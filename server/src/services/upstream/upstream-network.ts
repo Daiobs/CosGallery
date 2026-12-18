@@ -18,6 +18,7 @@ export class UpstreamNetworkError extends Error {
       | 'SSRF_BLOCKED'
       | 'REDIRECT_LIMIT'
       | 'RESPONSE_TOO_LARGE'
+      | 'CATEGORY_NOT_FOUND'
       | 'HTTP_ERROR'
       | 'NETWORK_ERROR'
       | 'SHUTTING_DOWN',

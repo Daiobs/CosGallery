@@ -38,6 +38,7 @@ export interface WpPostListItem {
 
 const INDEX_PAGE_SIZE = 100;
 const MAX_INDEX_PAGES = 10;
+const MAX_CATEGORY_PAGES = 5;
 const INCLUDE_BATCH_SIZE = 20;
 const MAX_MODIFIED_PAGES = 5;
 
@@ -129,30 +130,70 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
   }
 
   async fetchIndex(ctx: UpstreamAdapterExecutionContext): Promise<UpstreamFetchIndexResult> {
-    const slugs = ctx.config.categorySlugs.length ? ctx.config.categorySlugs : [...this.defaultCategorySlugs];
+    const configuredSlugs = [...new Set(ctx.config.categorySlugs.map((s) => s.trim().toLowerCase()).filter(Boolean))];
+    const requestedSlugs =
+      configuredSlugs.length > 0
+        ? configuredSlugs
+        : [...new Set(this.defaultCategorySlugs.map((s) => s.trim().toLowerCase()).filter(Boolean))];
+    const requestedSlugSet = new Set(requestedSlugs);
     const excludedCatSet = new Set(ctx.config.excludedCategoryIds);
 
     const { result, domain } = await executeWithMirrorFailover(
       ctx.config.mirrorDomains,
       ctx.config.activeDomain,
       async (candidateDomain) => {
-        let matchedCatIds: number[] = [];
+        const matchedCatIdSet = new Set<number>();
+        const matchedSlugSet = new Set<string>();
         let pagesFetched = 0;
 
-        if (slugs.length > 0) {
-          const catRes = await this.fetchWpJson<WpCategoryItem>(
-            ctx,
-            candidateDomain,
-            '/wp-json/wp/v2/categories?per_page=100&_fields=id,slug,count',
-            512 * 1024,
-            'categories'
-          );
-          pagesFetched += 1;
-          matchedCatIds = catRes.items
-            .filter((c) => slugs.includes(c.slug) && !excludedCatSet.has(c.id))
-            .map((c) => c.id);
+        if (requestedSlugs.length > 0) {
+          for (let catPage = 1; catPage <= MAX_CATEGORY_PAGES; catPage += 1) {
+            const pageSuffix = catPage === 1 ? '' : `&page=${catPage}`;
+            let catRes: { items: WpCategoryItem[]; totalPages: number | null };
+            try {
+              catRes = await this.fetchWpJson<WpCategoryItem>(
+                ctx,
+                candidateDomain,
+                `/wp-json/wp/v2/categories?per_page=100${pageSuffix}&_fields=id,slug,count`,
+                512 * 1024,
+                catPage === 1 ? 'categories' : `categories-page-${catPage}`
+              );
+            } catch (error) {
+              if (catPage > 1 && this.isWpInvalidPageError(error)) {
+                break;
+              }
+              throw error;
+            }
+            pagesFetched += 1;
+            for (const c of catRes.items) {
+              if (!Number.isSafeInteger(c.id) || c.id <= 0) continue;
+              const slugLower = String(c.slug ?? '').trim().toLowerCase();
+              if (slugLower && requestedSlugSet.has(slugLower) && !excludedCatSet.has(c.id)) {
+                matchedCatIdSet.add(c.id);
+                matchedSlugSet.add(slugLower);
+              }
+            }
+            if (
+              matchedSlugSet.size >= requestedSlugSet.size ||
+              catRes.items.length === 0 ||
+              (catRes.totalPages !== null ? catPage >= catRes.totalPages : catRes.items.length < 100)
+            ) {
+              break;
+            }
+          }
+
+          // Fail closed when category slugs were configured/required but NONE matched on the remote site:
+          // never fall back to fetching unfiltered site-wide posts (e.g. 5,800+ single-set posts).
+          if (matchedCatIdSet.size === 0) {
+            throw new UpstreamNetworkError(
+              `上游站点未匹配到任何已配置分类（${requestedSlugs.join(', ')}），已中止拉取全站文章，请检查分类 Slug 设置。`,
+              'CATEGORY_NOT_FOUND',
+              422
+            );
+          }
         }
 
+        const matchedCatIds = [...matchedCatIdSet].sort((a, b) => a - b);
         const deduped = new Map<number, UpstreamIndexPost>();
         const catQuery = matchedCatIds.length ? `&categories=${matchedCatIds.join(',')}` : '';
 
