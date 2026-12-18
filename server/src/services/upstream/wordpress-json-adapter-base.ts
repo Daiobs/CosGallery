@@ -130,8 +130,11 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
   }
 
   async fetchIndex(ctx: UpstreamAdapterExecutionContext): Promise<UpstreamFetchIndexResult> {
-    const rawSlugs = ctx.config.categorySlugs.length ? ctx.config.categorySlugs : [...this.defaultCategorySlugs];
-    const requestedSlugs = [...new Set(rawSlugs.map((s) => s.trim().toLowerCase()).filter(Boolean))];
+    const configuredSlugs = [...new Set(ctx.config.categorySlugs.map((s) => s.trim().toLowerCase()).filter(Boolean))];
+    const requestedSlugs =
+      configuredSlugs.length > 0
+        ? configuredSlugs
+        : [...new Set(this.defaultCategorySlugs.map((s) => s.trim().toLowerCase()).filter(Boolean))];
     const requestedSlugSet = new Set(requestedSlugs);
     const excludedCatSet = new Set(ctx.config.excludedCategoryIds);
 
@@ -163,6 +166,7 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
             }
             pagesFetched += 1;
             for (const c of catRes.items) {
+              if (!Number.isSafeInteger(c.id) || c.id <= 0) continue;
               const slugLower = String(c.slug ?? '').trim().toLowerCase();
               if (slugLower && requestedSlugSet.has(slugLower) && !excludedCatSet.has(c.id)) {
                 matchedCatIdSet.add(c.id);

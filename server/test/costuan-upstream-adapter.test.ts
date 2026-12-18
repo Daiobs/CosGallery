@@ -286,6 +286,204 @@ describe('Phase 3B: Costuan B2 directory parser & title parser (pure unit matrix
       declaredWorkCount: 35
     });
   });
+
+  it('Round 2 [P0-1, P1-6, P3-3]: guarantees linear O(N) title parsing (ReDoS-proof), respects COS word boundary, strips modifiers & region/count leading tags', () => {
+    // P0-1: adversarial repeated modifier patterns MUST finish in linear time (< 50ms)
+    const adversarialNoHeji = `${'写真图片'.repeat(40)}X`;
+    const adversarialWithHeji = `${'写真图片'.repeat(40)}合集`;
+    const adversarialOverlap = `${'微密私房福利写真图片包'.repeat(30)}X`;
+    const startMs = performance.now();
+    parseCostuanCollectionTitle(adversarialNoHeji);
+    parseCostuanCollectionTitle(adversarialWithHeji);
+    parseCostuanCollectionTitle(adversarialOverlap);
+    const elapsedMs = performance.now() - startMs;
+    expect(elapsedMs).toBeLessThan(50);
+
+    // P1-6: English/Pinyin creator names ending in "cos" MUST NOT be truncated; site modifiers MUST NOT leak
+    expect(parseCostuanCollectionTitle('Marcos 写真图片包合集 [50套][持续更新]').primaryName).toBe('Marcos');
+    expect(parseCostuanCollectionTitle('Nicos 写真合集 [20套]').primaryName).toBe('Nicos');
+    expect(parseCostuanCollectionTitle('Tacos COSPLAY写真合集 [15套]').primaryName).toBe('Tacos');
+    expect(parseCostuanCollectionTitle('Micos 写真图片包合集[10套][Cosplay][持续更新]').primaryName).toBe('Micos');
+    expect(parseCostuanCollectionTitle('SynthAlpha 微博 COSPLAY写真图片包合集 [50套][持续更新]').primaryName).toBe('SynthAlpha');
+    expect(parseCostuanCollectionTitle('SynthBeta 韩国美女 COSPLAY写真图片包合集 [80套]').primaryName).toBe('SynthBeta');
+    expect(parseCostuanCollectionTitle('SynthEps 美女写真图片包合集[80套][Cosplay][持续更新]').primaryName).toBe('SynthEps');
+    expect(parseCostuanCollectionTitle('SynthZeta 写真 [30套][合集]').primaryName).toBe('SynthZeta');
+
+    // P3-3: region / newcomer / count leading bracket tags stripped cleanly
+    expect(parseCostuanCollectionTitle('[韩国]【189套】[新人] SynthRegion 合集').primaryName).toBe('SynthRegion');
+    expect(parseCostuanCollectionTitle('[日本][欧美] SynthWorld 写真合集 [40套]').primaryName).toBe('SynthWorld');
+  });
+
+  it('Round 2 [P1-1, P1-2, P1-3, P1-4, P1-5, P1-7]: covers bare ranges with media, bracketed date prefixes, verb-led updates, creator-stripped numbering, NO-dash numeric titles, and rear-numbered works', () => {
+    // P1-1: bare numeric ranges (with media, reversed, or prefixed) NEVER downgrade to right endpoint (ord:10 / ord:2023)
+    const bareRangeHtml = `
+      <h2>资源目录</h2>
+      <p>001-010 早期合集包 [320P-1.2GB]</p>
+      <p>050-010 倒序合集 [100P]</p>
+      <p>早期作品 001-010 汇总</p>
+      <p>2021-2023 历年精选 [100P]</p>
+      <p>2025-12 圣诞私房 [40P]</p>
+    `;
+    const parsedBareRanges = parseCostuanCollectionHtml(bareRangeHtml);
+    expect(parsedBareRanges.rangeLinesSkipped).toBe(2);
+    expect(parsedBareRanges.unparsedLines).toEqual(['050-010 倒序合集 [100P]']);
+    expect(parsedBareRanges.entries.map((e) => ({ order: e.sourceOrder, title: e.cleanTitle }))).toEqual([
+      { order: null, title: '2021-2023 历年精选' },
+      { order: null, title: '2025-12 圣诞私房' }
+    ]);
+
+    // P1-2: bracketed update-date prefixes immediately before non-NO/VOL text preserve order & contentHash stability
+    const bracketDateHtml = `
+      <h2>资源目录</h2>
+      <p>【2026.01.02更新】SynthCreator81 NO.050 甘雨 [40P-150MB]</p>
+      <p>【2026.01.02更新】051 校园双马尾 [32P-110MB]</p>
+      <p>[2026-01-02更新]圣诞私房 [40P]</p>
+    `;
+    const parsedBracketDate = parseCostuanCollectionHtml(bracketDateHtml, { creatorNames: ['SynthCreator81'] });
+    expect(parsedBracketDate.unparsedLines).toEqual([]);
+    expect(parsedBracketDate.lastUpdateNote).toBe('【2026.01.02更新】');
+    expect(parsedBracketDate.entries.map((e) => ({ order: e.sourceOrder, title: e.cleanTitle }))).toEqual([
+      { order: 50, title: '甘雨' },
+      { order: 51, title: '校园双马尾' },
+      { order: null, title: '圣诞私房' }
+    ]);
+    const parsedWithoutBracketDate = parseCostuanCollectionHtml(
+      `<h2>资源目录</h2><p>SynthCreator81 NO.050 甘雨 [40P-150MB]</p>`,
+      { creatorNames: ['SynthCreator81'] }
+    );
+    expect(parsedBracketDate.entries[0]!.contentHash).toBe(parsedWithoutBracketDate.entries[0]!.contentHash);
+
+    // P1-3: verb-led date updates with numbered works (no media tail) MUST NOT be swallowed; pure announcements stay skipped
+    const verbUpdateHtml = `
+      <h2>资源目录</h2>
+      <p>2026.01.02更新：共更新3套</p>
+      <p>2026.01.02更新：更新至NO.050</p>
+      <p>2026.01.02更新：补档 NO.042 紫阳花</p>
+      <p>2026.01.02更新：新增 NO.050 原神 甘雨</p>
+      <p>2026.01.02更新：更新至NO.051 甘雨</p>
+    `;
+    const parsedVerbUpdate = parseCostuanCollectionHtml(verbUpdateHtml);
+    expect(parsedVerbUpdate.unparsedLines).toEqual([]);
+    expect(parsedVerbUpdate.entries.map((e) => ({ order: e.sourceOrder, title: e.cleanTitle }))).toEqual([
+      { order: 42, title: '紫阳花' },
+      { order: 50, title: '原神 甘雨' },
+      { order: 51, title: '甘雨' }
+    ]);
+    const parsedDirectNo42 = parseCostuanCollectionHtml(`<h2>资源目录</h2><p>NO.042 紫阳花</p>`);
+    expect(parsedVerbUpdate.entries[0]!.contentHash).toBe(parsedDirectNo42.entries[0]!.contentHash);
+
+    // P1-4: creator stripping before range/numbering + reject mid-title franchise numbers & bare years
+    const creatorDigitParsed = parseCostuanCollectionHtml(
+      `<h2>资源目录</h2><p>007SynthFairy 圣诞私房 [30P]</p>`,
+      { creatorNames: ['007SynthFairy'] }
+    );
+    expect(creatorDigitParsed.entries).toHaveLength(1);
+    expect(creatorDigitParsed.entries[0]).toMatchObject({ sourceOrder: null, cleanTitle: '圣诞私房' });
+
+    const symbolCreatorParsed = parseCostuanCollectionHtml(
+      `<h2>资源目录</h2><p>@Synth 042 [ARTGRAVIA] Vol.150-151 [44P]</p>`,
+      { creatorNames: ['@Synth'] }
+    );
+    expect(symbolCreatorParsed.rangeLinesSkipped).toBe(0);
+    expect(symbolCreatorParsed.entries).toHaveLength(1);
+    expect(symbolCreatorParsed.entries[0]).toMatchObject({
+      sourceOrder: 42,
+      cleanTitle: '[ARTGRAVIA] Vol.150-151'
+    });
+
+    const franchiseYearParsed = parseCostuanCollectionHtml(`
+      <h2>资源目录</h2>
+      <p>赛博朋克 2077 露西 [50P-200MB]</p>
+      <p>少女前线 416 女仆 [30P]</p>
+      <p>NO.416 真实编号四一六 [28P]</p>
+      <p>2025 圣诞特别篇 [40P]</p>
+    `);
+    expect(franchiseYearParsed.collisionOrders).toEqual([]);
+    expect(franchiseYearParsed.entries.map((e) => ({ order: e.sourceOrder, key: e.entryKey, title: e.cleanTitle }))).toEqual([
+      { order: null, key: expect.stringMatching(/^unnum:/), title: '赛博朋克 2077 露西' },
+      { order: null, key: expect.stringMatching(/^unnum:/), title: '少女前线 416 女仆' },
+      { order: 416, key: 'ord:416', title: '真实编号四一六' },
+      { order: null, key: expect.stringMatching(/^unnum:/), title: '2025 圣诞特别篇' }
+    ]);
+
+    // P1-5: NO.xxx - <digit-led character/year/age/spaced-dash title> preserved as valid single-set works
+    const dashNumericTitles = parseCostuanCollectionHtml(`
+      <h2>资源目录</h2>
+      <p>NO.001 - 2B女仆 [30P]</p>
+      <p>NO.002 - 2025圣诞 [30P]</p>
+      <p>NO.003 - 18岁生日 [40P]</p>
+      <p>NO.004 - 02 国家队 [40P]</p>
+      <p>NO.010 - 02 国家队 [40P]</p>
+    `);
+    expect(dashNumericTitles.rangeLinesSkipped).toBe(0);
+    expect(dashNumericTitles.unparsedLines).toEqual([]);
+    expect(dashNumericTitles.entries.map((e) => ({ order: e.sourceOrder, title: e.cleanTitle }))).toEqual([
+      { order: 1, title: '2B女仆' },
+      { order: 2, title: '2025圣诞' },
+      { order: 3, title: '18岁生日' },
+      { order: 4, title: '02 国家队' },
+      { order: 10, title: '02 国家队' }
+    ]);
+
+    // P1-7: rear-numbered works preserve preceding title segment
+    const rearNumbered = parseCostuanCollectionHtml(`
+      <h2>资源目录</h2>
+      <p>原神 甘雨 NO.005 [40P-150MB]</p>
+      <p>女仆装 VOL.02 [30P-100MB]</p>
+    `);
+    expect(rearNumbered.entries.map((e) => ({ order: e.sourceOrder, label: e.sourceOrderLabel, title: e.cleanTitle }))).toEqual([
+      { order: 5, label: 'NO.005', title: '原神 甘雨' },
+      { order: 2, label: 'VOL.002', title: '女仆装' }
+    ]);
+  });
+
+  it('Round 2 [P2-1, P2-2, P2-3, P2-4, P3-2]: strips HTML comments/scripts upfront, blocks prose NO.<n> & NO.1st, supports bracketed directory headings, bare dashed numbers, and multi-date lines', () => {
+    // P2-1 + P3-2: commented-out headings / #download-box / <del> and <script> cannot hijack real directory; multi-date picks latest
+    const commentScriptHtml = `
+      <!-- <h2>资源目录</h2> <p>NO.999 注释假条目 [10P]</p> -->
+      <p>历史记录：2025.12.01更新，2026.01.08最新更新</p>
+      <script>const fake = '<h2>资源目录</h2><div id="download-box">';</script>
+      <style>.x::after { content: "<h2>资源目录</h2>"; }</style>
+      <h2>【资源目录】</h2>
+      <!-- <div id="download-box"> -->
+      <!-- <del> -->
+      <p>NO.001 真实条目一 [25P-90MB]</p>
+      <p>01-校园写真 [25P]</p>
+      <p>002-海滩写真 [25P]</p>
+      <p>03 - 森林写真 [25P]</p>
+      <p>NO.1st 纪念写真 [30P]</p>
+      <p>注意：编号 NO.100 之前请到网盘旧目录查找</p>
+      <p>目前更新至 NO.189，后续持续更新</p>
+    `;
+    const parsed = parseCostuanCollectionHtml(commentScriptHtml);
+    expect(parsed.lastUpdateNote).toBe('2026.01.08最新更新');
+    // P2-2: prose sentences containing NO.100 / NO.189 go to unparsedLines; NO.1st stays unnumbered
+    expect(parsed.unparsedLines).toEqual([
+      '注意：编号 NO.100 之前请到网盘旧目录查找',
+      '目前更新至 NO.189，后续持续更新'
+    ]);
+    // P2-4: 01-, 002-, 03 - all keep clean numeric order without leading "- "
+    expect(parsed.entries.map((e) => ({ order: e.sourceOrder, title: e.cleanTitle }))).toEqual([
+      { order: 1, title: '真实条目一' },
+      { order: 1, title: '校园写真' },
+      { order: 2, title: '海滩写真' },
+      { order: 3, title: '森林写真' },
+      { order: null, title: 'NO.1st 纪念写真' }
+    ]);
+
+    // P2-3: bracketed & annotated headings + whitespace in closing tag all scope cleanly
+    for (const heading of [
+      '<h2>[作品目录]</h2>',
+      '<h2>资源目录[持续更新]</h2>',
+      '<h2>资源目录 - 共189套</h2 >'
+    ]) {
+      const scoped = parseCostuanCollectionHtml(
+        `<p>顶部无关长篇介绍文案不应污染目录</p>${heading}<p>NO.001 单套作品 [20P]</p>`
+      );
+      expect(scoped.unparsedLines).toEqual([]);
+      expect(scoped.entries.map((e) => e.sourceOrder)).toEqual([1]);
+    }
+  });
 });
 
 describe('Phase 3B: CostuanUpstreamAdapter network contract, dual-source E2E & cross-module compatibility', () => {
@@ -520,16 +718,42 @@ describe('Phase 3B: CostuanUpstreamAdapter network contract, dual-source E2E & c
     });
     expect(seenUrlsFailover.some((u) => u.startsWith('https://costuan-b2-a.example/wp-json/wp/v2/posts'))).toBe(false);
 
-    // 3. fetchModifiedPosts incremental truncation (>500 modified posts) & Stage A diffing with zero cookies
+    // 3. [P3-1] Whitespace-only categorySlugs fall back to defaults, and non-positive/malformed category IDs are rejected fail-closed
+    const fetchMalformedCatIds: typeof fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify([
+          { id: 0, slug: 'meituheji', count: 10 },
+          { id: -5, slug: 'qzhj', count: 5 },
+          { id: 'bad-id', slug: 'xrhj', count: 3 }
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+      )
+    );
+    await expect(
+      adapter.fetchIndex({
+        config: { ...baseConfig, categorySlugs: ['   ', ''] },
+        fetchImpl: fetchMalformedCatIds,
+        dnsLookupImpl
+      })
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof UpstreamNetworkError &&
+        err.code === 'CATEGORY_NOT_FOUND' &&
+        err.status === 422
+    );
+
+    // 4. [P2-5] fetchModifiedPosts incremental truncation (>500 modified posts) with exact [?&]page=(\d+) matching & zero cookies
+    const requestedModPages: number[] = [];
     const fetchTruncated: typeof fetch = vi.fn(async (input, init) => {
       const url = String(input);
       const headers = new Headers(init?.headers);
       expect(headers.get('cookie')).toBeNull();
-      if (url.includes('_fields=id,modified_gmt') && url.includes('page=')) {
-        const pageMatch = /page=(\d+)/.exec(url);
-        const page = Number(pageMatch?.[1] ?? '1');
+      const pageMatch = /[?&]page=(\d+)/.exec(url);
+      if (url.includes('_fields=id,modified_gmt') && !url.includes('include=') && pageMatch) {
+        const page = Number(pageMatch[1]!);
+        requestedModPages.push(page);
         const rows = Array.from({ length: 100 }, (_, idx) => ({
-          id: page * 1000 + idx,
+          id: page * 10000 + idx,
           modified_gmt: '2026-12-18T03:00:00'
         }));
         return new Response(JSON.stringify(rows), {
@@ -550,6 +774,7 @@ describe('Phase 3B: CostuanUpstreamAdapter network contract, dual-source E2E & c
         subscribedPostModifiedMap: new Map([[5001, '2026-12-17T00:00:00']])
       }
     );
+    expect(requestedModPages).toEqual([1, 2, 3, 4, 5]);
     expect(modRes.incrementalTruncated).toBe(true);
     expect(modRes.isComplete).toBe(false);
     expect(modRes.posts).toEqual([]);

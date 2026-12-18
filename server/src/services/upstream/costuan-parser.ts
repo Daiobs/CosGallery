@@ -36,11 +36,13 @@ export {
 };
 
 /**
- * Matches explicit directory section headings on WordPress B2 theme collection posts
- * (e.g. `<h2>资源目录</h2>`, `<h3>作品目录：</h3>`, `<h2>合集目录</h2>`).
+ * Core directory heading keywords (e.g. "资源目录", "作品目录", "合集目录", "最新目录如下").
  */
-const DIRECTORY_HEADING_RE =
-  /^(?:资源|作品|合集|图集|套图|更新|完整|全部|最新|以下)?目录(?:列表|清单|一览|索引|如下)?(?:\s*[:：]|(?:\s*\([^)]{0,24}\))|(?:\s*（[^）]{0,24}）))*\s*$/u;
+const DIRECTORY_HEADING_CORE_RE =
+  /^(?:资源|作品|合集|图集|套图|更新|完整|全部|最新|以下)?目录(?:列表|清单|一览|索引|如下)?$/u;
+
+const DIRECTORY_HEADING_SUFFIX_TOKEN_RE =
+  /^(?:\s*[:：\-–—]\s*(?:共\s*\d+\s*[套期部集]|持续更新中?|更新至[^\s，,。]{0,20}|20\d{2}[-./年]\d{1,2}[-./月]\d{1,2}日?\s*(?:最新)?(?:更新|新增)?)?|\s*[\[【(（][^\]】)）]{0,28}[\]】)）])/u;
 
 /**
  * Sub-headings inside or after the directory that definitely mark non-directory footer/download sections.
@@ -59,22 +61,36 @@ const B2_SHORTCODE_STOP_RE = /\[\s*(?:b2_file|content_hide|hide)\b/i;
 const B2_SHORTCODE_STRIP_RE = /\[\s*(content_hide|hide)\b[^\]]*\][\s\S]*?\[\s*\/\1\s*\]|\[\s*b2_file\b[^\]]*\]/gi;
 
 /**
- * Inline leading update-date prefix common on Costuan B2 directories:
- * e.g. `2026.01.02更新：博主名 NO.050 标题 [40P]`, `2026-01-02 更新: NO.050 ...`,
- * `2026/1/2新增：VOL.012 ...`, `【2026.01.02更新】NO.050 ...`.
+ * Bracketed leading update-date prefix where the closing bracket itself provides a complete boundary
+ * (e.g. `【2026.01.02更新】白银81 NO.050 ...`, `【2026.01.02更新】051 ...`, `[2026-01-02更新]圣诞私房 [40P]`).
  */
-const LEADING_UPDATE_DATE_PREFIX_RE =
-  /^(?:[\[【(（]\s*)?(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})日?\s*(?:最新)?(?:更新|新增|补档|补充|收录)(?:\s*[\]】)）])?(?:\s*[:：\-–—]\s*|\s+|(?=(?:NO|VOL)[\s._\-]?\d)|$)/iu;
-
-const ANYWHERE_UPDATE_DATE_RE =
-  /(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})日?\s*(?:最新)?(?:更新|新增|补档|补充|收录)[^\n]{0,60}/u;
+const LEADING_BRACKETED_UPDATE_DATE_PREFIX_RE =
+  /^[\[【(（]\s*(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})日?\s*(?:最新)?(?:更新|新增|补档|补充|收录)\s*[\]】)）](?:\s*[:：\-–—]\s*|\s*)/iu;
 
 /**
- * Pure update-announcement remainder after stripping a leading date prefix
- * (only skipped when no valid media tail and no numbered work exists).
+ * Unbracketed leading update-date prefix requiring an explicit separator, whitespace, NO/VOL start, or EOL
+ * (e.g. `2026.01.02更新：博主名 NO.050 ...`, `2026-01-02 更新: VOL.012 ...`, `2026/1/2新增：051 ...`).
+ */
+const LEADING_PLAIN_UPDATE_DATE_PREFIX_RE =
+  /^(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})日?\s*(?:最新)?(?:更新|新增|补档|补充|收录)(?:\s*[:：\-–—]\s*|\s+|(?=(?:NO|VOL)[\s._\-]?\d)|$)/iu;
+
+/**
+ * Leading action verb right after a date prefix directly preceding a numbered work
+ * (e.g. `补档 NO.042 紫阳花`, `新增 NO.050 原神 甘雨`, `更新至NO.050 甘雨`).
+ */
+const LEADING_UPDATE_ACTION_VERB_RE =
+  /^(?:补档|新增|补充|更新至|更新|收录|修复)(?:\s*[:：\-–—]\s*|\s+|(?=(?:NO|VOL)[\s._\-]?\d))/iu;
+
+const ANYWHERE_UPDATE_DATE_SOURCE =
+  '(20\\d{2})[-./年](\\d{1,2})[-./月](\\d{1,2})日?\\s*(?:最新)?(?:更新|新增|补档|补充|收录)';
+
+/**
+ * Pure update-announcement remainder after stripping a leading date prefix.
+ * Tightly anchored (never `.*$` after verbs) so real numbered works like `补档 NO.042 紫阳花`
+ * or `更新至NO.050 甘雨` are NEVER swallowed.
  */
 const PURE_UPDATE_REMAINDER_RE =
-  /^(?:(?:共|本次|今日|最新|已)?(?:更新|新增|补档|补充|收录|上传|整理|同步|补齐)\s*(?:\d+\s*(?:套|期|部|集|个|篇))?|更新至\s*(?:NO\.?\s*\d+|第\s*\d+\s*[期套])?|持续更新中?|失效链接已补档|资源已补档|链接已修复).*$/iu;
+  /^(?:(?:共|本次|今日|最新|已)?(?:更新|新增|补档|补充|收录|上传|整理|同步|补齐)\s*\d+\s*(?:套|期|部|集|个|篇)(?:\s*[，,。！!]?\s*(?:持续更新中?|敬请期待|详见目录|如下))?|更新至\s*(?:(?:NO|VOL)[\s._]*\d{1,4}|第\s*\d{1,4}\s*[期套])(?:\s*[，,。！!]?\s*(?:持续更新中?|共\s*\d+\s*[套期]))?|持续更新中?|失效链接已补档|资源已补档|链接已修复)\s*[。！!~～]*$/iu;
 
 const BOILERPLATE_LINE_RE =
   /^(?:目录|作品目录|资源目录|合集目录|更新日志|持续更新|百度网盘|网盘链接|下载地址|获取地址|解压密码|解压教程|点击展开|点击查看|展开查看|往期合集|历史合集|VIP\s*(?:免费|专属|会员|可下载)?|永久会员|登录后(?:可见|下载|查看)|以下是|以下为|本合集|共计\s*\d+\s*套|已更新至|温馨提示|免责声明|版权声明|相关推荐|猜你喜欢).*$/iu;
@@ -83,6 +99,14 @@ const EXTRA_RANGE_SUMMARY_RE =
   /^(?:.*?\s)?(?:\d{1,5}\s*[-~～—–至]\s*\d{1,5}\s*(?:期|套|部|集)|合集\s*\d+\s*[-~～—–至]\s*\d+\s*(?:期|套))(?:\s|$|[\[【(（])/iu;
 
 const EMBEDDED_VOL_RE = /(?:^|[^A-Za-z0-9])(VOL\.?\s*\d{1,6})(?!\d)/iu;
+
+const EXPLICIT_NO_VOL_TOKEN_RE = /(?:^|[^A-Za-z0-9])(?:NO|VOL)[\s._]*\d/iu;
+
+const UNIT_OR_CALENDAR_SUFFIX_RE =
+  /^\s*(?:(?:PP|MP4|MOV|JPG|PNG|GIF|TB|GB|MB|KB|P|V)(?![A-Za-z0-9])|(?:月|日|年|岁|张|图|套|集|期|部|元|天|小时|分钟|篇|个))/iu;
+
+const INSTRUCTION_START_RE =
+  /^(?:(?:请先?|先|务必)\s*)?(?:下载|解压|点击|复制|保存|安装|注意|打开|登录|查看|确认)/u;
 
 interface TrackedUpdateNote {
   sortKey: number;
@@ -113,6 +137,52 @@ function stripTagsToText(fragment: string): string {
     .trim();
 }
 
+function isAllowedHeadingSuffix(suffix: string): boolean {
+  let cursor = suffix.trim();
+  let guard = 0;
+  while (cursor.length > 0 && guard < 8) {
+    guard += 1;
+    const m = DIRECTORY_HEADING_SUFFIX_TOKEN_RE.exec(cursor);
+    if (!m || m[0].length === 0) {
+      return false;
+    }
+    cursor = cursor.slice(m[0].length).trim();
+  }
+  return cursor.length === 0;
+}
+
+function isDirectoryHeadingText(rawText: string): boolean {
+  const text = rawText.normalize('NFKC').replace(/\s+/g, ' ').trim();
+  if (!text || text.length > 80) return false;
+
+  // Unwrap optional outer 【...】 or [...] (e.g. "【资源目录】", "[作品目录]", "【资源目录】持续更新")
+  const wrapped = /^[\[【]\s*([^\]】]+?)\s*[\]】](.*)$/u.exec(text);
+  if (wrapped) {
+    const inner = wrapped[1]!.trim();
+    const rest = wrapped[2]!.trim();
+    if (DIRECTORY_HEADING_CORE_RE.test(inner) && (rest === '' || isAllowedHeadingSuffix(rest))) {
+      return true;
+    }
+  }
+
+  // Match core heading at start followed by allowed structured suffix tokens
+  const coreMatch =
+    /^((?:资源|作品|合集|图集|套图|更新|完整|全部|最新|以下)?目录(?:列表|清单|一览|索引|如下)?)(.*)$/u.exec(text);
+  if (!coreMatch) return false;
+  return isAllowedHeadingSuffix(coreMatch[2] ?? '');
+}
+
+/**
+ * Strips HTML comments, `<script>`, and `<style>` blocks upfront so commented-out headings,
+ * `#download-box` markers, or `<del>` tags cannot hijack directory scoping or balanced stripping.
+ */
+function stripHtmlCommentsAndScripts(html: string): string {
+  return String(html ?? '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '');
+}
+
 /**
  * Extracts the B2 directory section starting after `<h2>资源目录</h2>` (or equivalent heading)
  * and terminating before the next same/higher-level heading, footer/download heading,
@@ -126,14 +196,14 @@ function extractCostuanDirectoryScope(html: string): {
   preScopeHtml: string;
   hasExplicitHeading: boolean;
 } {
-  const headingRe = /<(h([1-6]))\b[^>]*>([\s\S]*?)<\/\1>/gi;
+  const headingRe = /<(h([1-6]))\b[^>]*>([\s\S]*?)<\/\1\s*>/gi;
   let dirHeadingMatch: { level: number; start: number; end: number } | null = null;
   let match: RegExpExecArray | null;
 
   while ((match = headingRe.exec(html)) !== null) {
     const level = Number(match[2]);
     const text = stripTagsToText(match[3] ?? '');
-    if (DIRECTORY_HEADING_RE.test(text)) {
+    if (isDirectoryHeadingText(text)) {
       dirHeadingMatch = {
         level,
         start: match.index,
@@ -156,7 +226,7 @@ function extractCostuanDirectoryScope(html: string): {
   let stopOffset = afterHeading.length;
 
   // 1. Earliest next heading of same/higher level OR stop-topic sub-heading
-  const stopHeadingScanner = /<(h([1-6]))\b[^>]*>([\s\S]*?)<\/\1>/gi;
+  const stopHeadingScanner = /<(h([1-6]))\b[^>]*>([\s\S]*?)<\/\1\s*>/gi;
   let nextHeading: RegExpExecArray | null;
   while ((nextHeading = stopHeadingScanner.exec(afterHeading)) !== null) {
     const nextLevel = Number(nextHeading[2]);
@@ -187,44 +257,180 @@ function extractCostuanDirectoryScope(html: string): {
   };
 }
 
+function isCalendarYearNumber(num: number): boolean {
+  return Number.isInteger(num) && num >= 1990 && num <= 2099;
+}
+
+function isYearMonthPair(first: number, second: number): boolean {
+  return isCalendarYearNumber(first) && Number.isInteger(second) && second >= 1 && second <= 12;
+}
+
+/**
+ * Classifies bare numeric ranges (without explicit NO/VOL) anywhere in `workText`.
+ * Runs regardless of whether a media bracket is present so ranges like `001-010 [320P]`
+ * or `早期作品 001-010 汇总` NEVER downgrade into `ord:10`, while preserving calendar ranges
+ * like `2021-2023 历年精选 [100P]` and dates like `2025-12 圣诞私房 [40P]` as unnumbered works.
+ */
+function inspectBareNumericRange(workText: string): 'none' | 'valid_range' | 'malformed_range' {
+  // Lines carrying an explicit NO/VOL token are governed by explicit range & numbering rules
+  if (EXPLICIT_NO_VOL_TOKEN_RE.test(workText)) {
+    return 'none';
+  }
+  const scanner = /(?:^|[\s(（\[【])(\d{1,4})\s*([-–—~～至])\s*(\d{1,4})(?=\s|$|[\])）】套期部集，,。！!]|[-–—~～至])/gu;
+  let validCount = 0;
+  let match: RegExpExecArray | null;
+  while ((match = scanner.exec(workText)) !== null) {
+    const first = Number(match[1]);
+    const sep = match[2]!;
+    const second = Number(match[3]);
+    const afterMatch = workText.slice(match.index + match[0].length);
+
+    // Ignore calendar year ranges (e.g. "2021-2023 历年精选") and year-month dates (e.g. "2025-12 圣诞")
+    if (isCalendarYearNumber(first) && isCalendarYearNumber(second) && second > first) {
+      continue;
+    }
+    if ((sep === '-' || sep === '–' || sep === '—') && isYearMonthPair(first, second)) {
+      continue;
+    }
+
+    // Chained range endpoint (e.g. "001-010-020") is malformed
+    if (/^\s*[-–—~～至]\s*\d/u.test(afterMatch)) {
+      return 'malformed_range';
+    }
+    if (first >= 1 && second > first && second <= 9999) {
+      validCount += 1;
+    } else {
+      return 'malformed_range';
+    }
+  }
+  if (validCount > 1) return 'malformed_range';
+  if (validCount === 1) return 'valid_range';
+  return 'none';
+}
+
+/**
+ * Detects real single-set works formatted as `NO.<n> - <digit-led title>` (e.g. `NO.001 - 2B女仆 [30P]`,
+ * `NO.001 - 2025圣诞 [30P]`, `NO.001 - 18岁生日 [40P]`, `NO.001 - 02 国家队 [40P]`) so they are NOT
+ * misclassified by `parseCostuanNumberRange` as numeric ranges or thrown as malformed ranges.
+ * Still strictly preserves real valid & malformed ranges (`NO.001-NO.010`, `NO.011~020`, `NO.026-018`,
+ * `NO.018-VOL.026`, `NO.018-`, `NO.018-NO.`, `NO.018-026 NO.030-035`).
+ */
+function parseExplicitNumberDashNumericTitle(
+  workText: string,
+  hasMedia: boolean
+): { scheme: 'NO' | 'VOL'; order: number; canonicalLabel: string; tailRaw: string } | null {
+  const m = /^(NO|VOL)[\s._]*(\d{1,4})(\s*[-–—]\s*)(\d+)([\s\S]*)$/iu.exec(workText);
+  if (!m) return null;
+  const scheme = m[1]!.toUpperCase() as 'NO' | 'VOL';
+  const order = Number(m[2]);
+  if (!Number.isSafeInteger(order) || order < 0) return null;
+  const sep = m[3]!;
+  const secondDigits = m[4]!;
+  const afterSecond = m[5] ?? '';
+
+  // Never exempt multi-range or a subsequent NO/VOL range later on the same line
+  if (/(?:NO|VOL)[\s._]*\d+\s*[-–—~～至]/iu.test(afterSecond)) return null;
+  if (/^\s*[-–—~～至]\s*(?:\d|NO\b|VOL\b)/iu.test(afterSecond)) return null;
+
+  const hasSpacedDash = /^\s+[-–—]\s+$/.test(sep);
+  const isAlnumTitleToken = /^[A-Za-z]/u.test(afterSecond); // e.g. 2B女仆, 9S, 3D, 1st
+  const isAgeOrCalendarYearTitle =
+    /^(?:岁|年|月|日|%|℃|小时|分钟)/u.test(afterSecond) ||
+    (/^(?:19|20)\d{2}$/.test(secondDigits) && /^[\p{Script=Han}]/u.test(afterSecond));
+  const isSpacedDashMediaTitle =
+    hasSpacedDash &&
+    hasMedia &&
+    afterSecond.trim().length > 0 &&
+    !/^\s*(?:套|期|部|集|合集|打包|归档|汇总|目录|历史|旧作)/u.test(afterSecond);
+
+  if (!isAlnumTitleToken && !isAgeOrCalendarYearTitle && !isSpacedDashMediaTitle) {
+    return null;
+  }
+
+  return {
+    scheme,
+    order,
+    canonicalLabel: `${scheme}.${String(order).padStart(3, '0')}`,
+    tailRaw: `${secondDigits}${afterSecond}`
+  };
+}
+
+function hasValidExplicitNumberBoundary(after: string): boolean {
+  return (
+    after === '' ||
+    /^\s/.test(after) ||
+    /^[-_–—:：.、/|]/.test(after) ||
+    /^[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF【\[（(《「『]/u.test(after)
+  );
+}
+
+function isSuspiciousExplicitNumbering(
+  workText: string,
+  numbering: ParsedCostuanNumbering,
+  hasMedia: boolean
+): boolean {
+  if (numbering.style !== 'explicit') return false;
+  const after = workText.slice(numbering.end);
+  const before = workText.slice(0, numbering.start).trim();
+
+  // Reject glued ASCII suffixes such as "NO.1st 纪念写真" (mirrors ecytt-parser boundary rules)
+  if (!hasValidExplicitNumberBoundary(after)) {
+    return true;
+  }
+  // When no media tail is present, block embedded prose/announcement sentences mentioning NO.<n>
+  if (!hasMedia) {
+    if (
+      before.length > 36 ||
+      /[，。！？；,!?:：]/u.test(before) ||
+      /^(?:注意|提示|说明|目前|当前|已经?|本合集|暂|仅|如果|请|欢迎|网盘|编号|原目录|历史目录)/u.test(before)
+    ) {
+      return true;
+    }
+    const afterTrimmed = after.trim();
+    if (/^(?:之前|以前|之后|以后|开始|为止|请|已?包含|均已|全部|的(?:\s|$)|[，。！？；])/u.test(afterTrimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isSuspiciousImplicitOrLeadingNumber(
-  normalizedText: string,
+  workText: string,
   numbering: ParsedCostuanNumbering,
   hasMedia: boolean
 ): boolean {
   if (numbering.style !== 'leading' && numbering.style !== 'implicit') {
     return false;
   }
-  const matchedDigits = normalizedText.slice(numbering.start, numbering.end).replace(/\D/g, '');
-  const after = normalizedText.slice(numbering.end);
-  const before = normalizedText.slice(0, numbering.start).trim();
+  const matchedDigits = workText.slice(numbering.start, numbering.end).replace(/\D/g, '');
+  const after = workText.slice(numbering.end);
+  const before = workText.slice(0, numbering.start).trim();
 
-  // Reject calendar years (e.g. "2025年12月 圣诞", "2025.01 自拍", "2025-05 作品")
-  if (/^(?:19|20)\d{2}$/.test(matchedDigits) && /^(?:年|[-./]\s*\d{1,2})/u.test(after.trim())) {
+  // Because known creatorNames were already stripped into `workText`, any non-explicit bare number
+  // appearing mid-title (start > 0, e.g. "赛博朋克 2077 露西", "少女前线 416 女仆") must NOT become sourceOrder!
+  if (before.length > 0) {
     return true;
   }
-  // Reject bare numeric ranges like "001~050" or "001 - 050" (must never downgrade to starting number)
+  // Never latch onto the right endpoint of any numeric range (defense-in-depth)
+  if (/\d\s*[-–—~～至]\s*$/u.test(workText.slice(0, numbering.start))) {
+    return true;
+  }
+  // Reject bare 4-digit calendar years (e.g. "2025 圣诞特别篇", "2025年12月 圣诞", "2021-2023 历年精选")
+  if (/^(?:19|20)\d{2}$/.test(matchedDigits)) {
+    return true;
+  }
+  // Reject bare numeric ranges like "001~050" or "001 - 050"
   if (/^\s*[-–—~～至]\s*\d+/u.test(after)) {
     return true;
   }
   // Reject bare count / size tokens directly attached or space-separated from units (e.g. "300P精选", "180 套合集")
-  if (
-    /^\s*(?:(?:PP|MP4|MOV|JPG|PNG|GIF|TB|GB|MB|KB|P|V)(?![A-Za-z0-9])|(?:张|图|套|集|期|部|元|天|小时|分钟|篇|个))/iu.test(
-      after
-    )
-  ) {
+  if (UNIT_OR_CALENDAR_SUFFIX_RE.test(after)) {
     return true;
   }
   // Reject obvious instruction lines without media (e.g. "100. 请先下载", "100. 下载解压")
   const restTrimmed = after.replace(/^[\s._\-–—:：、/|]+/u, '').trim();
-  if (!hasMedia && /^(?:(?:请先?|先|务必)\s*)?(?:下载|解压|点击|复制|保存|安装|注意|打开|登录|查看|确认)/u.test(restTrimmed)) {
+  if (!hasMedia && INSTRUCTION_START_RE.test(restTrimmed)) {
     return true;
-  }
-  // Guard implicit numeric matches buried inside long prose sentences
-  if (numbering.style === 'implicit' && before.length > 0) {
-    if (before.length > 48 || /[，。！？；,!;：:]/u.test(before)) {
-      return true;
-    }
   }
   return false;
 }
@@ -235,17 +441,21 @@ function extractEmbeddedVol(text: string): string | null {
   return match[1]!.replace(/\s+/g, '').toUpperCase();
 }
 
-function cleanEntryTail(
-  tailRaw: string,
-  options: {
-    sourceOrder: number | null;
-    qualifier: string | null;
-    creatorNames: readonly string[];
-    fallbackLabel: string;
-  }
-): string {
-  const stripped = tailRaw.replace(/^[\s\-_–—:：.、/|]+/u, '').trim();
-  let body = stripped;
+function buildCleanEntryTitle(options: {
+  beforeRaw?: string;
+  tailRaw: string;
+  sourceOrder: number | null;
+  qualifier: string | null;
+  creatorNames: readonly string[];
+  fallbackLabel: string;
+}): string {
+  const beforeCleanRaw = (options.beforeRaw ?? '').replace(/[\s\-_–—:：.、/|]+$/u, '').trim();
+  const beforeClean = beforeCleanRaw
+    ? stripOptionalLeadingCreator(beforeCleanRaw, options.creatorNames) || beforeCleanRaw
+    : '';
+
+  const strippedTail = options.tailRaw.replace(/^[\s\-_–—:：.、/|]+/u, '').trim();
+  let body = strippedTail;
   if (options.sourceOrder !== null) {
     const dupOrderMatch = /^(\d{1,6})[\s\-_–—:：.、/|]+(.+)$/u.exec(body);
     if (
@@ -256,32 +466,42 @@ function cleanEntryTail(
       body = dupOrderMatch[2]!.trim();
     }
   }
-  const afterCreator = stripOptionalLeadingCreator(body, options.creatorNames) || body;
+  const afterClean = body ? stripOptionalLeadingCreator(body, options.creatorNames) || body : '';
+
+  const combinedParts: string[] = [];
+  if (beforeClean) combinedParts.push(beforeClean);
   if (options.qualifier) {
-    if (!afterCreator) return options.qualifier;
-    return afterCreator.startsWith(options.qualifier) ? afterCreator : `${options.qualifier} ${afterCreator}`;
+    if (!afterClean || !afterClean.startsWith(options.qualifier)) {
+      combinedParts.push(options.qualifier);
+    }
   }
-  return afterCreator || stripped || options.fallbackLabel;
+  if (afterClean) combinedParts.push(afterClean);
+
+  const combined = combinedParts.join(' ').replace(/\s+/g, ' ').trim();
+  return combined || options.fallbackLabel;
 }
 
 /**
  * Parses a WordPress B2 theme Costuan collection HTML body into collision-safe entries.
  *
  * Key guarantees:
- * 1. Scopes strictly to `<h2>资源目录</h2>` (and equivalent headings) before `#download-box` / next section.
- * 2. Strips strikethrough `<del>`, `<s>`, `<strike>` balanced elements before line extraction.
- * 3. Strips inline leading update-date prefixes (e.g. `2026.01.02更新：`) while keeping and parsing
- *    the work entry on the same line, recording the latest update date in `lastUpdateNote`.
- * 4. Reuses `parseCostuanNumberRange` & `parseCostuanNumbering` with explicit `try/catch`:
- *    valid ranges increment `rangeLinesSkipped` (never fabricated); malformed/ambiguous ranges
- *    never crash and never fall back to the starting number (sent to `unparsedLines`).
+ * 1. Strips HTML comments, `<script>`, and `<style>` BEFORE directory heading scoping & tag stripping.
+ * 2. Scopes strictly to `<h2>资源目录</h2>` (and equivalent headings) before `#download-box` / next section.
+ * 3. Strips balanced strikethrough `<del>`, `<s>`, `<strike>` without touching `<span>`/`<strong>`/`<section>`.
+ * 4. Strips bracketed and plain inline update-date prefixes (plus leading update action verbs before
+ *    numbered works) while preserving work entries, tracking the latest date in `lastUpdateNote`, and
+ *    keeping `entryKey`/`contentHash` stable across rotating update tags.
+ * 5. Strips known `creatorNames` before range/numbering evaluation; rejects bare ranges (with or without
+ *    media), bare years, mid-title franchise numbers, and prose announcements; preserves `NO.xxx - <numeric title>`
+ *    works and rear-numbered works (`<title> NO.xxx`).
  */
 export function parseCostuanCollectionHtml(
   html: string,
   options: { creatorNames?: readonly string[] } = {}
 ): ParsedCostuanCollection {
   const creatorNames = options.creatorNames ?? [];
-  const { scopedHtml, preScopeHtml } = extractCostuanDirectoryScope(html);
+  const sanitizedHtml = stripHtmlCommentsAndScripts(html);
+  const { scopedHtml, preScopeHtml } = extractCostuanDirectoryScope(sanitizedHtml);
 
   let latestUpdateNote: TrackedUpdateNote | null = null;
   const scanFallbackUpdateNotes = (
@@ -290,11 +510,13 @@ export function parseCostuanCollectionHtml(
   ): TrackedUpdateNote | null => {
     let next = current;
     for (const line of scanLines) {
-      const m = ANYWHERE_UPDATE_DATE_RE.exec(line);
-      if (!m) continue;
-      const sortKey = parseValidDateSortKey(m[1]!, m[2]!, m[3]!);
-      if (sortKey !== null) {
-        next = recordLaterUpdateNote(next, sortKey, m[0]);
+      const re = new RegExp(ANYWHERE_UPDATE_DATE_SOURCE, 'gu');
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(line)) !== null) {
+        const sortKey = parseValidDateSortKey(m[1]!, m[2]!, m[3]!);
+        if (sortKey !== null) {
+          next = recordLaterUpdateNote(next, sortKey, m[0]);
+        }
       }
     }
     return next;
@@ -338,27 +560,44 @@ export function parseCostuanCollectionHtml(
   for (const rawLine of lines) {
     if (!rawLine) continue;
 
-    // 1. Strip inline leading update-date prefix (NEVER drop the line if a work follows!)
+    // 1. Strip inline leading update-date prefix (bracketed or plain; NEVER drop the line if a work follows!)
     let effectiveLine = rawLine;
-    const datePrefixMatch = LEADING_UPDATE_DATE_PREFIX_RE.exec(rawLine);
+    const datePrefixMatch =
+      LEADING_BRACKETED_UPDATE_DATE_PREFIX_RE.exec(rawLine) ??
+      LEADING_PLAIN_UPDATE_DATE_PREFIX_RE.exec(rawLine);
     if (datePrefixMatch) {
       const sortKey = parseValidDateSortKey(datePrefixMatch[1]!, datePrefixMatch[2]!, datePrefixMatch[3]!);
       const remainder = rawLine.slice(datePrefixMatch[0].length).trim();
+      const remainderHasMedia = remainder.length > 0 && Boolean(extractMediaTailBracket(remainder).media);
+      const isPureAnnouncement =
+        remainder.length === 0 || (!remainderHasMedia && PURE_UPDATE_REMAINDER_RE.test(remainder));
+
       if (sortKey !== null) {
-        const noteText =
-          remainder.length === 0 || (PURE_UPDATE_REMAINDER_RE.test(remainder) && !extractMediaTailBracket(remainder).media)
-            ? rawLine.slice(0, 80).trim()
-            : datePrefixMatch[0].replace(/[\s:：\-–—]+$/u, '').trim();
+        const noteText = isPureAnnouncement
+          ? rawLine.slice(0, 80).trim()
+          : datePrefixMatch[0].replace(/[\s:：\-–—]+$/u, '').trim();
         latestUpdateNote = recordLaterUpdateNote(latestUpdateNote, sortKey, noteText);
       }
-      if (!remainder) {
+      if (isPureAnnouncement) {
         continue;
       }
-      const remainderHasMedia = Boolean(extractMediaTailBracket(remainder).media);
-      if (PURE_UPDATE_REMAINDER_RE.test(remainder) && !remainderHasMedia) {
-        continue;
+
+      // If remainder starts with an update verb directly before a numbered work (e.g. "补档 NO.042 紫阳花",
+      // "新增 NO.050 原神 甘雨", "更新至NO.050 甘雨"), peel the verb so entryKey & contentHash stay stable.
+      const verbMatch = LEADING_UPDATE_ACTION_VERB_RE.exec(remainder);
+      if (verbMatch) {
+        const afterVerb = remainder.slice(verbMatch[0].length).trim();
+        if (
+          afterVerb.length > 0 &&
+          (EXPLICIT_NO_VOL_TOKEN_RE.test(afterVerb) || /^\d{2,4}[\s._\-–—]/.test(afterVerb) || remainderHasMedia)
+        ) {
+          effectiveLine = afterVerb;
+        } else {
+          effectiveLine = remainder;
+        }
+      } else {
+        effectiveLine = remainder;
       }
-      effectiveLine = remainder;
     }
 
     const { strippedText: withoutTail, media } = extractMediaTailBracket(effectiveLine);
@@ -377,11 +616,47 @@ export function parseCostuanCollectionHtml(
       continue;
     }
 
-    // 4. Safe range guard via costuan-numbering-range.ts (explicit try/catch — NEVER crash or downgrade)
+    // Strip known creatorNames BEFORE range & numbering evaluation so digit-led or symbol-led creator names
+    // (e.g. "007小仙女", "@Synth") cannot distort numbering or range disambiguation.
+    const normalizedWithoutTail = withoutTail.normalize('NFKC').replace(/\u00a0/gu, ' ').trim();
+    const strippedCreatorText = stripOptionalLeadingCreator(normalizedWithoutTail, creatorNames).trim();
+    const workText = strippedCreatorText || normalizedWithoutTail;
+
+    // 4a. Recognize real `NO.xxx - <digit-led title>` works (e.g. "NO.001 - 2B女仆 [30P]", "NO.001 - 2025圣诞 [30P]",
+    //     "NO.001 - 18岁生日 [40P]", "NO.001 - 02 国家队 [40P]") BEFORE invoking range rejection.
+    const dashNumericTitle = parseExplicitNumberDashNumericTitle(workText, Boolean(media));
+    if (dashNumericTitle) {
+      const contentHash = shortHash8(normalizedEffective);
+      const cleanTitle = buildCleanEntryTitle({
+        tailRaw: dashNumericTitle.tailRaw,
+        sourceOrder: dashNumericTitle.order,
+        qualifier: null,
+        creatorNames,
+        fallbackLabel: dashNumericTitle.canonicalLabel
+      });
+      seenNormalizedEffective.add(normalizedEffective);
+      intermediates.push({
+        sourceOrder: dashNumericTitle.order,
+        sourceOrderLabel: dashNumericTitle.canonicalLabel,
+        prefixKind: dashNumericTitle.scheme,
+        embeddedVol:
+          dashNumericTitle.scheme === 'VOL'
+            ? dashNumericTitle.canonicalLabel
+            : extractEmbeddedVol(cleanTitle),
+        rawTitle: rawLine,
+        cleanTitle,
+        media,
+        normalizedEffective,
+        contentHash
+      });
+      continue;
+    }
+
+    // 4b. Safe explicit NO/VOL range guard via costuan-numbering-range.ts (explicit try/catch — NEVER crash or downgrade)
     let parsedRange: CostuanNumberRange | null = null;
     let rangeMalformed = false;
     try {
-      parsedRange = parseCostuanNumberRange(withoutTail);
+      parsedRange = parseCostuanNumberRange(workText);
     } catch {
       rangeMalformed = true;
     }
@@ -393,30 +668,27 @@ export function parseCostuanCollectionHtml(
       rangeLinesSkipped += 1;
       continue;
     }
-    if (!media && EXTRA_RANGE_SUMMARY_RE.test(withoutTail)) {
+    if (!media && EXTRA_RANGE_SUMMARY_RE.test(workText)) {
       rangeLinesSkipped += 1;
       continue;
     }
 
-    const normalizedWithoutTail = withoutTail.normalize('NFKC').replace(/\u00a0/gu, ' ').trim();
-    const bodyNoCreatorPre = stripOptionalLeadingCreator(normalizedWithoutTail, creatorNames).trim();
-    const bareRangeMatch = /^(\d{1,4})\s*[-–—~～至]\s*(\d{1,4})(?:\s|$|[^A-Za-z0-9])/u.exec(bodyNoCreatorPre);
-    if (!media && bareRangeMatch && !/^(?:19|20)\d{2}[-./]\d{1,2}(?:\b|[^\d])/u.test(bodyNoCreatorPre)) {
-      const rangeStartNum = Number(bareRangeMatch[1]);
-      const rangeEndNum = Number(bareRangeMatch[2]);
-      if (rangeStartNum >= 1 && rangeEndNum > rangeStartNum && rangeEndNum <= 9999) {
-        rangeLinesSkipped += 1;
-      } else {
-        unparsedLines.push(rawLine);
-      }
+    // 4c. Bare numeric range guard (runs with OR without media, anywhere in workText; skips calendar year ranges & YYYY-MM)
+    const bareRangeStatus = inspectBareNumericRange(workText);
+    if (bareRangeStatus === 'valid_range') {
+      rangeLinesSkipped += 1;
+      continue;
+    }
+    if (bareRangeStatus === 'malformed_range') {
+      unparsedLines.push(rawLine);
       continue;
     }
 
-    // 5. Reuse parseCostuanNumbering safely inside try/catch
+    // 5. Reuse parseCostuanNumbering safely inside try/catch on creator-stripped `workText`
     let numbering: ParsedCostuanNumbering | null = null;
     let numberingFailed = false;
     try {
-      numbering = parseCostuanNumbering(normalizedWithoutTail);
+      numbering = parseCostuanNumbering(workText);
     } catch {
       numberingFailed = true;
     }
@@ -429,8 +701,54 @@ export function parseCostuanCollectionHtml(
       continue;
     }
 
-    if (numbering && !isSuspiciousImplicitOrLeadingNumber(normalizedWithoutTail, numbering, Boolean(media))) {
-      const tailRaw = normalizedWithoutTail.slice(numbering.end);
+    // 5a. A clean leading 3-4 digit collection order (e.g. "042 [ARTGRAVIA] Vol.150-151" after creator strip)
+    //     wins over an embedded publisher VOL.<n> appearing later inside the title.
+    const leadingOrderBeforeVol = /^(\d{3,4})(?=\s|[\[【])/u.exec(workText);
+    if (
+      leadingOrderBeforeVol &&
+      numbering &&
+      numbering.style === 'explicit' &&
+      numbering.scheme === 'VOL' &&
+      numbering.start > 0
+    ) {
+      const leadDigits = leadingOrderBeforeVol[1]!;
+      const leadAfter = workText.slice(leadDigits.length);
+      if (
+        !/^(?:19|20)\d{2}$/.test(leadDigits) &&
+        !UNIT_OR_CALENDAR_SUFFIX_RE.test(leadAfter) &&
+        !/^\s*[-–—~～至]\s*\d/u.test(leadAfter)
+      ) {
+        const sourceOrder = Number(leadDigits);
+        const cleanTitle = buildCleanEntryTitle({
+          tailRaw: leadAfter,
+          sourceOrder,
+          qualifier: null,
+          creatorNames,
+          fallbackLabel: leadDigits
+        });
+        seenNormalizedEffective.add(normalizedEffective);
+        intermediates.push({
+          sourceOrder,
+          sourceOrderLabel: leadDigits,
+          prefixKind: 'BARE_NUM',
+          embeddedVol: extractEmbeddedVol(cleanTitle),
+          rawTitle: rawLine,
+          cleanTitle,
+          media,
+          normalizedEffective,
+          contentHash: shortHash8(normalizedEffective)
+        });
+        continue;
+      }
+    }
+
+    if (
+      numbering &&
+      !isSuspiciousExplicitNumbering(workText, numbering, Boolean(media)) &&
+      !isSuspiciousImplicitOrLeadingNumber(workText, numbering, Boolean(media))
+    ) {
+      const beforeRaw = workText.slice(0, numbering.start);
+      const tailRaw = workText.slice(numbering.end);
       const contentHash = shortHash8(normalizedEffective);
 
       if (numbering.scheme === 'NO' && numbering.order !== null) {
@@ -438,7 +756,9 @@ export function parseCostuanCollectionHtml(
           numbering.style === 'explicit' ? 'NO' : 'BARE_NUM';
         const sourceOrderLabel =
           prefixKind === 'NO' ? numbering.canonicalLabel : numbering.rawLabel;
-        const cleanTitle = cleanEntryTail(tailRaw, {
+        const cleanTitle = buildCleanEntryTitle({
+          beforeRaw,
+          tailRaw,
           sourceOrder: numbering.order,
           qualifier: numbering.qualifier,
           creatorNames,
@@ -460,7 +780,9 @@ export function parseCostuanCollectionHtml(
       }
 
       if (numbering.scheme === 'VOL' && numbering.order !== null) {
-        const cleanTitle = cleanEntryTail(tailRaw, {
+        const cleanTitle = buildCleanEntryTitle({
+          beforeRaw,
+          tailRaw,
           sourceOrder: numbering.order,
           qualifier: numbering.qualifier,
           creatorNames,
@@ -483,11 +805,10 @@ export function parseCostuanCollectionHtml(
       }
 
       if (numbering.scheme === 'SPECIAL') {
+        const beforeClean = beforeRaw.replace(/[\s\-_–—:：.、/|]+$/u, '').trim();
         const afterSpecial = tailRaw.replace(/^[\s\-_–—:：.、/|]+/u, '').trim();
         const afterCreator = stripOptionalLeadingCreator(afterSpecial, creatorNames) || afterSpecial;
-        const cleanTitle = afterCreator
-          ? `${numbering.canonicalLabel} ${afterCreator}`
-          : numbering.canonicalLabel;
+        const cleanTitle = [beforeClean, numbering.canonicalLabel, afterCreator].filter(Boolean).join(' ').trim();
         seenNormalizedEffective.add(normalizedEffective);
         intermediates.push({
           sourceOrder: null,
@@ -504,23 +825,21 @@ export function parseCostuanCollectionHtml(
       }
     }
 
-    // 6. Conservative 2-digit bare number fallback (e.g. "01 校园写真 [25P]" after optional creator prefix)
-    const bodyNoCreator = stripOptionalLeadingCreator(withoutTail, creatorNames).normalize('NFKC').trim();
-    const bareTwoDigitMatch = /^(\d{2})[\s._、：:]+(.+)$/u.exec(bodyNoCreator);
-    if (
-      bareTwoDigitMatch &&
-      !/^[-~～—–至]\s*\d+/u.test(bareTwoDigitMatch[2]!.trim()) &&
-      !/^(?:月|日|年|岁|元|天|小时|分钟|张|图|套|集|期|部|篇|个|(?:PP|MP4|MOV|JPG|PNG|GIF|TB|GB|MB|KB|P|V)(?![A-Za-z0-9]))/iu.test(
-        bareTwoDigitMatch[2]!.trim()
-      )
-    ) {
-      const orderStr = bareTwoDigitMatch[1]!;
-      const restRaw = bareTwoDigitMatch[2]!.trim();
+    // 6. Conservative leading bare 2-4 digit number fallback with space/dot/colon/dash separators
+    //    (e.g. "01 校园写真 [25P]", "01-校园写真 [25P]", "001-校园写真 [25P]", "01 - 校园写真 [25P]")
+    const bareNumberMatch = /^(\d{2,4})(?:[\s._、：:]+(?:\s*[-–—]\s*)?|\s*[-–—]\s*)(.+)$/u.exec(workText);
+    if (bareNumberMatch) {
+      const orderStr = bareNumberMatch[1]!;
+      const rawAfterSep = bareNumberMatch[2]!.trim();
+      const restRaw = rawAfterSep.replace(/^[\s\-–—]+/u, '').trim();
       const sourceOrder = Number(orderStr);
-      if (
-        media ||
-        (restRaw.length >= 2 && !/^(?:下载|解压|点击|复制|保存|安装|注意)/u.test(restRaw))
-      ) {
+      const isValidBareOrder =
+        !/^(?:19|20)\d{2}$/.test(orderStr) &&
+        !/^[-–—~～至]\s*\d/u.test(rawAfterSep) &&
+        !UNIT_OR_CALENDAR_SUFFIX_RE.test(restRaw) &&
+        (media || (restRaw.length >= 2 && !INSTRUCTION_START_RE.test(restRaw)));
+
+      if (isValidBareOrder && restRaw.length > 0) {
         const cleanTitle = stripOptionalLeadingCreator(restRaw, creatorNames) || restRaw;
         seenNormalizedEffective.add(normalizedEffective);
         intermediates.push({
@@ -539,15 +858,15 @@ export function parseCostuanCollectionHtml(
     }
 
     // 7. Unnumbered work line carrying an explicit valid media tail bracket
-    if (media && bodyNoCreator.length >= 1) {
+    if (media && workText.length >= 1) {
       seenNormalizedEffective.add(normalizedEffective);
       intermediates.push({
         sourceOrder: null,
         sourceOrderLabel: null,
         prefixKind: 'UNNUMBERED',
-        embeddedVol: extractEmbeddedVol(bodyNoCreator),
+        embeddedVol: extractEmbeddedVol(workText),
         rawTitle: rawLine,
-        cleanTitle: bodyNoCreator,
+        cleanTitle: workText,
         media,
         normalizedEffective,
         contentHash: shortHash8(normalizedEffective)
@@ -612,41 +931,92 @@ export function parseCostuanCollectionHtml(
   };
 }
 
-const LEADING_BRACKET_TAG_RE =
-  /^(?:\s*[\[【]\s*(?:cosplay|cos|写真|美图|套图|图包|福利|合集|国模|日模|韩模|二次元|网红|微密|私房|持续更新|高清|全集)[^\]】]{0,20}[\]】]\s*)+/iu;
+/**
+ * Leading bracketed category/region/count tags common on Costuan collection titles
+ * (e.g. `[Cosplay]`, `【写真】`, `[韩国]`, `[日本]`, `[欧美]`, `[新人]`, `【189套】`).
+ */
+const LEADING_BRACKET_TAG_ONCE_RE =
+  /^\s*[\[【]\s*(?:cosplay|cos|写真|美图|套图|图包|福利|合集|国模|日模|韩模|二次元|网红|微密|私房|持续更新|高清|全集|韩国|日本|泰国|欧美|国外|国内|新人|\d+\s*[套期部集])[^\]】]{0,20}[\]】]\s*/iu;
 
-const COSTUAN_COLLECTION_SPLIT_RE =
-  /\s*(?:[-–—|｜]\s*)?(?:(?:COSPLAY|COS|美女|韩国|国外|日本|泰国|欧美|性感|网红|微博|次元|少女|二次元|国模|嫩模|福利|私房|微密)\s*)*(?:写真图片包|写真图包|写真图片|写真图集|写真|图集|图片包|图片|套图|图包|作品|视频|微密|私房|福利)*\s*合集.*$/iu;
+const TRAILING_BRACKET_TAG_ONCE_RE =
+  /\s*[\[【]\s*(?:\d+\s*[套期部集][^\]】]{0,16}|cosplay|cos|持续更新|合集|微博图[^\]】]{0,16})\s*[\]】]\s*$/iu;
 
-const TRAILING_TAG_SUFFIX_RE =
-  /\s*(?:[\[【]\s*(?:\d+\s*[套期部集][^\]】]*|cosplay|cos|持续更新|合集|微博图[^\]】]*)\s*[\]】]\s*)+$/iu;
+const TRAILING_COUNT_SUFFIX_RE = /\s*(?:共\s*)?\d{1,6}\s*(?:套|期|部|集)\s*$/u;
+
+/**
+ * Strictly atomic, anchored-at-end single modifier token regex peeled iteratively in O(N) linear time
+ * (eliminates all nested/overlapping `*` quantifiers and ReDoS backtracking).
+ * Enforces `(?<![A-Za-z])` before `COSPLAY`/`COS` so English names ending in `cos` (e.g. `Marcos`,
+ * `Nicos`, `Tacos`, `Micos`) are NEVER truncated.
+ */
+const TRAILING_COLLECTION_MODIFIER_ONCE_RE =
+  /\s*(?:(?<![A-Za-z])COSPLAY|(?<![A-Za-z])COS|美女|韩国|国外|日本|泰国|欧美|性感|网红|微博|次元|少女|二次元|国模|嫩模|福利|私房|微密|写真|图集|图片包|图片|图包|套图|作品|视频|合集)\s*$/iu;
 
 const DECLARED_COUNT_RE = /(?:共\s*)?(\d{1,6})\s*(?:套|期|部|集)/u;
+
+function stripLeadingBracketTagsLinear(text: string): string {
+  let cursor = text;
+  let guard = 0;
+  while (guard < 12) {
+    guard += 1;
+    const next = cursor.replace(LEADING_BRACKET_TAG_ONCE_RE, '').trim();
+    if (!next || next === cursor) break;
+    cursor = next;
+  }
+  return cursor;
+}
+
+function stripTrailingBracketTagsLinear(text: string): string {
+  let cursor = text.trim();
+  while (cursor.length > 0) {
+    const next = cursor.replace(TRAILING_BRACKET_TAG_ONCE_RE, '').trim();
+    if (!next || next.length >= cursor.length) break;
+    cursor = next;
+  }
+  return cursor;
+}
+
+function stripTrailingCollectionModifiersLinear(text: string): string {
+  let cursor = text.trim();
+  while (cursor.length > 0) {
+    let next = cursor
+      .replace(TRAILING_BRACKET_TAG_ONCE_RE, '')
+      .replace(TRAILING_COUNT_SUFFIX_RE, '')
+      .replace(/[\s\-–—|｜:：]+$/u, '')
+      .trim();
+    const afterMod = next.replace(TRAILING_COLLECTION_MODIFIER_ONCE_RE, '').replace(/[\s\-–—|｜:：]+$/u, '').trim();
+    if (afterMod.length > 0) {
+      next = afterMod;
+    }
+    if (!next || next.length >= cursor.length) break;
+    cursor = next;
+  }
+  return cursor;
+}
 
 /**
  * Extracts canonical primary creator name, optional parenthesized / slash-separated aliases,
  * and declared work count from Costuan collection titles across `meituheji`, `qzhj`, and `xrhj`.
+ * Guaranteed O(N) linear time (zero backtracking / ReDoS safe).
  */
 export function parseCostuanCollectionTitle(rawTitle: string): ParsedCollectionTitleIdentity {
   const decoded = decodeHtmlEntities(rawTitle).normalize('NFKC').replace(/\s+/g, ' ').trim();
   const countMatch = DECLARED_COUNT_RE.exec(decoded);
   const declaredWorkCount = countMatch ? Number(countMatch[1]) : null;
 
-  const withoutLeadingTags = decoded.replace(LEADING_BRACKET_TAG_RE, '').trim() || decoded;
-  const legacyCreator = parseCostuanCollectionCreator(withoutLeadingTags);
-  const strippedLead = withoutLeadingTags
-    .replace(COSTUAN_COLLECTION_SPLIT_RE, '')
-    .replace(TRAILING_TAG_SUFFIX_RE, '')
-    .replace(/\s*(?:(?:COSPLAY|COS)\s*)?(?:写真图片包|写真图包|写真图片|写真图集|写真|图集|图片包|图片|图包|套图)\s*$/iu, '')
-    .replace(/[\s\-–—|｜:：]+$/u, '')
-    .trim();
+  const withoutLeadingTags = stripLeadingBracketTagsLinear(decoded) || decoded;
+  const withoutOuterTags = stripTrailingBracketTagsLinear(withoutLeadingTags) || withoutLeadingTags;
 
-  const rawLead = (legacyCreator || strippedLead || withoutLeadingTags).trim();
-  const lead =
-    rawLead
-      .replace(/\s*(?:COSPLAY|COS|写真图片包|写真图包|写真图片|写真图集|写真|图集|图片包|图片|套图)\s*$/iu, '')
-      .replace(/[\s\-–—|｜:：]+$/u, '')
-      .trim() || rawLead;
+  // Prefer deterministic linear stripping anchored on "合集" (when present) before falling back to
+  // legacy parser, ensuring site modifiers ("微博", "韩国美女", "美女") never leak into primaryName
+  // and English names ending in "cos" ("Marcos", "Nicos") are never truncated.
+  const hejiIdx = withoutOuterTags.indexOf('合集');
+  const beforeHeji = hejiIdx > 0 ? withoutOuterTags.slice(0, hejiIdx) : withoutOuterTags;
+  const strippedLead = stripTrailingCollectionModifiersLinear(beforeHeji);
+  const legacyRaw = !strippedLead ? parseCostuanCollectionCreator(withoutOuterTags) : null;
+  const cleanedLegacy = legacyRaw ? stripTrailingCollectionModifiersLinear(legacyRaw) : null;
+
+  const lead = (strippedLead || cleanedLegacy || withoutOuterTags).trim();
   const aliases: string[] = [];
   const primaryParts: string[] = [];
 
