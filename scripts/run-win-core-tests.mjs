@@ -328,9 +328,7 @@ export function partitionWinCoreSuites(suites, totalShards, weights = SUITE_WEIG
   return buckets;
 }
 
-const VIDEO_TEST_CASES = [
-  'video-derivative-strategy.test.ts (ffmpeg/ffprobe probing & remux strategy)',
-];
+const VIDEO_TEST_CASES = [];
 
 function getEnvValue(env, key, platform = process.platform) {
   if (Object.prototype.hasOwnProperty.call(env, key)) {
@@ -671,8 +669,11 @@ export function runWinCoreCli(argv = process.argv.slice(2), env = process.env) {
       );
       process.exit(1);
     }
+    const skipNote = VIDEO_TEST_CASES.length > 0
+      ? ` Video cases that will skip: ${VIDEO_TEST_CASES.join(' | ')}.`
+      : ' No Windows Core suites currently skip when optional media tools are absent.';
     console.warn(
-      `[win-core] WARN: optional media tools unavailable (${detail}). Video cases that will skip: ${VIDEO_TEST_CASES.join(' | ')}.`,
+      `[win-core] WARN: optional media tools unavailable (${detail}).${skipNote}`,
     );
   }
 

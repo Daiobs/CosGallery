@@ -44,6 +44,11 @@ function hasNonEmptyQueryValue(value: unknown): boolean {
   return false;
 }
 
+/** True only for a single non-empty string query value (rejects repeated arrays to match LocalReviewView). */
+function isNonEmptySingleQueryValue(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
 function isFromUnpackQuery(value: unknown): boolean {
   return hasQueryToken(value, 'unpack');
 }
@@ -54,7 +59,7 @@ export function admissionDefaultDestination(route: Pick<RouteLocationNormalized,
   if (hasRetiredStage3Kind(route.query.kind) || hasRetiredCostuanWorkspace(route.query.workspace)) {
     return { name: 'upstream-radar', query: {}, hash: '', replace: true };
   }
-  if (isExactSingleQueryToken(route.query.kind, 'admission') && hasNonEmptyQueryValue(route.query.planId)) {
+  if (isExactSingleQueryToken(route.query.kind, 'admission') && isNonEmptySingleQueryValue(route.query.planId)) {
     return { name: 'local-review', ...context };
   }
   // Guardrail 1 (D1-a): Explicitly preserve legacy ?collection=<id> and ?from=unpack deep links to local workspace.

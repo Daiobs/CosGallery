@@ -299,7 +299,6 @@ describe('Governance Stage 2 — Module 2: Work Identity & Display Rule Unificat
         primary_local_work_id: localRow.id,
         title_policy: 'manual'
       });
-      // Preserves legacy no-manual-decision coverage (0 synthetic decision rows) and settles task 50
       // Preserves legacy no-manual-decision coverage (0 synthetic decision rows)
       expect(db.prepare('SELECT COUNT(*) AS cnt FROM archive_catalog_work_decisions').get()).toEqual({ cnt: 0 });
     } finally {

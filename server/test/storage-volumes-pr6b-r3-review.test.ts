@@ -228,11 +228,6 @@ describe.sequential('Wave 6 PR #6B third review: R3-01..R3-04 targeted counter-e
         { order: 2, sourceOrder: 'NO.002', label: 'Missing Beta', fileName: '002.7z' }
       ]
     });
-    const { creatorId: creatorUnbridgedId } = seedCreatorWithAcceptedSource(env, {
-      name: 'CreatorUnbridgedR301',
-      postId: 'r301-u',
-      works: [{ order: 1, sourceOrder: 'NO.001', label: 'Unbridged', fileName: '001.7z' }]
-    });
 
     const catalogService = new env.ArchiveCatalogService(env.conn);
     await catalogService.reconcileLocalRoot(env.dirs.GALLERY_ROOT, undefined, { volumeId: 1 });
@@ -294,7 +289,6 @@ describe.sequential('Wave 6 PR #6B third review: R3-01..R3-04 targeted counter-e
 
     // Vol B ledger STILL 100% untouched after Vol A reconcile!
     expect(snapshotVolBLedger()).toEqual(volBBefore);
-    expect(creatorUnbridgedId).toBeGreaterThan(0);
   });
 
   it('R3-01b: retired HTTP POST /api/archive-bridge/metadata-tasks/finalize-selected returns 404 and pipeline rejects disabled Vol B with VOLUME_DISABLED and zero DB mutation', async () => {

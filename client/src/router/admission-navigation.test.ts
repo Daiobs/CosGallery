@@ -85,6 +85,9 @@ describe('creator admission routing compatibility', () => {
       expect(router.currentRoute.value.query, duplicateUrl).toEqual({});
       expect(router.currentRoute.value.hash, duplicateUrl).toBe('');
     }
+    // Repeated planId array must not match local-review (aligns with LocalReviewView exact single-string target check)
+    await router.push('/creator-admission?kind=admission&planId=p1&planId=p2');
+    expect(router.currentRoute.value.name).toBe('upstream-radar');
     await router.push('/creator-admission/staging');
     expect(router.currentRoute.value.name).toBe('upstream-staging');
     expect(router.currentRoute.value.meta.admission).toBe(true);

@@ -12,7 +12,6 @@ import { tableExists } from '../db/schema-compat.js';
 import {
   normalizeCreatorFolderOccupationKey,
   PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER,
-  PRIMARY_VOLUME_ID,
   resolveVolumeIdByRootPath,
   type StorageVolumeIdentityMeta
 } from '../db/storage-volume-bootstrap.js';

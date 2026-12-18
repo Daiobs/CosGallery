@@ -1,3 +1,11 @@
+const { fetchArchiveCatalogMock } = vi.hoisted(() => ({
+  fetchArchiveCatalogMock: vi.fn()
+}));
+
+vi.mock('../api/gallery', () => ({
+  fetchArchiveCatalog: fetchArchiveCatalogMock
+}));
+
 vi.mock('../components/ManagedCreatorRoster.vue', () => ({
   default: { name: 'ManagedCreatorRoster', template: '<div data-test="managed-roster-slot" />' }
 }));
@@ -12,13 +20,45 @@ import ArchiveCatalogView from './ArchiveCatalogView.vue';
 
 enableAutoUnmount(afterEach);
 
+const emptyCatalogResponse = {
+  summary: {
+    creators: 0,
+    liked: 0,
+    kept: 0,
+    unsetPreference: 0,
+    r15: 0,
+    r18: 0,
+    unclassified: 0,
+    creatorsWithSources: 0,
+    sourceCollections: 0,
+    remoteWorks: 0,
+    localWorks: 0,
+    matchedWorks: 0,
+    creatorsWithLocalWorks: 0,
+    creatorsWithoutLocalWorks: 0,
+    unlinkedLocalFolders: 0,
+    missingWorks: 0,
+    unresolvedLocalWorks: 0
+  },
+  items: [],
+  total: 0,
+  page: 1,
+  limit: 1
+};
+
 describe('ArchiveCatalogView', () => {
+  let fetchSpy: ReturnType<typeof vi.spyOn>;
+
   afterEach(() => {
+    fetchSpy.mockRestore();
     vi.useRealTimers();
     Object.defineProperty(document, 'hidden', { configurable: true, value: false });
   });
 
   beforeEach(() => {
+    fetchArchiveCatalogMock.mockReset();
+    fetchArchiveCatalogMock.mockResolvedValue(emptyCatalogResponse);
+    fetchSpy = vi.spyOn(globalThis, 'fetch');
     sessionStorage.clear();
     setActivePinia(createPinia());
   });
@@ -193,16 +233,32 @@ describe('ArchiveCatalogView', () => {
     });
     await router.push('/archive-catalog');
     await router.isReady();
-    const root = mount(defineComponent({ template: '<RouterView />' }), { global: { plugins: [router] } });
+    const root = mount(defineComponent({ template: '<RouterView />' }), {
+      global: {
+        plugins: [router],
+        stubs: {
+          ResourceCatalog: {
+            props: ['creatorId', 'globalScope'],
+            template: '<section data-test="resource-stub">{{ creatorId ?? "all" }}</section>'
+          }
+        }
+      }
+    });
     await flushPromises();
     expect(root.findAll('[aria-label="账本工作区"] button').map(btn => btn.text())).toEqual(['博主库', '资源目录']);
     expect(root.findComponent({ name: 'ManagedCreatorRoster' }).exists()).toBe(true);
     await root.get('[data-test="workspace-resources"]').trigger('click');
     await flushPromises();
     expect(root.get('[data-test="workspace-resources"]').attributes('aria-pressed')).toBe('true');
+    expect(root.find('[data-test="resource-stub"]').exists()).toBe(true);
     await root.get('[data-test="workspace-roster"]').trigger('click');
     await flushPromises();
     expect(root.get('[data-test="workspace-roster"]').attributes('aria-pressed')).toBe('true');
     expect(router.currentRoute.value.path).toBe('/archive-catalog');
+    expect(fetchArchiveCatalogMock).toHaveBeenCalledTimes(1);
+    expect(fetchArchiveCatalogMock).toHaveBeenCalledWith({ page: 1, limit: 1 });
+    const rawFetchUrls = fetchSpy.mock.calls.map(([input]) => String(input));
+    expect(rawFetchUrls).toEqual([]);
+    expect(rawFetchUrls.some(url => /\/(?:local-ingest|download-tasks|metadata-tasks|creator-sync|source-reuse)\b/.test(url))).toBe(false);
   });
 });

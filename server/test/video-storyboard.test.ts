@@ -32,6 +32,20 @@ function createDeferred<T = void>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
+async function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      })
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 describe('runProcessBinaryWithTimeout', () => {
   it('preserves raw binary PNG bytes without UTF-8 corruption and supports AbortSignal cancellation', async () => {
     const { runProcessBinaryWithTimeout } = await import('../src/utils/run-process.js');
@@ -595,30 +609,71 @@ describe.sequential('video storyboard HTTP delivery, warm cache, auth gating, an
     const image = await seedVideo({ name: 'clip-singleflight', durationMs: 40_000 });
     const singleflightStarted = createDeferred<void>();
     const gate = createDeferred<void>();
-    runBinaryMock.mockImplementationOnce(async () => {
+    let singleflightSignal: AbortSignal | undefined;
+    // Pause p1 inside generateVideoStoryboard BEFORE writeVersionedDerivative acquires withDerivativeOutputWrite,
+    // so concurrent cold peers pass findReadyVideoStoryboard and deterministically join storyboards singleflight.
+    const origAssertSpace = diskSpaceGuard.assertSufficientSpace.bind(diskSpaceGuard);
+    const spaceGateSpy = vi.spyOn(diskSpaceGuard, 'assertSufficientSpace').mockImplementationOnce(async (opts) => {
       singleflightStarted.resolve();
       await gate.promise;
-      return {
-        stdout: syntheticSpritePng,
-        stderr: '',
-        code: 0,
-        signal: null,
-        stdoutTruncated: false,
-        stderrTruncated: false
-      };
+      return origAssertSpace(opts);
     });
+    runBinaryMock.mockImplementationOnce(
+      async (_cmd: string, _args: string[], _timeoutMs?: number, opts?: { signal?: AbortSignal }) => {
+        singleflightSignal = opts?.signal;
+        return {
+          stdout: syntheticSpritePng,
+          stderr: '',
+          code: 0,
+          signal: null,
+          stdoutTruncated: false,
+          stderrTruncated: false
+        };
+      }
+    );
 
-    const p1 = fetch(`${origin}/api/gallery/media/${image.id}/storyboard`);
-    const p2 = fetch(`${origin}/api/gallery/media/${image.id}/storyboard`);
-    await Promise.race([
-      singleflightStarted.promise,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Expected singleflight FFmpeg invocation to start')), 5000))
-    ]);
-    gate.resolve();
-    const [r1, r2] = await Promise.all([p1, p2]);
-    expect(r1.status).toBe(200);
-    expect(r2.status).toBe(200);
-    expect(runBinaryMock).toHaveBeenCalledTimes(1);
+    const p1Controller = new AbortController();
+    const p1 = fetch(`${origin}/api/gallery/media/${image.id}/storyboard`, {
+      signal: p1Controller.signal
+    }).catch(() => undefined);
+    let peerSpy: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      await withTimeout(singleflightStarted.promise, 2500, 'Expected singleflight storyboard generation to start');
+
+      const origAssertOnline = volumeResolver.assertOnlineLocalPathForImage.bind(volumeResolver);
+      let peerColdChecks = 0;
+      const peersJoined = createDeferred<void>();
+      peerSpy = vi.spyOn(volumeResolver, 'assertOnlineLocalPathForImage').mockImplementation((record) => {
+        const resolved = origAssertOnline(record);
+        peerColdChecks += 1;
+        if (peerColdChecks >= 2) peersJoined.resolve();
+        return resolved;
+      });
+
+      // Launch two concurrent cold peers while p1 is blocked inside singleflight; both miss warm cache and join waiters.
+      const p2 = fetch(`${origin}/api/gallery/media/${image.id}/storyboard`);
+      const p3 = fetch(`${origin}/api/gallery/media/${image.id}/storyboard`);
+      await withTimeout(peersJoined.promise, 2500, 'Expected concurrent peer requests to enter cold singleflight path');
+      // Yield one turn so synchronous entry.waiters += 1 & close-listener registration complete for p2 and p3.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      // Disconnecting p1 while p2 & p3 remain attached MUST NOT abort the shared job (proves waiters >= 2).
+      p1Controller.abort();
+      await p1;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      gate.resolve();
+      const [r2, r3] = await Promise.all([p2, p3]);
+      expect(r2.status).toBe(200);
+      expect(r3.status).toBe(200);
+      expect(peerColdChecks).toBe(2);
+      expect(singleflightSignal?.aborted).toBe(false);
+      expect(runBinaryMock).toHaveBeenCalledTimes(1);
+    } finally {
+      gate.resolve();
+      peerSpy?.mockRestore();
+      spaceGateSpy.mockRestore();
+    }
 
     // Client disconnect aborts sole in-flight FFmpeg signal
     const image2 = await seedVideo({ name: 'clip-abort', durationMs: 40_000 });
@@ -655,15 +710,9 @@ describe.sequential('video storyboard HTTP delivery, warm cache, auth gating, an
       signal: clientController.signal
     }).catch(() => undefined);
 
-    await Promise.race([
-      abortExecStarted.promise,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Expected FFmpeg execution to start before disconnect')), 5000))
-    ]);
+    await withTimeout(abortExecStarted.promise, 2500, 'Expected FFmpeg execution to start before disconnect');
     clientController.abort();
-    await Promise.race([
-      aborted.promise,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Expected FFmpeg signal abort on disconnect')), 5000))
-    ]);
+    await withTimeout(aborted.promise, 2500, 'Expected FFmpeg signal abort on disconnect');
     expect(capturedSignal?.aborted).toBe(true);
     await reqPromise;
   });

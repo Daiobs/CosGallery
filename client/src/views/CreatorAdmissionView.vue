@@ -165,7 +165,13 @@ onUnmounted(() => {
 watch(() => route.fullPath, () => {
   if (!route.matched.some(record => record.name === 'creator-admission')) return;
   if (module.value === 'local') {
-    if (route.name === 'local-review' && !isExactSingleQueryToken(route.query.kind, 'admission')) return;
+    if (
+      route.name === 'local-review' &&
+      (!isExactSingleQueryToken(route.query.kind, 'admission') ||
+        (route.query.planId !== undefined && typeof route.query.planId !== 'string'))
+    ) {
+      return;
+    }
     localLocation.value = route.fullPath;
   }
   else if (module.value === 'radar') radarLocation.value = route.fullPath;

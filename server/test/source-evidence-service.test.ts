@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { schemaSql } from '../src/db/schema.js';
 import { sourceEvidenceSchemaSql } from '../src/db/source-evidence-schema.js';
+import { checkedIdentityEvidence } from '../src/services/costuan-identity-evidence.js';
 import { SourceEvidenceService } from '../src/services/source-evidence-service.js';
 
 describe('source evidence persists independently from precise catalog and admission',()=>{
@@ -37,6 +38,33 @@ describe('source evidence persists independently from precise catalog and admiss
     expect(item).toMatchObject({identityState:'confirmed',creatorId:1,completeness:'partial'});
     expect(create('later',{rawDirectoryText:'unknown'})).toMatchObject({identityState:'confirmed'});
     expect(table('archive_catalog_collections')).toEqual([]);
+  });
+  it.each([
+    ['pageUrl', 'https://www.costuan.com/101.html', 'conflict'],
+    ['pageUrl', 'https://costuan.com.evil.test/100.html', 'conflict'],
+    ['pageUrl', 'http://www.costuan.com/100.html', 'conflict'],
+    ['pageUrl', 'https://someone@www.costuan.com/100.html', 'throw'],
+    ['pageUrl', 'https://www.costuan.com/100.html?other=1', 'conflict'],
+    ['pageUrl', 'https://www.costuan.com/100.html#fragment', 'direct-only'],
+    ['tagUrl', 'https://other.test/tag/5', 'conflict'],
+    ['tagUrl', 'https://www.costuan.com/100.html', 'conflict'],
+    ['tagUrl', 'https://www.costuan.com/tag/5#another', 'direct-only'],
+    ['tagUrl', 'https://www.costuan.com/tag/5?creator=another', 'conflict']
+  ] as const)('fails closed on invalid or spoofed costuan identityEvidence URL %s=%s', (field, value, saveOutcome) => {
+    const evidence = {
+      version: 1 as const,
+      pageUrl: field === 'pageUrl' ? value : 'https://www.costuan.com/100.html',
+      creatorTags: [{ name: 'Evidence', url: field === 'tagUrl' ? value : 'https://www.costuan.com/tag/5' }]
+    };
+    expect(() => checkedIdentityEvidence(evidence, '100')).toThrow(/证据无效/);
+    const before = business();
+    if (saveOutcome === 'throw') {
+      expect(() => create(`bad-identity-${field}-${value}`, { identityEvidence: evidence })).toThrow(/不含认证信息/);
+    } else if (saveOutcome === 'conflict') {
+      const saved = create(`bad-identity-${field}-${value}`, { identityEvidence: evidence });
+      expect(saved.identityState).toBe('conflict');
+    }
+    expect(business()).toEqual(before);
   });
   it('manually confirms a concrete unknown-platform page and persists decision across service instances',()=>{
     const item=create('manual',{platform:'ecytt',pageUrl:'https://example.test/entry',rawDirectoryText:''});

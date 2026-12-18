@@ -77,7 +77,7 @@ Private copied databases, endpoint bodies and manifests remain Git-ignored.
   for the fixture's task-page sample. Send `stop` on stdin after browser checks.
 - `scripts/perf/startup-check-probe.mjs`: optional preload measurement of the
   original SQLite FK/integrity calls; it executes, rather than mocks, each call.
-- `scripts/perf/catalog-browser.mjs`: GET-only isolated browser requests and
+- `scripts/perf/catalog-browser.mjs` (retired in Phase 2B): GET-only isolated browser requests and
   four-workspace read interactions; baseline slow combination only once, after
   warmup plus three measured loads. DOM readiness is not reported as FCP.
 

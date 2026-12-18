@@ -850,62 +850,7 @@ describe.sequential('Wave 6 PR #6C: multi-volume management, drive-letter rebind
 
     await expect(admissionService.apply(confirmedPlanC)).rejects.toBeInstanceOf(env.AdmissionPlanVolumeMismatchError);
 
-    // 7. Download task claim() filters out creators whose owning volume is read-only / disabled
-    const nowIso9 = new Date().toISOString();
-    const vol2ReadOnlyCreatorId = new env.ManagedCreatorService(env.db, env.dirs.GALLERY_ROOT).create({
-      name: 'ReadOnlyVolCreator',
-      rating: 'R15',
-      preference: 'liked'
-    }).id;
-    env.db
-      .prepare(
-        `INSERT INTO archive_catalog_local_creator_folders
-           (creator_id, root_path, relative_path, absolute_path, folder_name, match_status, match_method, is_active, volume_id, scanned_at, created_at, updated_at)
-         VALUES (?, ?, 'ReadOnlyVolCreator', ?, 'ReadOnlyVolCreator', 'matched', 'manual', 1, ?, ?, ?, ?)`
-      )
-      .run(vol2ReadOnlyCreatorId, vol2Shifted, path.join(vol2Shifted, 'ReadOnlyVolCreator'), vol2Id, nowIso9, nowIso9, nowIso9);
-
-    const srcColId9 = Number(
-      env.db
-        .prepare(
-          `INSERT INTO archive_catalog_collections (creator_id, source, source_collection_id, title, observed_at, created_at, updated_at)
-           VALUES (?, 'synthetic', 'mv09-col-1', 'Source Col', ?, ?, ?)`
-        )
-        .run(vol2ReadOnlyCreatorId, nowIso9, nowIso9, nowIso9).lastInsertRowid
-    );
-    const workId9 = Number(
-      env.db
-        .prepare(
-          `INSERT INTO archive_catalog_works (creator_id, display_title, created_at, updated_at)
-           VALUES (?, 'Remote Set 1', ?, ?)`
-        )
-        .run(vol2ReadOnlyCreatorId, nowIso9, nowIso9).lastInsertRowid
-    );
-    const srcWorkId9 = Number(
-      env.db
-        .prepare(
-          `INSERT INTO archive_catalog_source_works (work_id, collection_id, source, source_work_id, source_order, source_title, is_active, first_seen_at, last_seen_at)
-           VALUES (?, ?, 'synthetic', 'mv09-sw-1', 1, 'Remote Set 1', 1, ?, ?)`
-        )
-        .run(workId9, srcColId9, nowIso9, nowIso9).lastInsertRowid
-    );
-    const dlTaskId = Number(
-      env.db
-        .prepare(
-          `INSERT INTO archive_catalog_download_tasks (source_work_id, provider, target_root, target_relative_directory, target_filename, status, created_at, updated_at)
-           VALUES (?, 'baidu', ?, 'ReadOnlyVolCreator', '001.zip', 'pending', ?, ?)`
-        )
-        .run(srcWorkId9, env.dirs.INBOX_PRIMARY, nowIso9, nowIso9).lastInsertRowid
-    );
-    env.db
-      .prepare(
-        `INSERT INTO archive_catalog_deliveries
-           (collection_id, provider, delivery_key, delivery_type, status, source_folder_name, destination_path, first_seen_at, last_seen_at)
-         VALUES (?, 'baidu', 'mv09-del-1', 'owned-folder', 'saved', 'ReadOnlyVolCreator', '/cos/ReadOnlyVolCreator', ?, ?)`
-      )
-      .run(srcColId9, nowIso9, nowIso9);
-
-    // Switch Vol 2 to read_only_archive and verify accessMode & isWritable reflect non-writable archive mode.
+    // 7. Switch Vol 2 to read_only_archive and verify accessMode & isWritable reflect non-writable archive mode.
     const { volumeManagementService } = await import('../src/services/volume-management-service.js');
     const updatedVol2 = await volumeManagementService.updateVolume(vol2Id, {
       accessMode: 'read_only_archive'
