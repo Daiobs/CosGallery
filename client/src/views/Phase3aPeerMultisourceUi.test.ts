@@ -588,7 +588,7 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & R
     // Call 1: 201 partial peer skip (101 created, 201 skipped!)
     // Call 2: Force retry ONLY skipped entry 201 into the same batchId '2026-12-18-b9'
     // Call 3: REAL RequestError 409 PEER_SOURCE_ALREADY_IN_FLIGHT on whole-creator enqueue
-    // Call 4: Force retry whole-creator with pinned subscriptionId even after switching views
+    // Call 4: Force retry whole-creator with pinned subscriptionId & target batchId
     apiMocks.createOrAppendUpstreamStagingBatch
       .mockResolvedValueOnce({
         batch: { id: '2026-12-18-b9' },
@@ -1597,5 +1597,209 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & R
       .findAll('[data-test="vault-source-select"] option')
       .map((o) => o.attributes('value'));
     expect(viewEnvOptions).toEqual(expect.arrayContaining(['ecytt', 'costuan', 'synth-gamma']));
+  });
+
+  it('[P2-R2-1] resets active source filter to all and refetches when filtered source leaves visibleSources', async () => {
+    localStorage.setItem('cosgallery:radar-view-mode', 'creators');
+    let betaRemoved = false;
+    apiMocks.fetchUpstreamSources.mockImplementation(async () => ({
+      sources: [
+        makeSource({ source: 'ecytt', displayName: 'Synth Ecytt', subscriptionCount: 1 }),
+        makeSource({
+          source: 'synth-beta',
+          displayName: 'Synth Beta',
+          enabled: false,
+          mirrorDomains: [],
+          activeDomain: null,
+          subscriptionCount: betaRemoved ? 0 : 1
+        })
+      ]
+    }));
+    const ecyttItem = makeOverviewItem({ subscriptionId: 1, source: 'ecytt', creatorId: 11, creatorName: 'EcyttKeptCreator' });
+    const betaItem = makeOverviewItem({
+      subscriptionId: 2,
+      source: 'synth-beta',
+      creatorId: 22,
+      creatorName: 'BetaLastCreator',
+      sourceCollectionId: 'post:8002',
+      wpPostId: 8002
+    });
+    apiMocks.fetchUpstreamOverview.mockImplementation(async (source?: string) => {
+      const activeItems = betaRemoved ? [ecyttItem] : [ecyttItem, betaItem];
+      return {
+        items: source ? activeItems.filter((item) => item.source === source) : activeItems
+      };
+    });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue(emptyFeed());
+    apiMocks.fetchCreatorReconciliation.mockImplementation(async (cid: number, source?: string) =>
+      cid === 22 || source === 'synth-beta'
+        ? makeReconciliation({ creatorId: 22, creatorName: 'BetaLastCreator', source: 'synth-beta', subscriptionId: 2 })
+        : makeReconciliation({ creatorId: 11, creatorName: 'EcyttKeptCreator', source: 'ecytt', subscriptionId: 1 })
+    );
+    apiMocks.deleteUpstreamSubscription.mockImplementation(async () => {
+      betaRemoved = true;
+      return { deleted: true };
+    });
+
+    const { wrapper } = await mountRadar();
+    expect(wrapper.find('[data-test="radar-source-filter-bar"]').exists()).toBe(true);
+
+    // Filter to synth-beta -> shows only BetaLastCreator
+    await wrapper.get('[data-test="radar-source-filter-synth-beta"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="creator-row-22"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="creator-row-11"]').exists()).toBe(false);
+
+    // Remove synth-beta's last subscription (synth-beta stays in sources[] with subscriptionCount=0,
+    // so it drops out of visibleSources and hides the filter bar).
+    await wrapper.get('[data-test="creator-actions-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="remove-subscription-btn"]').trigger('click');
+    await wrapper.get('[data-test="confirm-remove-subscription-btn"]').trigger('click');
+    await flushPromises();
+
+    // Filter bar is now hidden, AND loadAll() MUST have reset to 'all' and refetched ecytt!
+    expect(wrapper.find('[data-test="radar-source-filter-bar"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="creator-row-11"]').exists()).toBe(true);
+    expect(apiMocks.fetchUpstreamOverview).toHaveBeenLastCalledWith(undefined);
+  });
+
+  it('[P2-R2-2] clears stale peer-skip details & override button when an unrelated write action fails', async () => {
+    apiMocks.fetchUpstreamSources.mockResolvedValue({
+      sources: [
+        makeSource({ source: 'ecytt', displayName: 'Synth Ecytt', subscriptionCount: 1 }),
+        makeSource({
+          source: 'synth-beta',
+          displayName: 'Synth Beta',
+          mirrorDomains: ['synth-beta.example'],
+          activeDomain: 'synth-beta.example',
+          subscriptionCount: 1
+        })
+      ]
+    });
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [
+        makeOverviewItem({ subscriptionId: 1, source: 'ecytt', creatorId: 11 }),
+        makeOverviewItem({ subscriptionId: 2, source: 'synth-beta', creatorId: 11 })
+      ]
+    });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({
+      creators: [
+        {
+          subscriptionId: 1,
+          creatorId: 11,
+          creatorName: 'SynthDualCreator',
+          source: 'ecytt',
+          localWorkCount: 5,
+          lastModifiedGmt: '2026-12-18T00:00:00',
+          lastUpdateNote: null,
+          reliableHighWaterMark: null,
+          isUnbaselined: false,
+          totalNetMissing: 1,
+          unscheduledNetMissing: 1,
+          newNetMissingCount: 1,
+          historicalNetMissingCount: 0,
+          entries: [
+            {
+              entryId: 101,
+              sourceOrder: 12,
+              sourceOrderLabel: 'NO.012',
+              cleanTitle: '碧蓝航线 柴郡',
+              mediaSummary: '30P 120MB',
+              declaredImages: 30,
+              declaredVideos: 0,
+              declaredBytes: 125829120,
+              firstSeenAt: '2026-12-18T00:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            }
+          ]
+        },
+        {
+          subscriptionId: 2,
+          creatorId: 11,
+          creatorName: 'SynthDualCreator',
+          source: 'synth-beta',
+          localWorkCount: 5,
+          lastModifiedGmt: '2026-12-18T00:00:00',
+          lastUpdateNote: null,
+          reliableHighWaterMark: null,
+          isUnbaselined: false,
+          totalNetMissing: 1,
+          unscheduledNetMissing: 1,
+          newNetMissingCount: 1,
+          historicalNetMissingCount: 0,
+          entries: [
+            {
+              entryId: 201,
+              sourceOrder: 5,
+              sourceOrderLabel: 'NO.005',
+              cleanTitle: '碧蓝航线 柴郡',
+              mediaSummary: '25P 90MB',
+              declaredImages: 25,
+              declaredVideos: 0,
+              declaredBytes: 94371840,
+              firstSeenAt: '2026-12-18T00:00:00.000Z',
+              isHistorical: false,
+              stagingStatus: null,
+              stagingBatchId: null,
+              isUpstreamPlaceholder: false
+            }
+          ]
+        }
+      ],
+      totalCreators: 1,
+      totalEntries: 2,
+      totalNewEntries: 2,
+      totalPlaceholderEntries: 0,
+      inFlightExcludedCount: 0
+    });
+    apiMocks.createOrAppendUpstreamStagingBatch.mockResolvedValueOnce({
+      batch: { id: '2026-12-18-b1' },
+      createdCount: 1,
+      skippedActiveCount: 0,
+      skippedPeerInFlightCount: 1,
+      skippedPeerInFlightEntries: [
+        {
+          entryId: 201,
+          creatorId: 11,
+          creatorName: 'SynthDualCreator',
+          source: 'synth-beta',
+          sourceOrder: 5,
+          cleanTitle: '碧蓝航线 柴郡',
+          peerMatches: [
+            {
+              source: 'ecytt',
+              subscriptionId: 1,
+              entryId: 101,
+              sourceOrderLabel: 'NO.012',
+              stagingStatus: 'pending',
+              stagingBatchId: '2026-12-18-b1'
+            }
+          ]
+        }
+      ],
+      creatorCount: 1
+    });
+    apiMocks.ignoreUpstreamEntries.mockRejectedValueOnce(new Error('模拟忽略接口失败'));
+
+    const { wrapper } = await mountRadar();
+
+    // 1. Trigger 201 partial peer skip -> populates lastPeerSkipEntries & pendingPeerDuplicateRetry
+    await wrapper.get('[data-test="feed-entry-check-101"]').setValue(true);
+    await wrapper.get('[data-test="feed-entry-check-201"]').setValue(true);
+    await wrapper.get('[data-test="cart-submit-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="peer-skip-notice"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="force-peer-duplicate-btn"]').exists()).toBe(true);
+
+    // 2. Click unrelated write action (ignore entry 201) which fails -> radar-error shows ONLY the ignore error,
+    //    with NO stale peer-skip-error-details and NO stale force-peer-duplicate-btn!
+    await wrapper.get('[data-test="feed-ignore-entry-201"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="radar-error"]').text()).toContain('模拟忽略接口失败');
+    expect(wrapper.find('[data-test="peer-skip-error-details"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="force-peer-duplicate-btn"]').exists()).toBe(false);
   });
 });

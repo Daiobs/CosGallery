@@ -315,7 +315,11 @@
       >
         <div class="space-y-0.5">
           <span>{{ error }}</span>
-          <div v-if="lastPeerSkipEntries.length > 0" class="text-[0.72rem] opacity-90" data-test="peer-skip-error-details">
+          <div
+            v-if="pendingPeerDuplicateRetry && lastPeerSkipEntries.length > 0"
+            class="text-[0.72rem] opacity-90"
+            data-test="peer-skip-error-details"
+          >
             {{ formatPeerSkipEntriesSummary(lastPeerSkipEntries) }}
           </div>
         </div>
@@ -836,6 +840,7 @@ const lastAmbiguousSkipTargets = ref<SkippedAmbiguousStagingTarget[]>([]);
 
 function switchCartToNewBatch() {
   targetStagingBatchId.value = '';
+  clearPendingPeerDuplicateState();
 }
 
 function clearCartSelection() {
@@ -1172,10 +1177,10 @@ async function loadAll() {
     sources.value = srcRes.sources;
     if (
       selectedSourceFilter.value !== 'all' &&
-      !srcRes.sources.some((s) => s.source === selectedSourceFilter.value)
+      !visibleSources.value.some((s) => s.source === selectedSourceFilter.value)
     ) {
       selectedSourceFilter.value = 'all';
-      // Filter source vanished: re-fetch unfiltered all-source view so UI never stays stuck on stale filtered rows.
+      // Filter source left visibleSources (e.g. removed last sub or cleared mirrors): re-fetch unfiltered all-source view.
       await loadAll();
       return;
     }
@@ -1231,7 +1236,7 @@ async function selectCreator(
   confirmingRemoveSubId.value = null;
   confirmingIgnoreAllMissing.value = false;
   error.value = '';
-  pendingPeerDuplicateRetry.value = null;
+  clearPendingPeerDuplicateState();
 
   const creatorSubs = overview.value.filter((item) => item.creatorId === creatorId);
   const filteredCreatorSubs = filteredOverview.value.filter((item) => item.creatorId === creatorId);
@@ -1341,7 +1346,7 @@ async function saveConfig(payload: {
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
-  pendingPeerDuplicateRetry.value = null;
+  clearPendingPeerDuplicateState();
   loading.value = true;
   try {
     await updateUpstreamSource(targetSource, {
@@ -1428,7 +1433,7 @@ async function commitColdStartSelections(bindings: ColdStartBindingSubmission[],
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
-  pendingPeerDuplicateRetry.value = null;
+  clearPendingPeerDuplicateState();
   try {
     const res = await commitUpstreamBindings(targetSource, bindings);
     notice.value = `已成功绑定 ${res.boundCount} 位博主（${targetSource}），可点击「检查新更新」拉取最新目录清单。`;
@@ -1453,7 +1458,7 @@ async function runSync(options: { creatorId?: number; source?: string; subscript
   error.value = '';
   notice.value = '';
   lastEnqueuedBatchId.value = null;
-  pendingPeerDuplicateRetry.value = null;
+  clearPendingPeerDuplicateState();
   try {
     const targetSources: string[] = [];
     if (options.source) {
@@ -1810,9 +1815,7 @@ async function retryPendingPeerDuplicateOverride() {
 
 async function ignoreEntryFromFeed(payload: { creatorId: number; source: string; entryId: number }) {
   loading.value = true;
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
   try {
     const res = await ignoreUpstreamEntries(payload.creatorId, {
       source: payload.source,
@@ -1919,6 +1922,7 @@ async function loadGlobalBacklogPreview() {
   backlogSource.value = targetSource;
   backlogLoading.value = true;
   error.value = '';
+  clearPendingPeerDuplicateState();
   try {
     const res = await fetchUpstreamBacklogPreview(targetSource);
     if (seq !== backlogPreviewSeq) return;
@@ -1938,9 +1942,7 @@ async function executeGlobalHwmCleanup(creators: BacklogPreviewHwmCreator[]) {
   const targetSource = backlogPreview.value?.source || backlogSource.value || 'ecytt';
   backlogWorking.value = true;
   backlogProgressText.value = '';
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
   try {
     const maxOrderByCreatorId: Record<string, number> = {};
     for (const c of creators) {
@@ -1967,9 +1969,7 @@ async function executeGlobalHwmRestore() {
   const targetSource = backlogPreview.value?.source || backlogSource.value || 'ecytt';
   backlogWorking.value = true;
   backlogProgressText.value = '';
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
   try {
     const res = await restoreUpstreamHistoricalBacklog(targetSource, {});
     notice.value = `已撤销 ${res.affectedCreators} 位博主的 ${res.restoredCount} 条历史旧账清理记录（${targetSource}，手工忽略条目保持不变）。`;
@@ -1987,9 +1987,7 @@ async function executeGlobalTier0Confirm(creators: BacklogPreviewTier0Creator[])
   if (!creators.length) return;
   const targetSource = backlogPreview.value?.source || backlogSource.value || 'ecytt';
   backlogWorking.value = true;
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
 
   const totalCreators = creators.length;
   let completedCreators = 0;
@@ -2039,9 +2037,7 @@ async function executeGlobalManualConfirm(groups: SelectedGlobalManualGroup[]) {
   if (!groups.length) return;
   const targetSource = backlogPreview.value?.source || backlogSource.value || 'ecytt';
   backlogWorking.value = true;
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
 
   const totalCreators = groups.length;
   let completedCreators = 0;
@@ -2094,9 +2090,7 @@ async function confirmAllLegacyOwned(confirmableItems: Array<{ entryId: number; 
   const rec = reconciliation.value;
   const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   confirming.value = true;
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
   try {
     const receipt = await submitCoverageInChunks(rec.creatorId, confirmableItems, {
       source: rec.source,
@@ -2126,9 +2120,7 @@ async function confirmManualSelectedBatch(manualItems: Array<{ entryId: number; 
   const rec = reconciliation.value;
   const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   confirming.value = true;
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
   try {
     const receipt = await submitCoverageInChunks(rec.creatorId, manualItems, {
       source: rec.source,
@@ -2163,9 +2155,7 @@ async function assignSingleCandidate(
   const rec = reconciliation.value;
   const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   confirming.value = true;
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
   try {
     const receipt = await confirmLegacyLocalCoverage(rec.creatorId, {
       source: rec.source,
@@ -2205,9 +2195,7 @@ async function ignoreSingleEntry(entryId: number) {
   const rec = reconciliation.value;
   const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   loading.value = true;
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
   try {
     const res = await ignoreUpstreamEntries(rec.creatorId, {
       source: rec.source,
@@ -2230,9 +2218,7 @@ async function ignoreBeforeOrderCutoff(cutoffOrder: number) {
   const rec = reconciliation.value;
   const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   loading.value = true;
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
   try {
     const res = await ignoreUpstreamEntries(rec.creatorId, {
       source: rec.source,
@@ -2254,9 +2240,7 @@ async function ignoreAllCurrentMissing() {
   const rec = reconciliation.value;
   const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   loading.value = true;
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
   try {
     const res = await ignoreUpstreamEntries(rec.creatorId, {
       source: rec.source,
@@ -2279,9 +2263,7 @@ async function unignoreSingleEntry(entryId: number) {
   const rec = reconciliation.value;
   const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   loading.value = true;
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
   try {
     const res = await unignoreUpstreamEntries(rec.creatorId, {
       source: rec.source,
@@ -2303,9 +2285,7 @@ async function unignoreAllEntries() {
   const rec = reconciliation.value;
   const passSubId = hasMultipleSameSourceSubscriptions(rec.creatorId, rec.source) ? rec.subscriptionId : undefined;
   loading.value = true;
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
   try {
     const res = await unignoreUpstreamEntries(rec.creatorId, {
       source: rec.source,
@@ -2326,9 +2306,7 @@ async function batchRemoveRosterSubscriptions() {
   const ids = rosterOnlyOverviewItems.value.map((i) => i.subscriptionId);
   if (!ids.length) return;
   loading.value = true;
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
   try {
     const res = await batchDeleteUpstreamSubscriptions(ids);
     confirmingBatchRemoveRoster.value = false;
@@ -2359,9 +2337,7 @@ async function removeCurrentSubscription() {
   const targetSubId = reconciliation.value.subscriptionId;
   const targetCreatorName = reconciliation.value.creatorName;
   loading.value = true;
-  error.value = '';
-  notice.value = '';
-  lastEnqueuedBatchId.value = null;
+  clearFeedbackMessages();
   try {
     await deleteUpstreamSubscription(targetSubId);
     confirmingRemoveSubId.value = null;

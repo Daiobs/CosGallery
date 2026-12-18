@@ -112,7 +112,7 @@
               v-if="preview.hwmCleanup.hwmAlreadyIgnoredCount > 0"
               type="button"
               class="btn-ghost text-xs"
-              :disabled="working"
+              :disabled="loading || working"
               data-test="backlog-hwm-restore-btn"
               @click="$emit('restore-hwm')"
             >
@@ -121,7 +121,7 @@
             <button
               type="button"
               class="btn-primary text-xs"
-              :disabled="working || selectedHwmCreatorIds.length === 0"
+              :disabled="loading || working || selectedHwmCreatorIds.length === 0"
               data-test="backlog-hwm-execute-btn"
               @click="$emit('execute-hwm', selectedHwmCreators)"
             >
@@ -231,7 +231,7 @@
             <button
               type="button"
               class="btn-primary text-xs"
-              :disabled="working || selectedTier0Creators.length === 0"
+              :disabled="loading || working || selectedTier0Creators.length === 0"
               data-test="backlog-tier0-execute-btn"
               @click="$emit('execute-tier0', selectedTier0Creators)"
             >
@@ -313,7 +313,7 @@
             <button
               type="button"
               class="btn-primary text-xs"
-              :disabled="working || selectedGlobalManualCount === 0"
+              :disabled="loading || working || selectedGlobalManualCount === 0"
               data-test="backlog-manual-execute-btn"
               @click="$emit('execute-manual', selectedGlobalManualByCreator)"
             >

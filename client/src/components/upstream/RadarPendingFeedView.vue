@@ -124,7 +124,7 @@
     </div>
 
     <div
-      v-else-if="!hasConfiguredDomain"
+      v-else-if="!hasSubscriptions && !hasConfiguredDomain"
       class="card space-y-2.5 p-6 text-center text-xs text-muted"
       data-test="feed-empty-no-domain"
     >

@@ -2017,7 +2017,7 @@ export class UpstreamRadarService {
 
   private resolveCreatorTargetSubscriptions(
     creatorId: number,
-    options: { source?: string; subscriptionId?: number; defaultToEcytt?: boolean }
+    options: { source?: string; subscriptionId?: number }
   ): { adapter: UpstreamSourceAdapter; subscriptions: SubscriptionRow[] } {
     if (options.subscriptionId !== undefined) {
       const sub = this.db

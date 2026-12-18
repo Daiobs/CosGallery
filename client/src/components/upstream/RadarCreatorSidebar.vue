@@ -148,7 +148,7 @@
     </div>
 
     <div
-      v-if="!hasConfiguredDomain"
+      v-if="overview.length === 0 && !hasConfiguredDomain"
       class="space-y-2 rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted"
       data-test="empty-no-domain-card"
     >
