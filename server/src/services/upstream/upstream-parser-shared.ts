@@ -188,15 +188,21 @@ const TRAILING_UNBRACKETED_MEDIA_RE =
   /(?:\s+|(?<=[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF)）】\]』」「》]))((?:(?:\d{1,5}(?:\s*\+\s*\d{1,5}){0,3})\s*(?:PP|MP4|MOV|GIF|JPG|PNG|PDF|P|V)|\d{1,5}(?:\.\d{1,3})?\s*(?:TB|GB|MB|KB|[MG]))(?:[\s/+,\-–—]{0,3}(?:(?:\d{1,5}(?:\s*\+\s*\d{1,5}){0,3})\s*(?:PP|MP4|MOV|GIF|JPG|PNG|PDF|P|V)|\d{1,5}(?:\.\d{1,3})?\s*(?:TB|GB|MB|KB|[MG]))){0,6})\s*$/iu;
 
 const MEDIA_STRICT_TOKEN_GRAMMAR =
-  '(?:(?:\\d{1,5}(?:\\s*\\+\\s*\\d{1,5}){0,3})\\s*(?:PP|MP4|MOV|JPG|PNG|GIF|PDF|P|V|KB|MB|GB|TB|K|M|G|T|B)|\\d{1,5}(?:\\.\\d{1,3})?\\s*(?:KB|MB|GB|TB|K|M|G|T|B)|V\\s*\\d{1,5}(?:\\.\\d{1,3})?\\s*(?:KB|MB|GB|TB|K|M|G|T|B))';
+  '(?:(?:\\d{1,5}(?:\\s*\\+\\s*\\d{1,5}){0,3})\\s*(?:PP|MP4|MOV|JPG|PNG|GIF|PDF|P|V|KB|MB|GB|TB|K|M|G|T|B)|\\d{1,5}(?:\\.\\d{1,3})?\\s*(?:KB|MB|GB|TB|K|M|G|T|B)|V\\s*\\d{1,5}(?:\\.\\d{1,3})?\\s*(?:KB|MB|GB|TB|M|G))';
 const STRICT_MEDIA_BODY_RE = new RegExp(
   `^${MEDIA_STRICT_TOKEN_GRAMMAR}(?:\\s*[\\s/+,\\-–—]\\s*${MEDIA_STRICT_TOKEN_GRAMMAR}){0,8}$`,
   'i'
 );
 
+const STANDALONE_MEDIA_FORMAT_TAG_RE = /^(?:MP4|MOV|AVI|MKV|PDF|V)$/i;
+
 function parseMediaTokenBody(
   innerRaw: string,
-  options: { allowTypoFallback: boolean; requireMultiOrExplicitSize?: boolean }
+  options: {
+    allowTypoFallback: boolean;
+    allowStandaloneFormatTags?: boolean;
+    requireMultiOrExplicitSize?: boolean;
+  }
 ): Omit<ParsedMediaTail, 'rawBracket'> | null {
   if (!innerRaw || !/\d/.test(innerRaw)) {
     return null;
@@ -204,10 +210,12 @@ function parseMediaTokenBody(
 
   const tokenRe =
     /(\d+(?:\s*\+\s*\d+)*)\s*(PP|MP4|MOV|GIF|JPG|PNG|PDF|TB|GB|MB|KB|P|V|T|G|M|K|B)|(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|T|G|M|K|B)/gi;
-  const compactCheck = innerRaw
-    .replace(tokenRe, '')
-    .replace(/[\s/+,\-–—]+/g, '')
-    .trim();
+  const residualAfterTokens = innerRaw.replace(tokenRe, ' ');
+  const compactCheck = residualAfterTokens.replace(/[\s/+,\-–—]+/g, '').trim();
+  const residualParts = residualAfterTokens
+    .split(/[\s/+,\-–—]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
 
   const tokens: Array<{ value: string; unit: string }> = [];
   let tok: RegExpExecArray | null;
@@ -220,7 +228,16 @@ function parseMediaTokenBody(
     }
   }
 
-  const hasStrictMatch = STRICT_MEDIA_BODY_RE.test(innerRaw) || (tokens.length > 0 && compactCheck.length === 0);
+  const hasStandaloneFormatMatch =
+    Boolean(options.allowStandaloneFormatTags) &&
+    tokens.length > 0 &&
+    residualParts.length > 0 &&
+    residualParts.every((part) => STANDALONE_MEDIA_FORMAT_TAG_RE.test(part)) &&
+    !tokens.some((t) => t.unit === 'B' || t.unit === 'K' || t.unit === 'T');
+  const hasStrictMatch =
+    STRICT_MEDIA_BODY_RE.test(innerRaw) ||
+    (tokens.length > 0 && compactCheck.length === 0) ||
+    hasStandaloneFormatMatch;
   const hasTypoFallback =
     options.allowTypoFallback &&
     !hasStrictMatch &&
@@ -290,14 +307,20 @@ export function parseMediaSummary(
   if (!trimmed) return null;
   const unwrapped = trimmed.replace(/^[\[【]\s*|\s*[\]】]{1,2}$/gu, '').trim();
   if (!unwrapped) return null;
-  return parseMediaTokenBody(unwrapped, { allowTypoFallback: true });
+  return parseMediaTokenBody(unwrapped, {
+    allowTypoFallback: true,
+    allowStandaloneFormatTags: true
+  });
 }
 
 export function extractMediaTailBracket(text: string): { strippedText: string; media: ParsedMediaTail | null } {
   const closedMatch = TRAILING_BRACKET_RE.exec(text);
   if (closedMatch) {
     const innerRaw = closedMatch[1]!.normalize('NFKC').trim();
-    const parsed = parseMediaTokenBody(innerRaw, { allowTypoFallback: true });
+    const parsed = parseMediaTokenBody(innerRaw, {
+      allowTypoFallback: true,
+      allowStandaloneFormatTags: true
+    });
     if (parsed) {
       return {
         strippedText: text.slice(0, closedMatch.index).trim(),
@@ -313,7 +336,10 @@ export function extractMediaTailBracket(text: string): { strippedText: string; m
   const unclosedMatch = TRAILING_UNCLOSED_BRACKET_RE.exec(text);
   if (unclosedMatch) {
     const innerRaw = unclosedMatch[1]!.normalize('NFKC').trim();
-    const parsed = parseMediaTokenBody(innerRaw, { allowTypoFallback: true });
+    const parsed = parseMediaTokenBody(innerRaw, {
+      allowTypoFallback: true,
+      allowStandaloneFormatTags: true
+    });
     if (parsed) {
       return {
         strippedText: text.slice(0, unclosedMatch.index).trim(),
@@ -335,6 +361,7 @@ export function extractMediaTailBracket(text: string): { strippedText: string; m
       const innerRaw = unbracketedMatch[1]!.normalize('NFKC').trim();
       const parsed = parseMediaTokenBody(innerRaw, {
         allowTypoFallback: false,
+        allowStandaloneFormatTags: false,
         requireMultiOrExplicitSize: true
       });
       if (parsed) {

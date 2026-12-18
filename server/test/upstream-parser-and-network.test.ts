@@ -8,6 +8,7 @@ import {
   parseEcyttCollectionHtml,
   parseEcyttCollectionTitle
 } from '../src/services/upstream/ecytt-parser.js';
+import { parseMediaSummary } from '../src/services/upstream/upstream-parser-shared.js';
 import {
   assertSafeUpstreamUrl,
   executeWithMirrorFailover,
@@ -335,6 +336,77 @@ describe('ecytt-parser: empirical 9-class edge cases & circuit breaker', () => {
       strippedText: '《主题G》',
       media: { declaredImages: 42, declaredVideos: 2, declaredBytes: 512 * 1024 * 1024 }
     });
+  });
+
+  it('Phase 4B: supports bracketed count-less format+size media tails without fabricating video count while guarding pure tags and unbracketed tails', () => {
+    expect(extractMediaTailBracket('SampleLatin 042 Special Clip [MP4-211MB]')).toMatchObject({
+      strippedText: 'SampleLatin 042 Special Clip',
+      media: {
+        mediaSummary: 'MP4-211MB',
+        declaredImages: null,
+        declaredVideos: null,
+        declaredBytes: 211 * 1024 * 1024
+      }
+    });
+    expect(extractMediaTailBracket('Studio Clip [MOV / 1.2GB]')).toMatchObject({
+      strippedText: 'Studio Clip',
+      media: {
+        mediaSummary: 'MOV / 1.2GB',
+        declaredImages: null,
+        declaredVideos: null,
+        declaredBytes: Math.round(1.2 * 1024 * 1024 * 1024)
+      }
+    });
+    expect(extractMediaTailBracket('Short Clip [MP4 211MB]')).toMatchObject({
+      strippedText: 'Short Clip',
+      media: { declaredImages: null, declaredVideos: null, declaredBytes: 211 * 1024 * 1024 }
+    });
+    expect(extractMediaTailBracket('Photobook [PDF-45MB]')).toMatchObject({
+      strippedText: 'Photobook',
+      media: { declaredImages: null, declaredVideos: null, declaredBytes: 45 * 1024 * 1024 }
+    });
+    expect(extractMediaTailBracket('Bonus [V-211MB]')).toMatchObject({
+      strippedText: 'Bonus',
+      media: { declaredImages: null, declaredVideos: null, declaredBytes: 211 * 1024 * 1024 }
+    });
+    expect(extractMediaTailBracket('Archive [AVI-850MB]')).toMatchObject({
+      strippedText: 'Archive',
+      media: { declaredImages: null, declaredVideos: null, declaredBytes: 850 * 1024 * 1024 }
+    });
+    expect(extractMediaTailBracket('Archive [MKV 1.5GB]')).toMatchObject({
+      strippedText: 'Archive',
+      media: { declaredImages: null, declaredVideos: null, declaredBytes: Math.round(1.5 * 1024 * 1024 * 1024) }
+    });
+    expect(extractMediaTailBracket('Mixed [30P MP4-211MB]')).toMatchObject({
+      strippedText: 'Mixed',
+      media: { declaredImages: 30, declaredVideos: null, declaredBytes: 211 * 1024 * 1024 }
+    });
+    expect(parseMediaSummary('[MP4-211MB]')).toMatchObject({
+      mediaSummary: 'MP4-211MB',
+      declaredImages: null,
+      declaredVideos: null,
+      declaredBytes: 211 * 1024 * 1024
+    });
+
+    // Strict negative guards: pure format/text brackets, ambiguous single-letter K/B, unknown prefix, and unbracketed format+size
+    for (const bad of [
+      'Clip [MP4]',
+      'Clip [MOV]',
+      'Clip [PDF]',
+      'Clip [高清]',
+      'Clip [MP4 2024]',
+      'Clip [MP4 4K]',
+      'Clip [V 2B]',
+      'Clip [XMP4-211MB]',
+      'Clip [MP4-高清-211MB]'
+    ]) {
+      expect(extractMediaTailBracket(bad).media, bad).toBeNull();
+    }
+    expect(parseMediaSummary('[MP4]')).toBeNull();
+    expect(parseMediaSummary('[高清]')).toBeNull();
+    // Unbracketed tail does NOT swallow leading standalone MP4 format token
+    const unbracketed = extractMediaTailBracket('Special Clip MP4-211MB');
+    expect(unbracketed.strippedText).toContain('MP4');
   });
 
   it('parses cold-start collection titles with primary names, parenthesized aliases, and counts', () => {

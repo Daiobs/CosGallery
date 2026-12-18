@@ -392,7 +392,7 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
     const costuanAdapter = getUpstreamAdapter('costuan');
     expect(costuanAdapter).toBeDefined();
     expect(costuanAdapter?.adapterKind).toBe('wordpress-b2');
-    expect(costuanAdapter?.supportsAutomatedStaging).toBe(false);
+    expect(costuanAdapter?.supportsAutomatedStaging).toBe(true);
     expect([...(costuanAdapter?.defaultCategorySlugs ?? [])]).toEqual(['meituheji', 'qzhj', 'xrhj']);
 
     const betaAdapter = registerTempAdapter({
@@ -561,7 +561,7 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
       expect.objectContaining({
         source: 'costuan',
         enabled: false,
-        supportsAutomatedStaging: false,
+        supportsAutomatedStaging: true,
         subscribedCreators: 0,
         ownedNetMissing: 0,
         unscheduledOwnedNetMissing: 0

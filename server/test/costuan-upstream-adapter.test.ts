@@ -22,6 +22,7 @@ import type { SafeArchiveUnpacker } from '../src/services/upstream/safe-archive-
 import { UpstreamNetworkError } from '../src/services/upstream/upstream-network.js';
 import type { UpstreamPasswordVault } from '../src/services/upstream/upstream-password-vault.js';
 import { isUpstreamMissingPlaceholder } from '../src/services/upstream/upstream-radar-service.js';
+import { requestTestApp } from './http-test-utils.js';
 
 const NOW = '2026-12-18T00:00:00.000Z';
 
@@ -592,6 +593,220 @@ describe('Phase 3B: Costuan B2 directory parser & title parser (pure unit matrix
     expect(r2P31Glued.entries).toHaveLength(1);
     expect(r2P31Glued.entries[0]).toMatchObject({ sourceOrder: 50, cleanTitle: '甘雨' });
   });
+
+  it('Phase 4B [post:583 class]: strips unbracketed compound region/category title modifiers in O(N), merges post title identity, strips cross-script bilingual names & sub-segments, preserves embeddedVol, and parses [MP4-211MB]', () => {
+    // 1. Unbracketed compound region/category leading modifiers stripped safely
+    expect(parseCostuanCollectionTitle('韩国美女SampleLatin한글이름合集[49套]')).toMatchObject({
+      primaryName: 'SampleLatin한글이름',
+      aliases: [],
+      declaredWorkCount: 49
+    });
+    expect(parseCostuanCollectionTitle('韩国美女SampleLatin 한글이름写真合集[49套]')).toMatchObject({
+      primaryName: 'SampleLatin 한글이름',
+      aliases: [],
+      declaredWorkCount: 49
+    });
+    expect(parseCostuanCollectionTitle('日本模特 SampleName 图集合集')).toMatchObject({
+      primaryName: 'SampleName'
+    });
+    expect(parseCostuanCollectionTitle('泰国网红 SampleThai 写真合集 [20套]')).toMatchObject({
+      primaryName: 'SampleThai',
+      declaredWorkCount: 20
+    });
+    expect(parseCostuanCollectionTitle('欧美美女 SampleEuro 写真合集')).toMatchObject({
+      primaryName: 'SampleEuro'
+    });
+    expect(parseCostuanCollectionTitle('韩模 SampleKr 合集 [15套]').primaryName).toBe('SampleKr');
+    expect(parseCostuanCollectionTitle('日模 SampleJp 合集 [15套]').primaryName).toBe('SampleJp');
+    expect(parseCostuanCollectionTitle('国模 SampleCn 合集 [15套]').primaryName).toBe('SampleCn');
+    expect(parseCostuanCollectionTitle('国模美女 SampleCnTwo 合集 [15套]').primaryName).toBe('SampleCnTwo');
+
+    // Fail-closed: non-region creator names & standalone generic words MUST NOT be over-stripped; O(N) ReDoS check
+    expect(parseCostuanCollectionTitle('美女SampleGirl 写真合集 [20套]').primaryName).toBe('美女SampleGirl');
+    expect(parseCostuanCollectionTitle('少女SampleGirl 合集 [10套]').primaryName).toBe('少女SampleGirl');
+    expect(parseCostuanCollectionTitle('美女 合集 [10套]').primaryName).toBe('美女');
+    expect(parseCostuanCollectionTitle('少女 合集 [10套]').primaryName).toBe('少女');
+    expect(parseCostuanCollectionTitle('韩国美女 合集 [10套]').primaryName.length).toBeGreaterThan(0);
+
+    const redosStart = performance.now();
+    parseCostuanCollectionTitle(`${'韩国美女'.repeat(40)}X`);
+    parseCostuanCollectionTitle(`${'日本模特韩模'.repeat(30)}合集`);
+    expect(performance.now() - redosStart).toBeLessThan(50);
+
+    // 2. Full synthetic post:583-class Korean bilingual directory via CostuanUpstreamAdapter.parseCollectionContent
+    const adapter = new CostuanUpstreamAdapter();
+    const bilingualPost = {
+      wpPostId: 9583,
+      sourceCollectionId: 'post:9583',
+      title: '韩国美女SampleLatin한글이름合集[49套]',
+      modifiedGmt: '2026-12-18T00:00:00',
+      categories: [31],
+      contentHtml: `
+        <h2>资源目录</h2>
+        <p>SampleLatin 한글이름 001 PUBLISHER_VOL144</p>
+        <p>SampleLatin한글이름 002 PUBLISHER_VOL145</p>
+        <p>SampleLatin 027 PUBLISHER_VOL200 [65P]</p>
+        <p>SampleLatin 028 PUBLISHER_VOL201</p>
+        <p>한글이름 035 PUBLISHER_VOL210</p>
+        <p>SampleLatin 042 Special Clip [MP4-211MB]</p>
+        <p>SampleLatin 한글이름 043 Behind Scenes [MOV / 1.2GB]</p>
+        <p>SampleLatin 044 Photobook [PDF-45MB]</p>
+        <p>SampleLatin 045 Bonus Video [V-211MB]</p>
+        <p>SampleLatin 한글이름 049 Final Set [50P-240MB]</p>
+      `
+    };
+
+    for (const localNames of [['SampleLatin'], []] as const) {
+      const parsed = adapter.parseCollectionContent(bilingualPost, localNames);
+      expect(parsed.unparsedLines).toEqual([]);
+      expect(evaluateParseCircuitBreaker(parsed, 0).tripped).toBe(false);
+      expect(parsed.entries.map((e) => e.sourceOrder)).toEqual([1, 2, 27, 28, 35, 42, 43, 44, 45, 49]);
+      expect(parsed.entries.every((e) => e.prefixKind === 'BARE_NUM')).toBe(true);
+
+      expect(parsed.entries[0]).toMatchObject({
+        entryKey: 'ord:1',
+        sourceOrder: 1,
+        cleanTitle: 'PUBLISHER_VOL144',
+        embeddedVol: 'VOL.144'
+      });
+      expect(parsed.entries[2]).toMatchObject({
+        entryKey: 'ord:27',
+        sourceOrder: 27,
+        cleanTitle: 'PUBLISHER_VOL200',
+        embeddedVol: 'VOL.200',
+        declaredImages: 65
+      });
+      expect(parsed.entries[3]).toMatchObject({
+        entryKey: 'ord:28',
+        sourceOrder: 28,
+        cleanTitle: 'PUBLISHER_VOL201',
+        embeddedVol: 'VOL.201'
+      });
+      expect(parsed.entries[4]).toMatchObject({
+        entryKey: 'ord:35',
+        sourceOrder: 35,
+        cleanTitle: 'PUBLISHER_VOL210',
+        embeddedVol: 'VOL.210'
+      });
+      expect(parsed.entries[5]).toMatchObject({
+        entryKey: 'ord:42',
+        sourceOrder: 42,
+        cleanTitle: 'Special Clip',
+        mediaSummary: 'MP4-211MB',
+        declaredImages: null,
+        declaredVideos: null,
+        declaredBytes: 211 * 1024 * 1024
+      });
+      expect(parsed.entries[6]).toMatchObject({
+        entryKey: 'ord:43',
+        sourceOrder: 43,
+        cleanTitle: 'Behind Scenes',
+        declaredVideos: null,
+        declaredBytes: Math.round(1.2 * 1024 * 1024 * 1024)
+      });
+      expect(parsed.entries[7]).toMatchObject({
+        entryKey: 'ord:44',
+        sourceOrder: 44,
+        cleanTitle: 'Photobook',
+        declaredVideos: null,
+        declaredBytes: 45 * 1024 * 1024
+      });
+      expect(parsed.entries[8]).toMatchObject({
+        entryKey: 'ord:45',
+        sourceOrder: 45,
+        cleanTitle: 'Bonus Video',
+        declaredVideos: null,
+        declaredBytes: 211 * 1024 * 1024
+      });
+    }
+
+    // 3. Two-pass alias stripping when title uses parenthesized alias `NameA(AliasB)` and body writes `NameA AliasB 001 ...`
+    const parenAliasParsed = adapter.parseCollectionContent(
+      {
+        wpPostId: 9584,
+        sourceCollectionId: 'post:9584',
+        title: '韩国美女SampleLatin(한글이름)写真合集[10套]',
+        modifiedGmt: '2026-12-18T00:00:00',
+        categories: [31],
+        contentHtml: `<h2>资源目录</h2><p>SampleLatin 한글이름 001 PUBLISHER_VOL144</p>`
+      },
+      []
+    );
+    expect(parenAliasParsed.unparsedLines).toEqual([]);
+    expect(parenAliasParsed.entries[0]).toMatchObject({
+      sourceOrder: 1,
+      prefixKind: 'BARE_NUM',
+      cleanTitle: 'PUBLISHER_VOL144',
+      embeddedVol: 'VOL.144'
+    });
+  });
+
+  it('Phase 4B [Safety + P3-1 + P3-2]: preserves strict mid-line/year/range/empty-bracket guards, narrows single-char range quantifiers, and supports glued creator before NO.xxx - <numeric title>', () => {
+    // 1. Strict negative safety under bilingual creator context (never fabricates sourceOrder)
+    const safetyParsed = parseCostuanCollectionHtml(
+      `
+        <h2>资源目录</h2>
+        <p>赛博朋克 2077 露西 [50P-200MB]</p>
+        <p>少女前线 416 女仆 [30P]</p>
+        <p>2025 圣诞特别篇 [40P]</p>
+        <p>001-010 合集</p>
+        <p>001-010套</p>
+        <p>001-010 共10套 [320P]</p>
+        <p>NO.001 - 010 早期合集 [320P]</p>
+        <p>SampleLatin 赛博朋克 2077 露西</p>
+        <p>SampleLatin 2025 圣诞公告</p>
+        <p>NO.010 仅格式标签 [MP4]</p>
+        <p>NO.011 仅画质标签 [MP4 4K]</p>
+      `,
+      { creatorNames: ['SampleLatin한글이름'] }
+    );
+    expect(safetyParsed.rangeLinesSkipped).toBe(4);
+    expect(safetyParsed.unparsedLines).toEqual([
+      'SampleLatin 赛博朋克 2077 露西',
+      'SampleLatin 2025 圣诞公告'
+    ]);
+    expect(
+      safetyParsed.entries.map((e) => ({ order: e.sourceOrder, title: e.cleanTitle, media: e.mediaSummary }))
+    ).toEqual([
+      { order: null, title: '赛博朋克 2077 露西', media: '50P-200MB' },
+      { order: null, title: '少女前线 416 女仆', media: '30P' },
+      { order: null, title: '2025 圣诞特别篇', media: '40P' },
+      { order: 10, title: '仅格式标签 [MP4]', media: null },
+      { order: 11, title: '仅画质标签 [MP4 4K]', media: null }
+    ]);
+
+    // 2. P3-1: ordinary words containing 套/期/部/集 (圣诞套装, 五一假期, 摄影部) are no longer falsely rejected as range summaries
+    const p31Parsed = parseCostuanCollectionHtml(`
+      <h2>资源目录</h2>
+      <p>002 12-25 圣诞套装 [30P]</p>
+      <p>001 05-01 五一假期 [30P]</p>
+      <p>NO.004 - 02 摄影部 [40P]</p>
+      <p>001-010套</p>
+      <p>001-010 共10套</p>
+      <p>NO.001 - 010 早期合集 [320P]</p>
+    `);
+    expect(p31Parsed.rangeLinesSkipped).toBe(3);
+    expect(p31Parsed.unparsedLines).toEqual([]);
+    expect(p31Parsed.entries.map((e) => ({ order: e.sourceOrder, title: e.cleanTitle }))).toEqual([
+      { order: 2, title: '12-25 圣诞套装' },
+      { order: 1, title: '05-01 五一假期' },
+      { order: 4, title: '02 摄影部' }
+    ]);
+
+    // 3. P3-2: known creator glued directly before NO.xxx - <numeric title> parses cleanly while unknown prefix ranges stay rejected
+    const p32Parsed = parseCostuanCollectionHtml(
+      `
+        <h2>资源目录</h2>
+        <p>测试博主NO.051 - 2B女仆 [30P]</p>
+        <p>UnknownCreator NO.026 - 018 倒序 [100P]</p>
+      `,
+      { creatorNames: ['测试博主'] }
+    );
+    expect(p32Parsed.entries.map((e) => ({ order: e.sourceOrder, title: e.cleanTitle }))).toEqual([
+      { order: 51, title: '2B女仆' }
+    ]);
+    expect(p32Parsed.unparsedLines).toEqual(['UnknownCreator NO.026 - 018 倒序 [100P]']);
+  });
 });
 
 describe('Phase 3B: CostuanUpstreamAdapter network contract, dual-source E2E & cross-module compatibility', () => {
@@ -610,6 +825,8 @@ describe('Phase 3B: CostuanUpstreamAdapter network contract, dual-source E2E & c
   let SafeArchiveUnpackerCtor: typeof SafeArchiveUnpacker;
   let UpstreamPasswordVaultCtor: typeof UpstreamPasswordVault;
   let CostuanUpstreamAdapterCtor: typeof CostuanUpstreamAdapter;
+  let app: ReturnType<typeof import('../src/app.js')['createApp']>;
+  let bridgeToken = '';
 
   beforeAll(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-phase3b-costuan-'));
@@ -643,6 +860,8 @@ describe('Phase 3B: CostuanUpstreamAdapter network contract, dual-source E2E & c
     ({ ResourceCatalogReadModel: ResourceCatalogReadModelCtor } = await import('../src/services/resource-catalog-read-model.js'));
     ({ CompanionReadService: CompanionReadServiceCtor } = await import('../src/services/companion-read-service.js'));
     ({ SourceEvidenceService: SourceEvidenceServiceCtor } = await import('../src/services/source-evidence-service.js'));
+    const { ArchiveBridgeService } = await import('../src/services/archive-bridge-service.js');
+    const { createApp } = await import('../src/app.js');
 
     expect(databaseManager.connection).toBeTruthy();
     const resolvedGalleryRoot = path.resolve(path.join(root, 'gallery'));
@@ -653,6 +872,8 @@ describe('Phase 3B: CostuanUpstreamAdapter network contract, dual-source E2E & c
          WHERE id = 1`
       )
       .run(resolvedGalleryRoot, resolvedGalleryRoot.toLowerCase());
+    bridgeToken = new ArchiveBridgeService().rotateToken();
+    app = createApp();
   });
 
   afterAll(async () => {
@@ -698,14 +919,14 @@ describe('Phase 3B: CostuanUpstreamAdapter network contract, dual-source E2E & c
     `);
   });
 
-  it('registers built-in costuan adapter without pre-inserting upstream_sources rows and enforces supportsAutomatedStaging=false', () => {
+  it('registers built-in costuan adapter without pre-inserting upstream_sources rows and advertises supportsAutomatedStaging=true', () => {
     expect(listRegisteredUpstreamAdapters().map((adapter) => adapter.source)).toEqual(['ecytt', 'costuan']);
     const adapter = getUpstreamAdapter('costuan');
     expect(adapter).toBeInstanceOf(CostuanUpstreamAdapterCtor);
     expect(adapter).toMatchObject({
       source: 'costuan',
       adapterKind: 'wordpress-b2',
-      supportsAutomatedStaging: false,
+      supportsAutomatedStaging: true,
       defaultCategorySlugs: ['meituheji', 'qzhj', 'xrhj'],
       defaultExcludedCategoryIds: []
     });
@@ -723,7 +944,7 @@ describe('Phase 3B: CostuanUpstreamAdapter network contract, dual-source E2E & c
       source: 'costuan',
       adapterKind: 'wordpress-b2',
       enabled: false,
-      supportsAutomatedStaging: false,
+      supportsAutomatedStaging: true,
       mirrorDomains: [],
       activeDomain: null,
       categorySlugs: ['meituheji', 'qzhj', 'xrhj'],
@@ -888,7 +1109,7 @@ describe('Phase 3B: CostuanUpstreamAdapter network contract, dual-source E2E & c
     expect(modRes.posts).toEqual([]);
   });
 
-  it('runs built-in ecytt + costuan dual-source E2E: cold-start, zero-cookie sync, cross-site dedup, staging hard-reject, Bridge v0.2.0 default, manual unpack & vault, and cross-module parity', async () => {
+  it('runs built-in ecytt + costuan dual-source E2E: cold-start, zero-cookie sync, cross-site dedup, costuan automated staging, Bridge v0.2.0 default, manual unpack & vault, and cross-module parity', async () => {
     const db = databaseManager.connection;
     const dnsLookupImpl = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]);
 
@@ -1036,7 +1257,7 @@ describe('Phase 3B: CostuanUpstreamAdapter network contract, dual-source E2E & c
       mirrorDomains: ['costuan-b2.example']
     });
     expect(savedCostuan.categorySlugs).toEqual(['meituheji', 'qzhj', 'xrhj']);
-    expect(savedCostuan.supportsAutomatedStaging).toBe(false);
+    expect(savedCostuan.supportsAutomatedStaging).toBe(true);
 
     const preview = await radar.previewColdStartBindings('costuan');
     expect(preview.items).toHaveLength(1);
@@ -1089,35 +1310,40 @@ describe('Phase 3B: CostuanUpstreamAdapter network contract, dual-source E2E & c
     expect(summary.pipeline?.unscheduledOwnedNetMissing).toBe(3);
     expect(summary.bySource).toEqual([
       expect.objectContaining({ source: 'ecytt', supportsAutomatedStaging: true, ownedNetMissing: 2 }),
-      expect.objectContaining({ source: 'costuan', supportsAutomatedStaging: false, ownedNetMissing: 2 })
+      expect.objectContaining({ source: 'costuan', supportsAutomatedStaging: true, ownedNetMissing: 2 })
     ]);
 
-    // 4. Automated staging hard-rejects costuan; Bridge v0.2.0 default claims ONLY ecytt
+    // 4. Automated staging now accepts costuan; Bridge v0.2.0 default STILL claims ONLY ecytt (zero HOL blocking)
     const staging = new UpstreamStagingService(db);
-    let stagingErr: unknown = null;
-    try {
-      staging.createOrAppendBatch({
-        source: 'costuan',
-        entryIds: [costuanOverlap.entryId]
-      });
-    } catch (err) {
-      stagingErr = err;
-    }
-    expect(stagingErr).toMatchObject({
-      code: 'SOURCE_AUTOMATED_STAGING_UNSUPPORTED',
-      status: 400
+    const costuanBatch = staging.createOrAppendBatch({
+      source: 'costuan',
+      entryIds: [costuanOverlap.entryId]
     });
-    expect((stagingErr as Error).message).toMatch(/暂未开放自动转存/);
+    expect(costuanBatch.createdCount).toBe(1);
+    db.prepare(`UPDATE upstream_staging_batches SET created_at = '2026-12-17T00:00:00.000Z' WHERE id = ?`).run(
+      costuanBatch.batch.id
+    );
 
     const ecyttBatch = staging.createOrAppendBatch({
       source: 'ecytt',
       entryIds: [ecyttEntry13]
     });
     expect(ecyttBatch.createdCount).toBe(1);
-    const claimed = staging.claimForBridge({ workerId: 'ext-v020' });
-    expect(claimed).toMatchObject({
+    const claimedV020 = staging.claimForBridge({ workerId: 'ext-v020' });
+    expect(claimedV020).toMatchObject({
       batch: { id: ecyttBatch.batch.id },
       subscription: { source: 'ecytt' }
+    });
+    const claimedCostuan = staging.claimForBridge({ workerId: 'ext-v030', sources: ['ecytt', 'costuan'] });
+    expect(claimedCostuan).toMatchObject({
+      batch: { id: costuanBatch.batch.id },
+      subscription: { source: 'costuan', collectionUrl: 'https://costuan-b2.example/5001.html' },
+      siteProfile: {
+        source: 'costuan',
+        fileNamingProfile: 'pad3_7z',
+        allowedFolderDepths: [1]
+      },
+      items: [expect.objectContaining({ expectedRemoteFilename: '005.7z' })]
     });
 
     // 5. Manual unpack inbox recognizes `costuan__SynthDual` and UpstreamPasswordVault handles encrypted costuan passwords
@@ -1302,5 +1528,285 @@ describe('Phase 3B: CostuanUpstreamAdapter network contract, dual-source E2E & c
     } finally {
       memDb.close();
     }
+  });
+
+  it('Phase 4B E2E: stages costuan net-missing entries (create & append) and completes Bridge v4 multi-source & single-source claim -> delivery-cache -> intent -> batch-status lifecycle', async () => {
+    const db = databaseManager.connection;
+    const radar = new UpstreamRadarService(db);
+    radar.updateSourceConfig('ecytt', {
+      enabled: true,
+      mirrorDomains: ['upstream-wp.example'],
+      categorySlugs: ['cosplay-gallery']
+    });
+    radar.updateSourceConfig('costuan', {
+      enabled: true,
+      mirrorDomains: ['costuan-b2.example'],
+      categorySlugs: ['meituheji', 'qzhj', 'xrhj']
+    });
+
+    // Seed two canonical owned creators with baseline local works
+    const seedOwned = (name: string, slug: string): number => {
+      const creatorId = Number(
+        db
+          .prepare(
+            `INSERT INTO archive_catalog_creators (canonical_name, normalized_name, seed_source, seed_source_creator_id, created_at, updated_at)
+             VALUES (?, ?, 'manual', ?, ?, ?)`
+          )
+          .run(name, name.toLowerCase(), slug, NOW, NOW).lastInsertRowid
+      );
+      const workDir = path.join(root, 'gallery', name, 'Baseline');
+      const folderId = Number(
+        db
+          .prepare(`INSERT INTO folders (slug, name, folder_path, volume_id, role) VALUES (?, ?, ?, 1, 'normal')`)
+          .run(slug, name, name).lastInsertRowid
+      );
+      const localFolderId = Number(
+        db
+          .prepare(
+            `INSERT INTO archive_catalog_local_creator_folders (
+               creator_id, gallery_folder_id, root_path, relative_path, absolute_path, folder_name, match_status, is_active, scanned_at, volume_id
+             ) VALUES (?, ?, ?, ?, ?, ?, 'matched', 1, ?, 1)`
+          )
+          .run(creatorId, folderId, path.resolve(path.join(root, 'gallery')), name, path.join(root, 'gallery', name), name, NOW)
+          .lastInsertRowid
+      );
+      const workId = Number(
+        db
+          .prepare(`INSERT INTO archive_catalog_works (creator_id, display_title, created_at, updated_at) VALUES (?, 'Baseline', ?, ?)`)
+          .run(creatorId, NOW, NOW).lastInsertRowid
+      );
+      db.prepare(
+        `INSERT INTO archive_catalog_local_works (
+           local_creator_folder_id, work_id, post_id, relative_path, absolute_path, folder_name,
+           parsed_source_order, image_count, video_count, total_bytes, match_status, is_active, scanned_at
+         ) VALUES (?, ?, NULL, 'Baseline', ?, 'Baseline', 99, 20, 0, 100000000, 'matched', 1, ?)`
+      ).run(localFolderId, workId, workDir, NOW);
+      return creatorId;
+    };
+
+    const creatorAlphaId = seedOwned('SynthStageAlpha', 'synth-stage-alpha');
+    const creatorBetaId = seedOwned('SynthStageBeta', 'synth-stage-beta');
+
+    const alphaSubId = Number(
+      db
+        .prepare(
+          `INSERT INTO upstream_subscriptions (
+             source, creator_id, source_collection_id, wp_post_id, collection_title, is_active,
+             last_modified_gmt, last_synced_at, last_sync_status, created_at, updated_at
+           ) VALUES ('costuan', ?, 'post:5101', 5101, 'SynthStageAlpha 合集', 1, '2026-12-18T01:00:00', ?, 'ok', ?, ?)`
+        )
+        .run(creatorAlphaId, NOW, NOW, NOW).lastInsertRowid
+    );
+    const betaSubId = Number(
+      db
+        .prepare(
+          `INSERT INTO upstream_subscriptions (
+             source, creator_id, source_collection_id, wp_post_id, collection_title, is_active,
+             last_modified_gmt, last_synced_at, last_sync_status, created_at, updated_at
+           ) VALUES ('costuan', ?, 'post:5102', 5102, 'SynthStageBeta 合集', 1, '2026-12-18T01:00:00', ?, 'ok', ?, ?)`
+        )
+        .run(creatorBetaId, NOW, NOW, NOW).lastInsertRowid
+    );
+
+    const insertEntry = db.prepare(
+      `INSERT INTO upstream_catalog_entries (
+         subscription_id, source, entry_key, source_order, source_order_label,
+         raw_title, clean_title, media_summary, declared_bytes,
+         order_collision, is_active, first_seen_at, last_seen_at, content_hash, metadata_json
+       ) VALUES (?, 'costuan', ?, ?, ?, ?, ?, '40P 160MB', 167772160, 0, 1, ?, ?, ?, '{}')`
+    );
+    const alphaEntry1 = Number(
+      insertEntry.run(alphaSubId, 'ord:1', 1, 'NO.001', 'NO.001 首套测试', '首套测试', NOW, NOW, 'h-c-1').lastInsertRowid
+    );
+    const alphaEntry2 = Number(
+      insertEntry.run(alphaSubId, 'ord:2', 2, 'NO.002', 'NO.002 次套测试', '次套测试', NOW, NOW, 'h-c-2').lastInsertRowid
+    );
+    const betaEntry1 = Number(
+      insertEntry.run(betaSubId, 'ord:1', 1, 'NO.001', 'NO.001 副博主首套', '副博主首套', NOW, NOW, 'h-c-b1').lastInsertRowid
+    );
+
+    // 1. Create batch with alphaEntry1 and append alphaEntry2, plus create separate batch for betaEntry1
+    const staging = new UpstreamStagingService(db);
+    const created = staging.createOrAppendBatch({
+      source: 'costuan',
+      entryIds: [alphaEntry1]
+    });
+    expect(created.createdCount).toBe(1);
+    const appended = staging.createOrAppendBatch({
+      batchId: created.batch.id,
+      source: 'costuan',
+      entryIds: [alphaEntry2]
+    });
+    expect(appended.createdCount).toBe(1);
+    expect(appended.batch.counts.pending).toBe(2);
+
+    const betaBatch = staging.createOrAppendBatch({
+      source: 'costuan',
+      entryIds: [betaEntry1]
+    });
+    expect(betaBatch.createdCount).toBe(1);
+
+    const bridgeHeaders = { 'x-cosgallery-bridge-token': bridgeToken };
+
+    // 2. Legacy v0.2.0 omitted source/sources MUST return claim: null when only costuan tasks exist
+    const v020Claim = await requestTestApp(app, 'POST', '/api/archive-bridge/upstream-staging/claim', bridgeHeaders, {
+      workerId: 'stager-v020'
+    });
+    expect(v020Claim.status).toBe(200);
+    expect(v020Claim.body).toEqual({ ok: true, claim: null });
+
+    // 3. Bridge v4 multi-source claim (`sources: ['ecytt', 'costuan']`) claims Alpha batch with pad3_7z / depth-1 / 001.7z
+    const multiClaimRes = await requestTestApp(app, 'POST', '/api/archive-bridge/upstream-staging/claim', bridgeHeaders, {
+      workerId: 'stager-v030-multi',
+      sources: ['ecytt', 'costuan']
+    });
+    expect(multiClaimRes.status).toBe(200);
+    const multiClaim = (multiClaimRes.body as { ok: boolean; claim: Record<string, unknown> }).claim as {
+      batch: { id: string };
+      subscription: { id: number; source: string; collectionUrl: string };
+      siteProfile: { source: string; fileNamingProfile: string; allowedFolderDepths: number[] };
+      cloudTargetRelativeDir: string;
+      items: Array<{ taskId: number; expectedRemoteFilename: string; attemptCount: number }>;
+    };
+    expect(multiClaim).toMatchObject({
+      batch: { id: created.batch.id },
+      subscription: {
+        id: alphaSubId,
+        source: 'costuan',
+        collectionUrl: 'https://costuan-b2.example/5101.html'
+      },
+      siteProfile: {
+        source: 'costuan',
+        fileNamingProfile: 'pad3_7z',
+        allowedFolderDepths: [1]
+      },
+      cloudTargetRelativeDir: `${created.batch.id}/costuan__SynthStageAlpha`
+    });
+    expect(multiClaim.items.map((item) => item.expectedRemoteFilename)).toEqual(['001.7z', '002.7z']);
+
+    // 4. Write clean Baidu delivery-cache for costuan subscription (no ?pwd= query)
+    const deliveryRes = await requestTestApp(
+      app,
+      'POST',
+      `/api/archive-bridge/upstream-staging/subscriptions/${alphaSubId}/delivery-cache`,
+      bridgeHeaders,
+      {
+        workerId: 'stager-v030-multi',
+        provider: 'baidu',
+        shareUrl: 'https://pan.baidu.com/s/1SynthCostuanShare01',
+        rootFolderName: '5101',
+        folderDepth: 1,
+        fileNamingProfile: 'pad3_7z',
+        lastFileCount: 2,
+        status: 'active'
+      }
+    );
+    expect(deliveryRes.status).toBe(200);
+    expect(deliveryRes.body).toMatchObject({
+      ok: true,
+      delivery: {
+        subscriptionId: alphaSubId,
+        source: 'costuan',
+        shareUrl: 'https://pan.baidu.com/s/1SynthCostuanShare01',
+        rootFolderName: '5101',
+        folderDepth: 1,
+        fileNamingProfile: 'pad3_7z',
+        status: 'active'
+      }
+    });
+
+    // 5. Register save intent -> batch-status ('staged')
+    const alphaTaskIds = multiClaim.items.map((item) => item.taskId);
+    const alphaAttempts = Object.fromEntries(multiClaim.items.map((item) => [String(item.taskId), item.attemptCount]));
+    const intentRes = await requestTestApp(
+      app,
+      'POST',
+      `/api/archive-bridge/upstream-staging/batches/${created.batch.id}/intent`,
+      bridgeHeaders,
+      {
+        workerId: 'stager-v030-multi',
+        taskIds: alphaTaskIds,
+        expectedAttempts: alphaAttempts
+      }
+    );
+    expect(intentRes.status).toBe(200);
+    expect(intentRes.body).toMatchObject({ ok: true, batchId: created.batch.id, updatedCount: 2 });
+
+    const statusRes = await requestTestApp(
+      app,
+      'PATCH',
+      '/api/archive-bridge/upstream-staging/tasks/batch-status',
+      bridgeHeaders,
+      {
+        workerId: 'stager-v030-multi',
+        updates: multiClaim.items.map((item) => ({
+          taskId: item.taskId,
+          status: 'staged',
+          expectedAttempt: item.attemptCount
+        }))
+      }
+    );
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.body).toMatchObject({ ok: true, updatedCount: 2, batchIds: [created.batch.id] });
+    expect(staging.getBatch(created.batch.id)?.status).toBe('staged');
+
+    // 6. Explicit single-source claim (`source: 'costuan'`) claims Beta batch and completes lifecycle
+    const singleClaimRes = await requestTestApp(app, 'POST', '/api/archive-bridge/upstream-staging/claim', bridgeHeaders, {
+      workerId: 'stager-v030-single',
+      source: 'costuan'
+    });
+    expect(singleClaimRes.status).toBe(200);
+    const singleClaim = (singleClaimRes.body as { ok: boolean; claim: Record<string, unknown> }).claim as {
+      batch: { id: string };
+      subscription: { id: number; source: string };
+      siteProfile: { fileNamingProfile: string; allowedFolderDepths: number[] };
+      items: Array<{ taskId: number; expectedRemoteFilename: string; attemptCount: number }>;
+    };
+    expect(singleClaim).toMatchObject({
+      batch: { id: betaBatch.batch.id },
+      subscription: { id: betaSubId, source: 'costuan' },
+      siteProfile: { fileNamingProfile: 'pad3_7z', allowedFolderDepths: [1] }
+    });
+    expect(singleClaim.items.map((item) => item.expectedRemoteFilename)).toEqual(['001.7z']);
+
+    const betaIntentRes = await requestTestApp(
+      app,
+      'POST',
+      `/api/archive-bridge/upstream-staging/batches/${betaBatch.batch.id}/intent`,
+      bridgeHeaders,
+      {
+        workerId: 'stager-v030-single',
+        taskIds: [singleClaim.items[0]!.taskId],
+        expectedAttempts: { [String(singleClaim.items[0]!.taskId)]: singleClaim.items[0]!.attemptCount }
+      }
+    );
+    expect(betaIntentRes.status).toBe(200);
+
+    const betaStatusRes = await requestTestApp(
+      app,
+      'PATCH',
+      '/api/archive-bridge/upstream-staging/tasks/batch-status',
+      bridgeHeaders,
+      {
+        workerId: 'stager-v030-single',
+        updates: [
+          {
+            taskId: singleClaim.items[0]!.taskId,
+            status: 'staged',
+            expectedAttempt: singleClaim.items[0]!.attemptCount
+          }
+        ]
+      }
+    );
+    expect(betaStatusRes.status).toBe(200);
+    expect(staging.getBatch(betaBatch.batch.id)?.status).toBe('staged');
+
+    // No pending tasks left
+    const emptyClaim = await requestTestApp(app, 'POST', '/api/archive-bridge/upstream-staging/claim', bridgeHeaders, {
+      workerId: 'stager-v030-multi',
+      sources: ['ecytt', 'costuan']
+    });
+    expect(emptyClaim.status).toBe(200);
+    expect(emptyClaim.body).toEqual({ ok: true, claim: null });
   });
 });
