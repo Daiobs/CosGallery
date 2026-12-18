@@ -13,7 +13,6 @@ import {
   parseMediaSummary,
   shortHash8,
   stripBalancedElements,
-  stripOptionalLeadingCreator,
   type CircuitBreakerEvaluation,
   type ParsedCollectionTitleIdentity,
   type ParsedMediaTail,
@@ -98,7 +97,7 @@ const BOILERPLATE_LINE_RE =
 const EXTRA_RANGE_SUMMARY_RE =
   /^(?:.*?\s)?(?:\d{1,5}\s*[-~～—–至]\s*\d{1,5}\s*(?:期|套|部|集)|合集\s*\d+\s*[-~～—–至]\s*\d+\s*(?:期|套))(?:\s|$|[\[【(（])/iu;
 
-const EMBEDDED_VOL_RE = /(?:^|[^A-Za-z0-9])(VOL\.?\s*\d{1,6})(?!\d)/iu;
+const EMBEDDED_VOL_RE = /(?:^|[^A-Za-z0-9])VOL[\s._\-–—]*(\d{1,6})(?!\d)/iu;
 
 const EXPLICIT_NO_VOL_TOKEN_RE = /(?:^|[^A-Za-z0-9])(?:NO|VOL)[\s._]*\d/iu;
 
@@ -267,7 +266,7 @@ function isYearMonthPair(first: number, second: number): boolean {
 }
 
 const RANGE_SUMMARY_KEYWORD_ANYWHERE_RE =
-  /(?:合集|全集|打包|归档|汇总|目录|历史|旧作|早期|往期|倒序|套|期|部|集)/u;
+  /(?:合集|全集|打包|归档|汇总|目录|历史|旧作|早期|往期|倒序|^\s*[套期部集]|(?:共\s*)?\d+\s*[套期部集])/u;
 
 /**
  * Classifies bare numeric ranges (without explicit NO/VOL) anywhere in `workText`.
@@ -494,7 +493,7 @@ function isSuspiciousImplicitOrLeadingNumber(
 function extractEmbeddedVol(text: string): string | null {
   const match = EMBEDDED_VOL_RE.exec(text);
   if (!match) return null;
-  return match[1]!.replace(/\s+/g, '').toUpperCase();
+  return `VOL.${match[1]!}`;
 }
 
 const WRAPPER_BRACKET_PAIRS: ReadonlyArray<readonly [string, string]> = [
@@ -507,10 +506,272 @@ const WRAPPER_BRACKET_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ['『', '』']
 ];
 
-function isExactCreatorName(candidate: string, creatorNames: readonly string[]): boolean {
-  const normCandidate = candidate.normalize('NFKC').trim().toLocaleLowerCase('en-US');
+const GENERIC_NON_CREATOR_TOKEN_RE =
+  /^(?:美女|女神|模特|嫩模|网红|福利姬|COSER|COSPLAY|COS|少女|写真|图集|套图|合集|全集|作品|视频|韩国|日本|泰国|欧美|国外|国内|中国|台湾|香港|韩模|日模|国模|二次元美女|目录|资源目录|作品目录|VOL|NO|MP4|MOV|AVI|MKV|PDF|VIP|NEW|HOT|SET|PART)$/iu;
+
+const GLUED_EXPLICIT_NO_VOL_START_RE = /^(?:[\[【(（]\s*)?(?:NO|VOL)[\s._]*\d{1,4}(?!\d)/iu;
+
+const MAX_CREATOR_STRIP_VARIANTS = 64;
+
+export function isGenericNonCreatorToken(candidate: string): boolean {
+  const trimmed = candidate.normalize('NFKC').trim();
+  if (!trimmed || !/[\p{L}]/u.test(trimmed)) return true;
+  return GENERIC_NON_CREATOR_TOKEN_RE.test(trimmed);
+}
+
+interface CreatorStripVariant {
+  norm: string;
+  lower: string;
+}
+
+interface CreatorStripVariants {
+  fullVariants: CreatorStripVariant[];
+  fullVariantLowerSet: Set<string>;
+  subSegments: CreatorStripVariant[];
+}
+
+type ScriptKind = 'latin' | 'hangul' | 'han' | 'kana';
+
+function classifyScriptChar(ch: string): ScriptKind | null {
+  const code = ch.charCodeAt(0);
+  if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) return 'latin';
+  if (code >= 0xac00 && code <= 0xd7af) return 'hangul';
+  if ((code >= 0x3400 && code <= 0x9fff) || (code >= 0xf900 && code <= 0xfaff)) return 'han';
+  if (code >= 0x3040 && code <= 0x30ff) return 'kana';
+  return null;
+}
+
+function extractDistinctScriptSegments(text: string): Array<{ script: ScriptKind; text: string }> {
+  const rawSegments: Array<{ script: ScriptKind; text: string }> = [];
+  let curScript: ScriptKind | null = null;
+  let curBuf = '';
+
+  const flush = () => {
+    if (curScript && curBuf.trim().length > 0) {
+      rawSegments.push({ script: curScript, text: curBuf.trim() });
+    }
+    curScript = null;
+    curBuf = '';
+  };
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    const kind = classifyScriptChar(ch);
+    if (kind !== null) {
+      if (curScript === kind) {
+        curBuf += ch;
+      } else {
+        flush();
+        curScript = kind;
+        curBuf = ch;
+      }
+    } else if (ch === ' ' && curScript !== null) {
+      // Keep single spaces inside same-script multi-word runs (e.g. "Sample Name 한글이름", "SampleLatin 김 유리")
+      let j = i + 1;
+      while (j < text.length && text[j] === ' ') j += 1;
+      if (j < text.length && classifyScriptChar(text[j]!) === curScript) {
+        curBuf += ' ';
+        i = j - 1;
+      } else {
+        flush();
+      }
+    } else {
+      flush();
+    }
+  }
+  flush();
+  return rawSegments;
+}
+
+function buildCreatorStripVariants(creatorNames: readonly string[]): CreatorStripVariants {
+  const fullMap = new Map<string, CreatorStripVariant>();
+  const subMap = new Map<string, CreatorStripVariant>();
+
+  const addFull = (raw: string) => {
+    if (fullMap.size >= MAX_CREATOR_STRIP_VARIANTS) return;
+    const norm = raw.normalize('NFKC').replace(/\s+/g, ' ').trim();
+    if (!norm) return;
+    const lower = norm.toLocaleLowerCase('en-US');
+    if (!fullMap.has(lower)) {
+      fullMap.set(lower, { norm, lower });
+    }
+  };
+
+  const addSub = (raw: string) => {
+    if (subMap.size >= MAX_CREATOR_STRIP_VARIANTS) return;
+    const norm = raw.normalize('NFKC').replace(/\s+/g, ' ').trim();
+    if (!norm) return;
+    const lower = norm.toLocaleLowerCase('en-US');
+    if (!subMap.has(lower)) {
+      subMap.set(lower, { norm, lower });
+    }
+  };
+
+  for (const rawName of creatorNames) {
+    const norm = rawName.normalize('NFKC').replace(/\s+/g, ' ').trim();
+    if (!norm) continue;
+    addFull(norm);
+
+    const withCrossScriptSpace = norm
+      .replace(/([A-Za-z0-9])([\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF])/gu, '$1 $2')
+      .replace(/([\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF])([A-Za-z0-9])/gu, '$1 $2')
+      .replace(/([\u3400-\u9FFF\uF900-\uFAFF])([\uAC00-\uD7AF])/gu, '$1 $2')
+      .replace(/([\uAC00-\uD7AF])([\u3400-\u9FFF\uF900-\uFAFF])/gu, '$1 $2')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const withoutCrossScriptSpace = norm
+      .replace(/([A-Za-z0-9])\s+([\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF])/gu, '$1$2')
+      .replace(/([\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF])\s+([A-Za-z0-9])/gu, '$1$2')
+      .replace(/([\u3400-\u9FFF\uF900-\uFAFF])\s+([\uAC00-\uD7AF])/gu, '$1$2')
+      .replace(/([\uAC00-\uD7AF])\s+([\u3400-\u9FFF\uF900-\uFAFF])/gu, '$1$2')
+      .trim();
+
+    addFull(withCrossScriptSpace);
+    addFull(withoutCrossScriptSpace);
+
+    const segments = extractDistinctScriptSegments(withCrossScriptSpace);
+    const distinctScripts = new Set(segments.map((seg) => seg.script));
+    if (distinctScripts.size >= 2) {
+      for (const seg of segments) {
+        if (isGenericNonCreatorToken(seg.text)) continue;
+        if (seg.script === 'latin') {
+          const letterCount = seg.text.replace(/\s+/g, '').length;
+          if (/^[A-Za-z]+(?:\s+[A-Za-z]+)*$/.test(seg.text) && letterCount >= 3) {
+            addSub(seg.text);
+          }
+        } else if (seg.text.replace(/\s+/g, '').length >= 2) {
+          addSub(seg.text);
+        }
+      }
+    }
+  }
+
+  for (const key of fullMap.keys()) {
+    subMap.delete(key);
+  }
+
+  const fullVariants = [...fullMap.values()].sort((a, b) => b.norm.length - a.norm.length);
+  const subSegments = [...subMap.values()].sort((a, b) => b.norm.length - a.norm.length);
+  return {
+    fullVariants,
+    fullVariantLowerSet: new Set(fullMap.keys()),
+    subSegments
+  };
+}
+
+function canStripTier2Remainder(rest: string, hasMedia: boolean): boolean {
+  if (!rest) return false;
+  if (hasMedia) return true;
+
+  const explicitStart = GLUED_EXPLICIT_NO_VOL_START_RE.exec(rest);
+  if (explicitStart && hasValidExplicitNumberBoundary(rest.slice(explicitStart[0].length))) {
+    return true;
+  }
+
+  const bareStart = /^(\d{2,4})(?=[\s._\-–—、：:\[【])/u.exec(rest);
+  if (bareStart) {
+    const digits = bareStart[1]!;
+    const afterDigits = rest.slice(digits.length);
+    if (
+      !/^(?:19|20)\d{2}$/.test(digits) &&
+      !UNIT_OR_CALENDAR_SUFFIX_RE.test(afterDigits) &&
+      !/^\s*[-–—~～至]\s*\d/u.test(afterDigits) &&
+      afterDigits.replace(/^[\s._\-–—、：:]+/u, '').trim().length > 0
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function stripLeadingCreatorForCostuan(
+  text: string,
+  variants: CreatorStripVariants,
+  hasMedia: boolean
+): string {
+  if (variants.fullVariants.length === 0 && variants.subSegments.length === 0) {
+    return text;
+  }
+  let cursor = text.normalize('NFKC').trim();
+  const usedLower = new Set<string>();
+  let usedTier2 = false;
+
+  for (let pass = 0; pass < 2; pass += 1) {
+    const cursorLower = cursor.toLocaleLowerCase('en-US');
+    let matchedInPass = false;
+
+    for (const variant of variants.fullVariants) {
+      if (usedLower.has(variant.lower)) continue;
+      if (!cursorLower.startsWith(variant.lower)) continue;
+      const rawRest = cursor.slice(variant.norm.length);
+
+      if (/^[\s\-–—_:|：]+/u.test(rawRest)) {
+        const next = rawRest.replace(/^[\s\-–—_:|：]+/u, '').trim();
+        if (next.length > 0) {
+          cursor = next;
+          usedLower.add(variant.lower);
+          matchedInPass = true;
+          break;
+        }
+      } else {
+        // P3-2: known full creator glued directly before explicit NO/VOL (e.g. "测试博主NO.051 - 2B女仆")
+        const gluedMatch = GLUED_EXPLICIT_NO_VOL_START_RE.exec(rawRest);
+        if (gluedMatch && hasValidExplicitNumberBoundary(rawRest.slice(gluedMatch[0].length))) {
+          const next = rawRest.trim();
+          if (next.length > 0) {
+            cursor = next;
+            usedLower.add(variant.lower);
+            matchedInPass = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (matchedInPass) continue;
+
+    if (!usedTier2) {
+      for (const sub of variants.subSegments) {
+        if (usedLower.has(sub.lower)) continue;
+        if (!cursorLower.startsWith(sub.lower)) continue;
+        const rawRest = cursor.slice(sub.norm.length);
+        if (!/^[\s\-–—_:|：]+/u.test(rawRest)) continue;
+        const next = rawRest.replace(/^[\s\-–—_:|：]+/u, '').trim();
+        if (canStripTier2Remainder(next, hasMedia)) {
+          cursor = next;
+          usedLower.add(sub.lower);
+          usedTier2 = true;
+          break;
+        }
+      }
+    }
+
+    break;
+  }
+
+  return cursor;
+}
+
+function stripTier1LeadingCreator(text: string, variants: CreatorStripVariants): string {
+  if (variants.fullVariants.length === 0) return text;
+  const nfkcText = text.normalize('NFKC');
+  const lowerText = nfkcText.toLocaleLowerCase('en-US');
+  for (const variant of variants.fullVariants) {
+    if (!lowerText.startsWith(variant.lower)) continue;
+    const rest = nfkcText.slice(variant.norm.length);
+    if (/^[\s\-–—_:|：]+/u.test(rest)) {
+      const stripped = rest.replace(/^[\s\-–—_:|：]+/u, '').trim();
+      if (stripped.length > 0) return stripped;
+    }
+  }
+  return text;
+}
+
+function isExactCreatorName(candidate: string, variants: CreatorStripVariants): boolean {
+  const normCandidate = candidate.normalize('NFKC').replace(/\s+/g, ' ').trim().toLocaleLowerCase('en-US');
   if (!normCandidate) return false;
-  return creatorNames.some((name) => name.normalize('NFKC').trim().toLocaleLowerCase('en-US') === normCandidate);
+  return variants.fullVariantLowerSet.has(normCandidate);
 }
 
 function buildCleanEntryTitle(options: {
@@ -518,7 +779,7 @@ function buildCleanEntryTitle(options: {
   tailRaw: string;
   sourceOrder: number | null;
   qualifier: string | null;
-  creatorNames: readonly string[];
+  creatorVariants: CreatorStripVariants;
   fallbackLabel: string;
 }): string {
   // Unwrap matching bracket pairs that directly wrapped the extracted NO/VOL token
@@ -537,9 +798,9 @@ function buildCleanEntryTitle(options: {
 
   const beforeCleanRaw = rawBefore.replace(/[\s\-_–—:：.、/|]+$/u, '').trim();
   const beforeClean =
-    !beforeCleanRaw || isExactCreatorName(beforeCleanRaw, options.creatorNames)
+    !beforeCleanRaw || isExactCreatorName(beforeCleanRaw, options.creatorVariants)
       ? ''
-      : stripOptionalLeadingCreator(beforeCleanRaw, options.creatorNames) || beforeCleanRaw;
+      : stripTier1LeadingCreator(beforeCleanRaw, options.creatorVariants) || beforeCleanRaw;
 
   const strippedTail = rawTail.replace(/^[\s\-_–—:：.、/|]+/u, '').trim();
   let body = strippedTail;
@@ -553,7 +814,7 @@ function buildCleanEntryTitle(options: {
       body = dupOrderMatch[2]!.trim();
     }
   }
-  const afterClean = body ? stripOptionalLeadingCreator(body, options.creatorNames) || body : '';
+  const afterClean = body ? stripTier1LeadingCreator(body, options.creatorVariants) || body : '';
 
   const combinedParts: string[] = [];
   if (beforeClean) combinedParts.push(beforeClean);
@@ -587,6 +848,7 @@ export function parseCostuanCollectionHtml(
   options: { creatorNames?: readonly string[] } = {}
 ): ParsedCostuanCollection {
   const creatorNames = options.creatorNames ?? [];
+  const creatorVariants = buildCreatorStripVariants(creatorNames);
   const sanitizedHtml = stripHtmlCommentsAndScripts(html);
   const { scopedHtml, preScopeHtml } = extractCostuanDirectoryScope(sanitizedHtml);
 
@@ -703,10 +965,11 @@ export function parseCostuanCollectionHtml(
       continue;
     }
 
-    // Strip known creatorNames BEFORE range & numbering evaluation so digit-led or symbol-led creator names
-    // (e.g. "007小仙女", "@Synth") cannot distort numbering or range disambiguation.
+    // Strip known creatorNames (including cross-script spacing variants, bounded bilingual sub-segments,
+    // and known creators glued before NO/VOL) BEFORE range & numbering evaluation so digit-led, symbol-led,
+    // or bilingual creator names cannot distort numbering or range disambiguation.
     const normalizedWithoutTail = withoutTail.normalize('NFKC').replace(/\u00a0/gu, ' ').trim();
-    const strippedCreatorText = stripOptionalLeadingCreator(normalizedWithoutTail, creatorNames).trim();
+    const strippedCreatorText = stripLeadingCreatorForCostuan(normalizedWithoutTail, creatorVariants, Boolean(media)).trim();
     const workText = strippedCreatorText || normalizedWithoutTail;
 
     // 4a. Recognize real `NO.xxx - <digit-led title>` works (e.g. "NO.001 - 2B女仆 [30P]", "NO.001 - 2025圣诞 [30P]",
@@ -719,7 +982,7 @@ export function parseCostuanCollectionHtml(
         tailRaw: dashNumericTitle.tailRaw,
         sourceOrder: dashNumericTitle.order,
         qualifier: null,
-        creatorNames,
+        creatorVariants,
         fallbackLabel: dashNumericTitle.canonicalLabel
       });
       seenNormalizedEffective.add(normalizedEffective);
@@ -789,9 +1052,9 @@ export function parseCostuanCollectionHtml(
       continue;
     }
 
-    // 5a. A clean leading 3-4 digit collection order (e.g. "042 [ARTGRAVIA] Vol.150-151" after creator strip)
-    //     wins over an embedded publisher VOL.<n> appearing later inside the title.
-    const leadingOrderBeforeVol = /^(\d{3,4})(?=\s|[\[【])/u.exec(workText);
+    // 5a. A clean leading 2-4 digit collection order (e.g. "042 [ARTGRAVIA] Vol.150-151" or
+    //     "001 PUBLISHER_VOL144" after creator strip) wins over an embedded publisher VOL.<n>.
+    const leadingOrderBeforeVol = /^(\d{2,4})(?=\s|[\[【]|[-._、：:](?!\d))/u.exec(workText);
     if (
       leadingOrderBeforeVol &&
       numbering &&
@@ -811,7 +1074,7 @@ export function parseCostuanCollectionHtml(
           tailRaw: leadAfter,
           sourceOrder,
           qualifier: null,
-          creatorNames,
+          creatorVariants,
           fallbackLabel: leadDigits
         });
         seenNormalizedEffective.add(normalizedEffective);
@@ -849,7 +1112,7 @@ export function parseCostuanCollectionHtml(
           tailRaw,
           sourceOrder: numbering.order,
           qualifier: numbering.qualifier,
-          creatorNames,
+          creatorVariants,
           fallbackLabel: sourceOrderLabel
         });
         seenNormalizedEffective.add(normalizedEffective);
@@ -873,7 +1136,7 @@ export function parseCostuanCollectionHtml(
           tailRaw,
           sourceOrder: numbering.order,
           qualifier: numbering.qualifier,
-          creatorNames,
+          creatorVariants,
           fallbackLabel: numbering.canonicalLabel
         });
         const embeddedVol = `VOL.${String(numbering.order).padStart(3, '0')}`;
@@ -895,7 +1158,7 @@ export function parseCostuanCollectionHtml(
       if (numbering.scheme === 'SPECIAL') {
         const beforeClean = beforeRaw.replace(/[\s\-_–—:：.、/|]+$/u, '').trim();
         const afterSpecial = tailRaw.replace(/^[\s\-_–—:：.、/|]+/u, '').trim();
-        const afterCreator = stripOptionalLeadingCreator(afterSpecial, creatorNames) || afterSpecial;
+        const afterCreator = stripTier1LeadingCreator(afterSpecial, creatorVariants) || afterSpecial;
         const cleanTitle = [beforeClean, numbering.canonicalLabel, afterCreator].filter(Boolean).join(' ').trim();
         seenNormalizedEffective.add(normalizedEffective);
         intermediates.push({
@@ -940,7 +1203,7 @@ export function parseCostuanCollectionHtml(
         (media || (restRaw.length >= 2 && !INSTRUCTION_START_RE.test(restRaw)));
 
       if (isValidBareOrder && restRaw.length > 0) {
-        const cleanTitle = stripOptionalLeadingCreator(restRaw, creatorNames) || restRaw;
+        const cleanTitle = stripTier1LeadingCreator(restRaw, creatorVariants) || restRaw;
         seenNormalizedEffective.add(normalizedEffective);
         intermediates.push({
           sourceOrder,
@@ -1054,6 +1317,40 @@ const TRAILING_COLLECTION_MODIFIER_ONCE_RE =
 
 const DECLARED_COUNT_RE = /(?:共\s*)?(\d{1,6})\s*(?:套|期|部|集)/u;
 
+/**
+ * Unbracketed compound leading region/category modifiers on Costuan collection titles
+ * (e.g. `韩国美女SampleLatin한글이름合集`, `日本模特 SampleName 图集合集`, `韩模 SampleKr 合集`).
+ * Strictly anchored at `^` with finite alternatives and zero nested quantifiers (O(N) linear time).
+ * Never strips standalone non-region words like `美女xxx` or `少女xxx`.
+ */
+const LEADING_UNBRACKETED_MODIFIER_ONCE_RE =
+  /^(?:(?:韩国|日本|泰国|欧美|国外|国内|中国|台湾|香港)(?:(?:美女|女神|模特|嫩模|网红|福利姬|COSER|少女)[\s\-–—:：|｜/／]*|[\s\-–—:：|｜/／]+|(?=[A-Za-z\uAC00-\uD7AF]))|(?:(?:韩模|日模|国模)(?:美女|女神|网红)?|嫩模|福利姬|二次元美女)[\s\-–—:：|｜/／]*)/iu;
+
+function isValidStrippedCreatorName(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  const withoutParens = trimmed.replace(/[（(][^）)]*[）)]/gu, '').trim();
+  if (!/[\p{L}]/u.test(withoutParens)) return false;
+  if (isGenericNonCreatorToken(withoutParens)) return false;
+  return true;
+}
+
+function stripLeadingUnbracketedModifiersLinear(text: string): string {
+  let cursor = text.trim();
+  let guard = 0;
+  while (cursor.length > 0 && guard < 8) {
+    guard += 1;
+    const match = LEADING_UNBRACKETED_MODIFIER_ONCE_RE.exec(cursor);
+    if (!match || match[0].length === 0) break;
+    const next = cursor.slice(match[0].length).trim();
+    if (!isValidStrippedCreatorName(next) || next.length >= cursor.length) {
+      break;
+    }
+    cursor = next;
+  }
+  return cursor;
+}
+
 function stripLeadingBracketTagsLinear(text: string): string {
   let cursor = text;
   let guard = 0;
@@ -1112,9 +1409,11 @@ export function parseCostuanCollectionTitle(rawTitle: string): ParsedCollectionT
   // and English names ending in "cos" ("Marcos", "Nicos") are never truncated.
   const hejiIdx = withoutOuterTags.indexOf('合集');
   const beforeHeji = hejiIdx > 0 ? withoutOuterTags.slice(0, hejiIdx) : withoutOuterTags;
-  const strippedLead = stripTrailingCollectionModifiersLinear(beforeHeji);
+  const strippedLeadRaw = stripTrailingCollectionModifiersLinear(beforeHeji);
+  const strippedLead = strippedLeadRaw ? stripLeadingUnbracketedModifiersLinear(strippedLeadRaw) : '';
   const legacyRaw = !strippedLead ? parseCostuanCollectionCreator(withoutOuterTags) : null;
-  const cleanedLegacy = legacyRaw ? stripTrailingCollectionModifiersLinear(legacyRaw) : null;
+  const cleanedLegacyRaw = legacyRaw ? stripTrailingCollectionModifiersLinear(legacyRaw) : null;
+  const cleanedLegacy = cleanedLegacyRaw ? stripLeadingUnbracketedModifiersLinear(cleanedLegacyRaw) : null;
 
   const lead = (strippedLead || cleanedLegacy || withoutOuterTags).trim();
   const aliases: string[] = [];
