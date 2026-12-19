@@ -257,4 +257,129 @@ describe('like action recovery', () => {
     expect(store.loading).toBe(false);
     expect(store.likedIds).toEqual([10]);
   });
+
+  it('Post-PR78 RSI-B [R78-10]: refreshAfterLibraryMutation prevents unlikeImage 404 resurrection across all timings, clears stale 404 errors, keeps normal/targeted rollback & local no-op', async () => {
+    const authStore = useAuthStore();
+    authStore.$patch({ likesMode: 'shared', capabilities: { canUseSharedLikes: true, canUseLocalFavorites: false } });
+    const store = useLikesStore();
+    const item10 = createFeedItem(10);
+    const item20 = createFeedItem(20);
+    const item30 = createFeedItem(30);
+
+    // 1) Sub-case A: unlikeImage(10) rejects 404 AFTER broad refreshAfterLibraryMutation() completes
+    store.syncFromItems([item10], 'shared');
+    store.initialized = true;
+    let rejectUnlikeAfter!: (err: Error) => void;
+    vi.spyOn(galleryApi, 'unlikeImage').mockImplementationOnce(
+      () => new Promise((_res, rej) => { rejectUnlikeAfter = rej; })
+    );
+    vi.spyOn(galleryApi, 'fetchLikes').mockResolvedValueOnce({ items: [] });
+
+    const unlikeAfterPromise = store.toggleLike(item10);
+    await vi.waitFor(() => expect(rejectUnlikeAfter).toBeTypeOf('function'));
+    await store.refreshAfterLibraryMutation();
+    expect(store.items).toEqual([]);
+    expect(store.likedIds).toEqual([]);
+
+    rejectUnlikeAfter(new Error('404 Not Found'));
+    await unlikeAfterPromise;
+    expect(store.items).toEqual([]);
+    expect(store.likedIds).toEqual([]);
+    expect(store.pendingIds).toEqual([]);
+    expect(store.actionErrors).toEqual({});
+
+    // 2) Sub-case B1: unlikeImage(10) rejects 404 WHILE refreshAfterLibraryMutation()'s fetchLikes() is still in-flight
+    store.syncFromItems([item10], 'shared');
+    let rejectUnlikeDuring!: (err: Error) => void;
+    vi.spyOn(galleryApi, 'unlikeImage').mockImplementationOnce(
+      () => new Promise((_res, rej) => { rejectUnlikeDuring = rej; })
+    );
+    let resolveFetchDuring!: (payload: { items: FeedItem[] }) => void;
+    vi.spyOn(galleryApi, 'fetchLikes').mockImplementationOnce(
+      () => new Promise((res) => { resolveFetchDuring = res as never; })
+    );
+
+    const unlikeDuringPromise = store.toggleLike(item10);
+    await vi.waitFor(() => expect(rejectUnlikeDuring).toBeTypeOf('function'));
+    const refreshDuringPromise = store.refreshAfterLibraryMutation();
+    await vi.waitFor(() => expect(resolveFetchDuring).toBeTypeOf('function'));
+
+    rejectUnlikeDuring(new Error('404 Not Found'));
+    await unlikeDuringPromise;
+    resolveFetchDuring({ items: [] });
+    await refreshDuringPromise;
+    expect(store.items).toEqual([]);
+    expect(store.likedIds).toEqual([]);
+    expect(store.pendingIds).toEqual([]);
+    expect(store.actionErrors).toEqual({});
+
+    // 3) Sub-case B2: unlikeImage(10) rejects 404 RIGHT BEFORE refreshAfterLibraryMutation() (rollback + actionError already set)
+    store.syncFromItems([item10], 'shared');
+    vi.spyOn(galleryApi, 'unlikeImage').mockRejectedValueOnce(new Error('404 Not Found'));
+    vi.spyOn(galleryApi, 'fetchLikes').mockResolvedValueOnce({ items: [] });
+
+    await store.toggleLike(item10);
+    expect(store.isLiked(10)).toBe(true);
+    expect(store.actionError(10)).toBe('404 Not Found');
+
+    await store.refreshAfterLibraryMutation();
+    expect(store.items).toEqual([]);
+    expect(store.likedIds).toEqual([]);
+    expect(store.actionErrors).toEqual({});
+
+    // 4) Genuine network error (500) WITHOUT refresh STILL rolls back and sets actionError
+    store.syncFromItems([item10], 'shared');
+    vi.spyOn(galleryApi, 'unlikeImage').mockRejectedValueOnce(new Error('500 Server Error'));
+    await store.toggleLike(item10);
+    expect(store.isLiked(10)).toBe(true);
+    expect(store.actionError(10)).toBe('500 Server Error');
+
+    // 5) Targeted refreshAfterLibraryMutation({ removedPostIds: [20] }) does NOT break unrelated item 10 rollback!
+    store.syncFromItems([item10, item20], 'shared');
+    let rejectSurviving!: (err: Error) => void;
+    vi.spyOn(galleryApi, 'unlikeImage').mockImplementationOnce(
+      () => new Promise((_res, rej) => { rejectSurviving = rej; })
+    );
+    vi.spyOn(galleryApi, 'fetchLikes').mockResolvedValueOnce({ items: [item10] });
+
+    const survivingPromise = store.toggleLike(item10);
+    await vi.waitFor(() => expect(rejectSurviving).toBeTypeOf('function'));
+    await store.refreshAfterLibraryMutation({ removedPostIds: [20] });
+    expect(store.isLiked(20)).toBe(false);
+
+    rejectSurviving(new Error('503 Transient'));
+    await survivingPromise;
+    expect(store.isLiked(10)).toBe(true);
+    expect(store.isLiked(20)).toBe(false);
+    expect(store.actionError(10)).toBe('503 Transient');
+
+    // 6) Restore from trash via broad refresh restores server items cleanly
+    vi.spyOn(galleryApi, 'fetchLikes').mockResolvedValueOnce({ items: [item10, item30] });
+    await store.refreshAfterLibraryMutation();
+    expect(store.likedIds).toEqual([10, 30]);
+    expect(store.actionErrors).toEqual({});
+
+    // 7) Local mode: refreshAfterLibraryMutation is a strict no-op (0 fetchLikes calls, local favorites preserved)
+    window.localStorage.setItem('foldergram-local-favorites', JSON.stringify([item30]));
+    authStore.$patch({ likesMode: 'local', capabilities: { canUseSharedLikes: false, canUseLocalFavorites: true } });
+    await store.initialize(true);
+    const fetchSpy = vi.spyOn(galleryApi, 'fetchLikes');
+    fetchSpy.mockClear();
+    await store.refreshAfterLibraryMutation();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(store.likedIds).toEqual([30]);
+
+    // 8) Unauthorized (canUseSavedItems = false) resets store cleanly
+    authStore.$patch({
+      capabilities: {
+        canUseSharedLikes: false,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: false,
+        canUseLocalCollections: false
+      }
+    });
+    await store.refreshAfterLibraryMutation();
+    expect(store.likedIds).toEqual([]);
+    expect(store.initialized).toBe(false);
+  });
 });

@@ -35,6 +35,16 @@
     </div>
 
     <div v-else-if="preview" class="space-y-3">
+      <!-- Non-blocking read-only truncation notice (§9.1b + M-07) -->
+      <div
+        v-if="truncationWarningText"
+        class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+        role="status"
+        data-test="cold-start-truncation-notice"
+      >
+        {{ truncationWarningText }}
+      </div>
+
       <!-- Wizard Mode Tabs & Commit Bar -->
       <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-bg/60 px-3 py-2 text-xs">
         <div class="flex flex-wrap items-center gap-2">
@@ -422,6 +432,36 @@ const coldStartChecked = reactive<Record<number, boolean>>({});
 const coldStartCreatorSelection = reactive<Record<number, number | null>>({});
 const reverseChecked = reactive<Record<number, boolean>>({});
 const reversePostSelection = reactive<Record<number, number | null>>({});
+
+const truncationWarningText = computed(() => {
+  const p = props.preview;
+  if (!p) return '';
+  const unmatchedSlugs = Array.isArray(p.unmatchedCategorySlugs)
+    ? p.unmatchedCategorySlugs.filter((slug) => typeof slug === 'string' && slug.trim().length > 0)
+    : [];
+  if (!p.indexTruncated && !p.categoriesTruncated && unmatchedSlugs.length === 0) return '';
+  const parts: string[] = [];
+  if (p.indexTruncated) {
+    const reported =
+      typeof p.reportedIndexTotalPages === 'number' && p.reportedIndexTotalPages > 0
+        ? `（上游共报告 ${p.reportedIndexTotalPages} 页）`
+        : '';
+    parts.push(`合集目录在安全上限 10 页（最多 1,000 篇）处截断${reported}，较早发布的合集可能未出现在本次扫描结果中`);
+  }
+  if (p.categoriesTruncated) {
+    const reportedCats =
+      typeof p.reportedCategoryTotalPages === 'number' && p.reportedCategoryTotalPages > 0
+        ? `（上游共报告 ${p.reportedCategoryTotalPages} 页）`
+        : '';
+    const unmatched = unmatchedSlugs.length > 0 ? `，未在前 5 页命中的分类：${unmatchedSlugs.join('、')}` : '';
+    parts.push(`站点分类列表在安全上限 5 页（最多 500 个分类）处截断${reportedCats}${unmatched}`);
+  } else if (unmatchedSlugs.length > 0) {
+    parts.push(
+      `部分已配置分类 Slug 未在站点分类列表中命中（${unmatchedSlugs.join('、')}），请核对站点分类设置以免遗漏合集`
+    );
+  }
+  return `提示：${parts.join('；')}。当前已拉取条目仍可正常确认绑定。`;
+});
 
 watch(
   () => props.selectedSource,

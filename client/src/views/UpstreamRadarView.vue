@@ -515,6 +515,7 @@
       :sources="sources"
       :initial-source="preferredModalSource"
       :busy="busy"
+      :source-mismatch="sourceMismatch"
       :error="error"
       :notice="notice"
       @close="showConfig = false"

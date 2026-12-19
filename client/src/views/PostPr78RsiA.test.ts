@@ -1145,4 +1145,206 @@ describe('Post-PR78 RSI-A Client Hardening', () => {
       '保留 2 条已转存或待人工复核任务'
     );
   });
+
+  it('Post-PR78 RSI-B [P3-R2-2 + §9.1b]: disables embedded sync buttons in RadarSourceConfigModal under sourceMismatch while keeping save recovery usable, and shows non-blocking truncation banner in RadarColdStartModal', async () => {
+    const srcEcytt = makeSource({
+      source: 'ecytt',
+      displayName: 'Ecytt',
+      mirrorDomains: ['synth-ecytt.example'],
+      activeDomain: 'synth-ecytt.example',
+      subscriptionCount: 1
+    });
+    const srcCostuan = makeSource({
+      source: 'costuan',
+      displayName: 'Costuan',
+      mirrorDomains: ['synth-costuan.example'],
+      activeDomain: 'synth-costuan.example',
+      subscriptionCount: 1
+    });
+
+    let costuanFail = true;
+    localStorage.removeItem('cosgallery:radar-view-mode');
+    apiMocks.fetchUpstreamSources.mockResolvedValue({ sources: [srcEcytt, srcCostuan] });
+    apiMocks.fetchUpstreamOverview.mockImplementation(async (src?: string) => {
+      if (src === 'costuan' && costuanFail) throw new Error('Costuan 503 Unavailable');
+      return {
+        items: [
+          makeOverviewItem({
+            subscriptionId: 101,
+            source: src === 'costuan' ? 'costuan' : 'ecytt',
+            creatorId: 1,
+            creatorName: 'SynthP3R22'
+          })
+        ]
+      };
+    });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({
+      creators: [],
+      totalCreators: 0,
+      totalEntries: 0,
+      totalNewEntries: 0,
+      totalPlaceholderEntries: 0
+    });
+    apiMocks.updateUpstreamSource.mockImplementation(async () => {
+      costuanFail = false;
+      return { source: srcCostuan };
+    });
+    apiMocks.previewUpstreamColdStart.mockResolvedValue({
+      source: 'ecytt',
+      resolvedDomain: 'synth-ecytt.example',
+      pagesFetched: 15,
+      totalIndexPosts: 1000,
+      exactUniqueCount: 1,
+      exactUniqueOwnedCount: 1,
+      exactUniqueRosterOnlyCount: 0,
+      ambiguousCount: 0,
+      unmatchedCount: 0,
+      alreadyBoundCount: 0,
+      indexTruncated: true,
+      categoriesTruncated: true,
+      unmatchedCategorySlugs: ['missing-cat'],
+      reportedIndexTotalPages: 12,
+      reportedCategoryTotalPages: 7,
+      items: [
+        {
+          wpPostId: 901,
+          sourceCollectionId: 'post:901',
+          title: 'SynthMatch 合集',
+          primaryName: 'SynthMatch',
+          aliases: [],
+          declaredWorkCount: 5,
+          categories: [2],
+          collectionUrl: 'https://synth-ecytt.example/901.html',
+          alreadyBound: false,
+          boundCreatorId: null,
+          boundCreatorName: null,
+          confidence: 'exact_unique',
+          defaultSelected: true,
+          recommendedCreatorId: 1,
+          recommendedLocalWorkCount: 5,
+          isRosterOnly: false,
+          candidates: [
+            {
+              creatorId: 1,
+              canonicalName: 'SynthP3R22',
+              preference: null,
+              localWorkCount: 5,
+              matchedBy: 'canonical_name',
+              isRosterOnly: false
+            }
+          ]
+        }
+      ],
+      unboundOwnedCreators: []
+    });
+
+    const { wrapper } = await mountRadar();
+
+    // 1) Trigger sourceMismatch (ecytt -> costuan 503)
+    await wrapper.get('[data-test="radar-source-filter-ecytt"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="radar-source-filter-costuan"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="radar-error"]').exists()).toBe(true);
+
+    // Open RadarSourceConfigModal under sourceMismatch -> BOTH sync buttons MUST be disabled, while save button stays enabled!
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="toggle-config-btn"]').trigger('click');
+    await flushPromises();
+
+    const syncBtn = wrapper.get('[data-test="config-sync-source-btn"]').element as HTMLButtonElement;
+    const fullSyncBtn = wrapper.get('[data-test="config-full-sync-source-btn"]').element as HTMLButtonElement;
+    const saveBtn = wrapper.get('[data-test="save-config-btn"]').element as HTMLButtonElement;
+    expect(syncBtn.disabled).toBe(true);
+    expect(fullSyncBtn.disabled).toBe(true);
+    expect(saveBtn.disabled).toBe(false);
+
+    // Clicking save updates mirrors and recovers via loadAll() -> clears sourceMismatch & re-enables sync buttons!
+    await wrapper.get('[data-test="save-config-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.updateUpstreamSource).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('[data-test="radar-error"]').exists()).toBe(false);
+
+    // Re-open config modal after recovery -> sync buttons are enabled again
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="toggle-config-btn"]').trigger('click');
+    await flushPromises();
+    expect((wrapper.get('[data-test="config-sync-source-btn"]').element as HTMLButtonElement).disabled).toBe(false);
+    expect((wrapper.get('[data-test="config-full-sync-source-btn"]').element as HTMLButtonElement).disabled).toBe(false);
+    await wrapper.get('[data-test="close-source-config-btn"]').trigger('click');
+    await flushPromises();
+
+    // 2) §9.1b: RadarColdStartModal shows non-blocking truncation banner when indexTruncated / categoriesTruncated is true
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="open-cold-start-btn"]').trigger('click');
+    await flushPromises();
+
+    const truncBanner = wrapper.get('[data-test="cold-start-truncation-notice"]');
+    expect(truncBanner.attributes('role')).toBe('status');
+    expect(truncBanner.text()).toContain('安全上限 10 页');
+    expect(truncBanner.text()).toContain('missing-cat');
+    expect(truncBanner.text()).toContain('12');
+    expect(truncBanner.text()).toContain('7');
+    // Non-blocking: commit button stays usable!
+    const commitBtn = wrapper.get('[data-test="commit-cold-start-btn"]').element as HTMLButtonElement;
+    expect(commitBtn.disabled).toBe(false);
+
+    // Round 2 P2-2: Non-truncated preview (categoriesTruncated=false, indexTruncated=false) with unmatchedCategorySlugs
+    // MUST still render cold-start-truncation-notice without blocking commit!
+    apiMocks.previewUpstreamColdStart.mockResolvedValueOnce({
+      source: 'ecytt',
+      resolvedDomain: 'synth-ecytt.example',
+      pagesFetched: 2,
+      totalIndexPosts: 10,
+      exactUniqueCount: 1,
+      exactUniqueOwnedCount: 1,
+      exactUniqueRosterOnlyCount: 0,
+      ambiguousCount: 0,
+      unmatchedCount: 0,
+      alreadyBoundCount: 0,
+      indexTruncated: false,
+      categoriesTruncated: false,
+      unmatchedCategorySlugs: ['typo-cat'],
+      reportedIndexTotalPages: 1,
+      reportedCategoryTotalPages: 1,
+      items: [
+        {
+          wpPostId: 902,
+          sourceCollectionId: 'post:902',
+          title: 'SynthMatch2 合集',
+          primaryName: 'SynthMatch2',
+          aliases: [],
+          declaredWorkCount: 3,
+          categories: [2],
+          collectionUrl: 'https://synth-ecytt.example/902.html',
+          alreadyBound: false,
+          boundCreatorId: null,
+          boundCreatorName: null,
+          confidence: 'exact_unique',
+          defaultSelected: true,
+          recommendedCreatorId: 1,
+          recommendedLocalWorkCount: 5,
+          isRosterOnly: false,
+          candidates: [
+            {
+              creatorId: 1,
+              canonicalName: 'SynthP3R22',
+              preference: null,
+              localWorkCount: 5,
+              matchedBy: 'canonical_name',
+              isRosterOnly: false
+            }
+          ]
+        }
+      ],
+      unboundOwnedCreators: []
+    });
+    await wrapper.get('[data-test="cold-start-source-select"]').setValue('ecytt');
+    await flushPromises();
+    const unmatchedOnlyBanner = wrapper.get('[data-test="cold-start-truncation-notice"]');
+    expect(unmatchedOnlyBanner.attributes('role')).toBe('status');
+    expect(unmatchedOnlyBanner.text()).toContain('typo-cat');
+    expect(unmatchedOnlyBanner.text()).not.toContain('安全上限');
+    expect((wrapper.get('[data-test="commit-cold-start-btn"]').element as HTMLButtonElement).disabled).toBe(false);
+  });
 });

@@ -37,7 +37,9 @@ import {
   type UpstreamPeerEntryMatch
 } from './upstream-cross-site-matcher.js';
 import {
+  compareValidGmtTimestamps,
   evaluateParseCircuitBreaker,
+  parseGmtTimestampMs,
   parseMediaSummary,
   type ParsedMediaTail
 } from './upstream-parser-shared.js';
@@ -175,6 +177,11 @@ export interface ColdStartPreviewResult {
   boundOwnedCreatorsCount: number;
   unboundOwnedCreatorsCount: number;
   unboundOwnedWithSuggestionsCount: number;
+  indexTruncated?: boolean;
+  categoriesTruncated?: boolean;
+  unmatchedCategorySlugs?: string[];
+  reportedIndexTotalPages?: number | null;
+  reportedCategoryTotalPages?: number | null;
   items: ColdStartBindingCandidate[];
   unboundOwnedCreators: UnboundOwnedCreatorItem[];
 }
@@ -205,6 +212,7 @@ export interface UpstreamSyncResult {
   isComplete?: boolean;
   cursorAdvanced?: boolean;
   missingPostIds?: number[];
+  stalePostIds?: number[];
   outcomes: UpstreamSyncSubscriptionOutcome[];
 }
 
@@ -1003,9 +1011,8 @@ function parseJsonIntArray(raw: string | null | undefined, fallback: readonly nu
 }
 
 function compareGmtTimestamps(a: string, b: string): number {
-  const ma = Date.parse(a.endsWith('Z') ? a : `${a}Z`);
-  const mb = Date.parse(b.endsWith('Z') ? b : `${b}Z`);
-  if (Number.isFinite(ma) && Number.isFinite(mb)) return ma - mb;
+  const validDiff = compareValidGmtTimestamps(a, b);
+  if (validDiff !== null) return validDiff;
   return a.localeCompare(b);
 }
 
@@ -1143,6 +1150,10 @@ export class UpstreamRadarService {
     DatabaseSync,
     Map<string, { nextSeq: number; lastCommittedSeq: number }>
   >();
+  private static readonly subSyncSeqByDb = new WeakMap<
+    DatabaseSync,
+    { nextSeq: number; lastCommittedBySubId: Map<number, number> }
+  >();
 
   constructor(
     private readonly db: DatabaseSync = databaseManager.connection,
@@ -1172,6 +1183,15 @@ export class UpstreamRadarService {
     if (!state) {
       state = { nextSeq: 0, lastCommittedSeq: 0 };
       bySource.set(source, state);
+    }
+    return state;
+  }
+
+  private getSubSyncSeqState(): { nextSeq: number; lastCommittedBySubId: Map<number, number> } {
+    let state = UpstreamRadarService.subSyncSeqByDb.get(this.db);
+    if (!state) {
+      state = { nextSeq: 0, lastCommittedBySubId: new Map() };
+      UpstreamRadarService.subSyncSeqByDb.set(this.db, state);
     }
     return state;
   }
@@ -1754,6 +1774,11 @@ export class UpstreamRadarService {
       boundOwnedCreatorsCount,
       unboundOwnedCreatorsCount: unboundOwnedCreators.length,
       unboundOwnedWithSuggestionsCount,
+      indexTruncated: Boolean(fetched.indexTruncated),
+      categoriesTruncated: Boolean(fetched.categoriesTruncated),
+      unmatchedCategorySlugs: fetched.unmatchedCategorySlugs ?? [],
+      reportedIndexTotalPages: fetched.reportedIndexTotalPages ?? null,
+      reportedCategoryTotalPages: fetched.reportedCategoryTotalPages ?? null,
       items,
       unboundOwnedCreators
     };
@@ -2486,6 +2511,7 @@ export class UpstreamRadarService {
         isComplete: true,
         cursorAdvanced: false,
         missingPostIds: [],
+        stalePostIds: [],
         outcomes: []
       };
     }
@@ -2508,7 +2534,25 @@ export class UpstreamRadarService {
 
     const seqState = this.getFullSyncSeqState(adapter.source);
     const fullSyncSeq = isTargeted ? null : ++seqState.nextSeq;
+    const subSeqState = this.getSubSyncSeqState();
+    const subSyncSeq = ++subSeqState.nextSeq;
     const syncStartedAt = new Date().toISOString();
+    const syncStartedMs = parseGmtTimestampMs(syncStartedAt);
+    const isStaleSubSync = (subId: number, liveLastSyncedAt: string | null | undefined): boolean => {
+      const lastCommitted = subSeqState.lastCommittedBySubId.get(subId) ?? 0;
+      if (subSyncSeq < lastCommitted) return true;
+      const liveSyncedMs = parseGmtTimestampMs(liveLastSyncedAt);
+      if (liveSyncedMs !== null && syncStartedMs !== null && liveSyncedMs > syncStartedMs) {
+        return true;
+      }
+      return false;
+    };
+    const markSubCommitted = (subId: number): void => {
+      const prev = subSeqState.lastCommittedBySubId.get(subId) ?? 0;
+      if (subSyncSeq > prev) {
+        subSeqState.lastCommittedBySubId.set(subId, subSyncSeq);
+      }
+    };
 
     let fetched;
     try {
@@ -2524,15 +2568,20 @@ export class UpstreamRadarService {
       runInWriteTransaction(this.db, 'upstream_sync_error_record', () => {
         if (isTargeted) {
           // Targeted sync failure MUST NEVER overwrite site-level upstream_sources status/error/cursor.
+          const readLiveSyncedStmt = this.db.prepare('SELECT last_synced_at FROM upstream_subscriptions WHERE id=?');
           const updateTargetedErr = this.db.prepare(
             `UPDATE upstream_subscriptions
              SET last_synced_at=?, last_sync_status='error', last_sync_error=?, updated_at=?
-             WHERE id=? AND (last_synced_at IS NULL OR last_synced_at <= ?)`
+             WHERE id=?`
           );
           for (const sub of subscriptions) {
-            updateTargetedErr.run(errNow, msg.slice(0, 500), errNow, sub.id, syncStartedAt);
+            const liveRow = readLiveSyncedStmt.get(sub.id) as { last_synced_at: string | null } | undefined;
+            if (!liveRow || isStaleSubSync(sub.id, liveRow.last_synced_at)) continue;
+            updateTargetedErr.run(errNow, msg.slice(0, 500), errNow, sub.id);
+            markSubCommitted(sub.id);
           }
         } else if (fullSyncSeq !== null && fullSyncSeq >= seqState.lastCommittedSeq) {
+          seqState.lastCommittedSeq = fullSyncSeq;
           this.ensureSourceRowExistsInTx(adapter);
           this.db
             .prepare('UPDATE upstream_sources SET last_synced_at=?, last_sync_status=?, last_sync_error=?, updated_at=? WHERE source=?')
@@ -2549,6 +2598,8 @@ export class UpstreamRadarService {
       ...(fetched.discoveredPostIds ?? []),
       ...(fetched.missingFullPostIds ?? [])
     ]);
+    const rawStalePostIdSet = new Set<number>(fetched.staleFullPostIds ?? []);
+    const stageAObservedMap = fetched.stageAObservedModifiedGmtByPostId ?? {};
     const now = new Date().toISOString();
     const outcomes: UpstreamSyncSubscriptionOutcome[] = [];
     let updatedCount = 0;
@@ -2556,6 +2607,8 @@ export class UpstreamRadarService {
     let circuitOpenCount = 0;
     let errorCount = 0;
     const missingPostIdSet = new Set<number>(fetched.missingFullPostIds ?? []);
+    const unresolvedStalePostIdSet = new Set<number>();
+    const visitedPostIdSet = new Set<number>();
     let cursorAdvanced = false;
 
     // Preload creator aliases for accurate leading-creator-prefix stripping
@@ -2575,6 +2628,7 @@ export class UpstreamRadarService {
       this.ensureSourceRowExistsInTx(adapter);
 
       for (const sub of subscriptions) {
+        visitedPostIdSet.add(sub.wp_post_id);
         const liveSub = this.db
           .prepare(
             `SELECT id, is_active, last_modified_gmt, last_synced_at, last_sync_status,
@@ -2606,7 +2660,7 @@ export class UpstreamRadarService {
           if (expectedFullFetchIds.has(sub.wp_post_id)) {
             errorCount += 1;
             missingPostIdSet.add(sub.wp_post_id);
-            if (!liveSub.last_synced_at || liveSub.last_synced_at <= syncStartedAt) {
+            if (!isStaleSubSync(sub.id, liveSub.last_synced_at)) {
               this.db
                 .prepare(
                   `UPDATE upstream_subscriptions
@@ -2614,6 +2668,7 @@ export class UpstreamRadarService {
                    WHERE id=?`
                 )
                 .run(now, `上游未返回文章 post:${sub.wp_post_id}（可能已删除或暂不可访问）。`, now, sub.id);
+              markSubCommitted(sub.id);
             }
             outcomes.push({
               subscriptionId: sub.id,
@@ -2641,16 +2696,19 @@ export class UpstreamRadarService {
           continue;
         }
 
-        // Guard against out-of-order concurrent write regressing a newer committed snapshot.
-        // Applies even when options.force === true so a slow force full-sync can never overwrite a
-        // newer snapshot already committed by a concurrent targeted refresh.
-        if (
-          liveSub.last_modified_gmt &&
-          post.modifiedGmt &&
-          compareGmtTimestamps(post.modifiedGmt, liveSub.last_modified_gmt) < 0 &&
-          liveSub.last_sync_status === 'ok' &&
-          liveSub.circuit_breaker_tripped === 0
-        ) {
+        const postMs = parseGmtTimestampMs(post.modifiedGmt);
+        const liveMs = parseGmtTimestampMs(liveSub.last_modified_gmt);
+
+        // R78-04: If Stage B returned a valid detail timestamp strictly older than the valid Stage A
+        // list timestamp and local DB has NOT yet reached Stage A's timestamp, keep existing snapshot
+        // untouched and mark this run incomplete so the site cursor does NOT advance past the update.
+        const stageAIso = stageAObservedMap[sub.wp_post_id];
+        const stageAMs = parseGmtTimestampMs(stageAIso);
+        const detailLagsStageA =
+          (rawStalePostIdSet.has(sub.wp_post_id) && (stageAMs === null || liveMs === null || liveMs < stageAMs)) ||
+          (stageAMs !== null && postMs !== null && postMs < stageAMs && (liveMs === null || liveMs < stageAMs));
+        if (detailLagsStageA) {
+          unresolvedStalePostIdSet.add(sub.wp_post_id);
           unchangedCount += 1;
           outcomes.push({
             subscriptionId: sub.id,
@@ -2665,11 +2723,52 @@ export class UpstreamRadarService {
           continue;
         }
 
-        // Idempotent skip when modified_gmt is identical and previous parse succeeded
+        const versionCmp = postMs !== null && liveMs !== null ? postMs - liveMs : null;
+
+        // R78-03: Unconditional strict version monotonicity guard.
+        // Decoupled from `last_sync_status` and `circuit_breaker_tripped`: because `last_modified_gmt`
+        // only updates on valid snapshot commits, a strictly older upstream body MUST NEVER regress
+        // a committed snapshot or clear `error`/`circuit_open`, even on a single stale-mirror hit or force sync.
+        if (versionCmp !== null && versionCmp < 0) {
+          unchangedCount += 1;
+          outcomes.push({
+            subscriptionId: sub.id,
+            creatorId: sub.creator_id,
+            sourceCollectionId: sub.source_collection_id,
+            status: 'unchanged',
+            parsedEntries: liveSub.last_parsed_entry_count,
+            unparsedLines: liveSub.last_unparsed_line_count,
+            circuitBreakerReason: null,
+            error: null
+          });
+          continue;
+        }
+
+        const staleComparedToLatestSync = isStaleSubSync(sub.id, liveSub.last_synced_at);
+
+        // R78-03 + M-03: Same-timestamp or uncomparable timestamp (`liveMs === null` or `postMs === null`)
+        // from an earlier-started in-flight sync MUST NOT overwrite snapshot, wash out a newer
+        // `error`/`circuit_open` (including missing_from_upstream when `last_modified_gmt` is NULL),
+        // or advance `last_synced_at`.
+        if ((versionCmp === null || versionCmp === 0) && staleComparedToLatestSync) {
+          unchangedCount += 1;
+          outcomes.push({
+            subscriptionId: sub.id,
+            creatorId: sub.creator_id,
+            sourceCollectionId: sub.source_collection_id,
+            status: 'unchanged',
+            parsedEntries: liveSub.last_parsed_entry_count,
+            unparsedLines: liveSub.last_unparsed_line_count,
+            circuitBreakerReason: null,
+            error: null
+          });
+          continue;
+        }
+
+        // Non-stale idempotent skip when valid modified_gmt is equal and previous parse succeeded
         if (
           !options.force &&
-          liveSub.last_modified_gmt &&
-          post.modifiedGmt === liveSub.last_modified_gmt &&
+          versionCmp === 0 &&
           liveSub.last_sync_status === 'ok' &&
           liveSub.circuit_breaker_tripped === 0
         ) {
@@ -2677,6 +2776,7 @@ export class UpstreamRadarService {
           this.db
             .prepare('UPDATE upstream_subscriptions SET last_synced_at=?, updated_at=? WHERE id=?')
             .run(now, now, sub.id);
+          markSubCommitted(sub.id);
           outcomes.push({
             subscriptionId: sub.id,
             creatorId: sub.creator_id,
@@ -2695,10 +2795,7 @@ export class UpstreamRadarService {
         const circuit = evaluateParseCircuitBreaker(parsed, liveSub.last_parsed_entry_count);
 
         if (circuit.tripped) {
-          const isStaleComparedToLatestSync = Boolean(
-            liveSub.last_synced_at && liveSub.last_synced_at > syncStartedAt
-          );
-          if (!isStaleComparedToLatestSync) {
+          if (!staleComparedToLatestSync) {
             circuitOpenCount += 1;
             this.db
               .prepare(
@@ -2708,6 +2805,7 @@ export class UpstreamRadarService {
                  WHERE id=?`
               )
               .run(now, circuit.reason, parsed.unparsedLines.length, now, sub.id);
+            markSubCommitted(sub.id);
           } else {
             unchangedCount += 1;
           }
@@ -2715,10 +2813,10 @@ export class UpstreamRadarService {
             subscriptionId: sub.id,
             creatorId: sub.creator_id,
             sourceCollectionId: sub.source_collection_id,
-            status: isStaleComparedToLatestSync ? 'unchanged' : 'circuit_open',
+            status: staleComparedToLatestSync ? 'unchanged' : 'circuit_open',
             parsedEntries: parsed.entries.length,
             unparsedLines: parsed.unparsedLines.length,
-            circuitBreakerReason: isStaleComparedToLatestSync ? null : circuit.reason,
+            circuitBreakerReason: staleComparedToLatestSync ? null : circuit.reason,
             error: null
           });
           continue;
@@ -2769,7 +2867,7 @@ export class UpstreamRadarService {
             entry.orderCollision ? 1 : 0,
             now,
             now,
-            post.modifiedGmt || null,
+            postMs !== null ? post.modifiedGmt : null,
             entry.contentHash,
             JSON.stringify({
               prefixKind: entry.prefixKind,
@@ -2806,7 +2904,7 @@ export class UpstreamRadarService {
             nextTitle,
             nextDeclaredCount,
             JSON.stringify(post.categories),
-            post.modifiedGmt || liveSub.last_modified_gmt,
+            postMs !== null ? post.modifiedGmt : liveSub.last_modified_gmt,
             parsed.lastUpdateNote ?? liveSub.last_update_note,
             parsed.entries.length,
             parsed.unparsedLines.length,
@@ -2814,6 +2912,7 @@ export class UpstreamRadarService {
             now,
             sub.id
           );
+        markSubCommitted(sub.id);
 
         // Keep de-domained collection metadata fresh without creating any Work or SourceWork
         this.db
@@ -2835,6 +2934,12 @@ export class UpstreamRadarService {
           circuitBreakerReason: null,
           error: null
         });
+      }
+
+      for (const staleId of rawStalePostIdSet) {
+        if (!visitedPostIdSet.has(staleId)) {
+          unresolvedStalePostIdSet.add(staleId);
+        }
       }
 
       const liveSource = this.db
@@ -2860,19 +2965,26 @@ export class UpstreamRadarService {
       } else if (fullSyncSeq !== null && fullSyncSeq >= seqState.lastCommittedSeq) {
         seqState.lastCommittedSeq = fullSyncSeq;
         const incrementalTruncated = Boolean(fetched.incrementalTruncated);
+        const adapterIncompleteNonStale =
+          fetched.isComplete === false && rawStalePostIdSet.size === 0;
         const isComplete =
-          !incrementalTruncated && fetched.isComplete !== false && missingPostIdSet.size === 0 && errorCount === 0;
+          !incrementalTruncated &&
+          !adapterIncompleteNonStale &&
+          missingPostIdSet.size === 0 &&
+          unresolvedStalePostIdSet.size === 0 &&
+          errorCount === 0;
         const priorCursor = liveSource?.cursor_modified_gmt ?? null;
         let nextCursor = priorCursor;
 
-        // Advance cursor monotonically strictly from THIS full-site sync's fetched range ONLY when complete.
-        // Deliberately excludes `upstream_subscriptions.last_modified_gmt` so a concurrent targeted sync can
-        // never leapfrog the site cursor past unfetched posts.
+        // Advance cursor monotonically strictly from THIS full-site sync's fetched range ONLY when complete
+        // and strictly using parsed valid GMT timestamps (never localeCompare).
         if (isComplete && fetched.maxModifiedGmt) {
-          const candidates = [...(priorCursor ? [priorCursor] : []), fetched.maxModifiedGmt];
-          candidates.sort(compareGmtTimestamps);
-          nextCursor = candidates.at(-1) ?? priorCursor;
-          cursorAdvanced = nextCursor !== priorCursor;
+          const fetchedMs = parseGmtTimestampMs(fetched.maxModifiedGmt);
+          const priorMs = parseGmtTimestampMs(priorCursor);
+          if (fetchedMs !== null && (priorMs === null || fetchedMs > priorMs)) {
+            nextCursor = fetched.maxModifiedGmt;
+            cursorAdvanced = nextCursor !== priorCursor;
+          }
         }
 
         const overallStatus =
@@ -2884,9 +2996,11 @@ export class UpstreamRadarService {
           ? '上游增量变更超过单次安全页数上限（500 篇），本次仅完成部分同步；游标未前推，请执行全量同步以防漏检。'
           : missingPostIdSet.size > 0
             ? `有 ${missingPostIdSet.size} 篇订阅合集未返回正文，游标未前推。`
-            : !isComplete
-              ? '本次同步未完整完成，游标未前推，请执行全量检查确认。'
-              : null;
+            : unresolvedStalePostIdSet.size > 0
+              ? `有 ${unresolvedStalePostIdSet.size} 篇订阅合集详情时间戳滞后于列表更新时间（可能命中旧缓存），已保留现有快照且游标未前推，下轮同步将自动补回。`
+              : !isComplete
+                ? '本次同步未完整完成，游标未前推，请执行全量检查确认。'
+                : null;
 
         this.db
           .prepare(
@@ -2905,8 +3019,14 @@ export class UpstreamRadarService {
     const refreshedConfig = this.getSourceConfig(adapter.source);
     const incrementalTruncated = Boolean(fetched.incrementalTruncated);
     const missingPostIds = [...missingPostIdSet];
+    const stalePostIds = [...unresolvedStalePostIdSet];
+    const adapterIncompleteNonStale = fetched.isComplete === false && rawStalePostIdSet.size === 0;
     const isComplete =
-      !incrementalTruncated && fetched.isComplete !== false && missingPostIds.length === 0 && errorCount === 0;
+      !incrementalTruncated &&
+      !adapterIncompleteNonStale &&
+      missingPostIds.length === 0 &&
+      stalePostIds.length === 0 &&
+      errorCount === 0;
     return {
       source: adapter.source,
       resolvedDomain: fetched.resolvedDomain,
@@ -2922,6 +3042,7 @@ export class UpstreamRadarService {
       isComplete,
       cursorAdvanced,
       missingPostIds,
+      stalePostIds,
       outcomes
     };
   }

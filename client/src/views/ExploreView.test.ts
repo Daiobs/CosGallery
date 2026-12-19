@@ -1109,4 +1109,141 @@ describe('explore matched-member deep link and background Esc isolation (§6.2)'
       wrapper.unmount();
     }
   });
+
+  it('Post-PR78 RSI-B [R78-11]: caption edits re-query active text search (both stale-removal and 0-hit-inclusion, modal return and remount) while keeping empty-q pure filters zero-reload', async () => {
+    vi.useRealTimers();
+    const { useAuthStore } = await import('../stores/auth');
+    const authStore = useAuthStore();
+    authStore.$patch({
+      enabled: true,
+      accessMode: 'public',
+      authenticated: true,
+      role: 'admin',
+      capabilities: {
+        canManageLibrary: true,
+        canDeleteMedia: true,
+        canAccessSettings: true,
+        canUseSharedLikes: true,
+        canUseLocalFavorites: false,
+        canUseSharedCollections: true,
+        canUseLocalCollections: false
+      }
+    });
+
+    const exploreStore = useExploreStore();
+    const editor = useImageCaptionEditor();
+
+    // 1) Active text search ?q=hero -> open PostView modal, edit caption of item 42 so it no longer matches ->
+    //    returning to /explore automatically re-queries and removes item 42!
+    vi.mocked(fetchFeedSearch)
+      .mockResolvedValueOnce(page([42, 43], false))
+      .mockResolvedValueOnce(page([43], false));
+    vi.mocked(updateImageCaption).mockResolvedValueOnce({
+      id: 42,
+      caption: 'Completely Different Label'
+    } as never);
+
+    routerState.route.name = 'explore';
+    routerState.route.query = { q: 'hero' };
+    const textWrapper = mountView();
+    try {
+      await vi.waitFor(() => expect(fetchFeedSearch).toHaveBeenCalledTimes(1));
+      await flushPromises();
+      expect(textWrapper.get('[data-test="results"]').text()).toBe('42,43');
+
+      // Open PostView modal behind Explore
+      routerState.route.name = 'image';
+      await flushPromises();
+      await editor.saveCaption({ id: 42, filename: '42.jpg' }, 'Completely Different Label');
+      await flushPromises();
+      // Still in modal: background text search has NOT fired yet
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(1);
+
+      // Close modal -> return to /explore?q=hero -> MUST re-query and drop item 42
+      routerState.route.name = 'explore';
+      await vi.waitFor(() => expect(fetchFeedSearch).toHaveBeenCalledTimes(2));
+      await flushPromises();
+      expect(textWrapper.get('[data-test="results"]').text()).toBe('43');
+    } finally {
+      textWrapper.unmount();
+    }
+
+    // 2) Active text search ?q=aurora initially returns 0 hits -> user leaves Explore (unmounts),
+    //    edits caption of item 55 to include "aurora" -> returns to /explore?q=aurora ->
+    //    canReuseSearch() returns false and remounted Explore re-queries & shows item 55!
+    vi.mocked(fetchFeedSearch).mockReset();
+    vi.mocked(fetchFeedSearch)
+      .mockResolvedValueOnce(page([], false))
+      .mockResolvedValueOnce(page([55], false));
+    vi.mocked(updateImageCaption).mockResolvedValueOnce({
+      id: 55,
+      caption: 'aurora lights'
+    } as never);
+
+    routerState.route.name = 'explore';
+    routerState.route.query = { q: 'aurora' };
+    const zeroFirst = mountView();
+    try {
+      await vi.waitFor(() => expect(fetchFeedSearch).toHaveBeenCalledTimes(1));
+      await flushPromises();
+      expect(exploreStore.searchItems).toEqual([]);
+    } finally {
+      zeroFirst.unmount();
+    }
+
+    // Edit caption while Explore is unmounted
+    await editor.saveCaption({ id: 55, filename: '55.jpg' }, 'aurora lights');
+    await flushPromises();
+
+    // Remount /explore?q=aurora -> MUST NOT reuse stale 0-hit search cache!
+    const zeroReturn = mountView();
+    try {
+      await vi.waitFor(() => expect(fetchFeedSearch).toHaveBeenCalledTimes(2));
+      await flushPromises();
+      expect(zeroReturn.get('[data-test="results"]').text()).toBe('55');
+    } finally {
+      zeroReturn.unmount();
+    }
+
+    // 3) Pure filter WITHOUT text query (?tags=cosplay, empty q): caption edits in modal OR while unmounted
+    //    MUST make ZERO extra fetchFeedSearch calls!
+    vi.mocked(fetchFeedSearch).mockReset();
+    vi.mocked(fetchFeedSearch).mockResolvedValueOnce(page([71, 72], false));
+    vi.mocked(updateImageCaption).mockResolvedValueOnce({
+      id: 71,
+      caption: 'Edited Caption Under Tag Filter'
+    } as never);
+
+    routerState.route.name = 'explore';
+    routerState.route.query = { tags: 'cosplay' };
+    const filterWrapper = mountView();
+    try {
+      await vi.waitFor(() => expect(fetchFeedSearch).toHaveBeenCalledTimes(1));
+      await flushPromises();
+      expect(filterWrapper.get('[data-test="results"]').text()).toBe('71,72');
+
+      routerState.route.name = 'image';
+      await flushPromises();
+      await editor.saveCaption({ id: 71, filename: '71.jpg' }, 'Edited Caption Under Tag Filter');
+      await flushPromises();
+      routerState.route.name = 'explore';
+      await flushPromises();
+      // Zero reload on modal close!
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(1);
+    } finally {
+      filterWrapper.unmount();
+    }
+
+    // Remount same pure filter ?tags=cosplay -> canReuseSearch stays true (0 extra calls)!
+    const filterRemount = mountView();
+    try {
+      await flushPromises();
+      await new Promise((r) => setTimeout(r, 220));
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(1);
+    } finally {
+      routerState.route.name = 'explore';
+      routerState.route.query = {};
+      filterRemount.unmount();
+    }
+  });
 });

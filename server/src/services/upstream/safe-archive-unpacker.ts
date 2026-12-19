@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { appConfig } from '../../config/env.js';
 import { UPSTREAM_UNPACK_SETTINGS_SETTING_KEY } from '../../constants/app-setting-keys.js';
 import { databaseManager, runInWriteTransaction } from '../../db/database.js';
-import { tableExists } from '../../db/schema-compat.js';
+import { tableExists, tableHasColumn } from '../../db/schema-compat.js';
 import { listRegisteredUpstreamAdapters } from './upstream-adapters.js';
 import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../../db/sql-chunk-utils.js';
 import {
@@ -45,7 +45,6 @@ import {
 import { trustedSevenZip, type SevenZipRunOptions } from '../../utils/trusted-seven-zip.js';
 import { diskSpaceGuard, InsufficientDiskSpaceError, type DiskSpaceGuard } from '../disk-space-guard.js';
 import { resolveBatchConfirmedPlanJson } from '../local-admission-later-completion.js';
-import { localIngestSettingsService } from '../local-ingest-settings-service.js';
 import { log } from '../log-service.js';
 import { recycleBinAdapter, type RecycleBinAdapter } from '../recycle-bin-adapter.js';
 import { ServiceShuttingDownError, shutdownCoordinator } from '../shutdown-coordinator.js';
@@ -1808,7 +1807,7 @@ export class SafeArchiveUnpacker {
   }
 
   private readonly db: DatabaseSync;
-  private readonly galleryRoot: string;
+  private readonly fallbackGalleryRoot: string;
   private readonly explicitGalleryRoot?: string;
   private readonly explicitProcessingRoot?: string;
   private readonly explicitWaitingRoot?: string;
@@ -1826,7 +1825,7 @@ export class SafeArchiveUnpacker {
   constructor(options: SafeArchiveUnpackerOptions = {}) {
     this.db = options.db ?? databaseManager.connection;
     this.explicitGalleryRoot = options.galleryRoot;
-    this.galleryRoot = options.galleryRoot ?? appConfig.galleryRoot;
+    this.fallbackGalleryRoot = options.galleryRoot ?? appConfig.galleryRoot;
     this.explicitProcessingRoot = options.processingRoot;
     this.explicitWaitingRoot = options.waitingRoot;
     this.explicitInboxRoot = options.inboxRoot;
@@ -1845,8 +1844,59 @@ export class SafeArchiveUnpacker {
     this.skipMultiVolumeTopologyCheck = options.skipMultiVolumeTopologyCheck ?? false;
   }
 
-  private readStoredSettings(): { unpackInboxRoot: string; fileStableSeconds: number } {
-    const fallbackRoot = deriveSiblingDir('cos待入库-原始', this.galleryRoot);
+  private readPrimaryVolumeRow(): {
+    id: number;
+    root_path: string;
+    waiting_root_path: string | null;
+    processing_root_path: string | null;
+  } | null {
+    if (!tableExists(this.db, 'storage_volumes')) return null;
+    if (!tableHasColumn(this.db, 'storage_volumes', 'is_primary')) return null;
+    const hasWaitingRoot = tableHasColumn(this.db, 'storage_volumes', 'waiting_root_path');
+    const hasProcessingRoot = tableHasColumn(this.db, 'storage_volumes', 'processing_root_path');
+    const row = this.db
+      .prepare(
+        `SELECT id,
+                root_path,
+                ${hasWaitingRoot ? 'waiting_root_path' : 'NULL AS waiting_root_path'},
+                ${hasProcessingRoot ? 'processing_root_path' : 'NULL AS processing_root_path'}
+         FROM storage_volumes
+         WHERE is_primary = 1
+         LIMIT 1`
+      )
+      .get() as
+      | {
+          id: number;
+          root_path: string;
+          waiting_root_path: string | null;
+          processing_root_path: string | null;
+        }
+      | undefined;
+    return row ?? null;
+  }
+
+  private resolveEffectiveGalleryRoot(
+    primaryRow: ReturnType<SafeArchiveUnpacker['readPrimaryVolumeRow']> = this.readPrimaryVolumeRow()
+  ): string {
+    if (this.explicitGalleryRoot) {
+      return path.normalize(this.explicitGalleryRoot);
+    }
+    if (
+      primaryRow &&
+      typeof primaryRow.root_path === 'string' &&
+      primaryRow.root_path.trim().length > 0 &&
+      primaryRow.root_path.trim() !== PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER
+    ) {
+      return path.normalize(primaryRow.root_path.trim());
+    }
+    return path.normalize(this.fallbackGalleryRoot);
+  }
+
+  private readStoredSettings(effectiveGalleryRoot = this.resolveEffectiveGalleryRoot()): {
+    unpackInboxRoot: string;
+    fileStableSeconds: number;
+  } {
+    const fallbackRoot = deriveSiblingDir('cos待入库-原始', effectiveGalleryRoot);
     const row = this.db
       .prepare('SELECT value FROM app_settings WHERE key = ?')
       .get(UPSTREAM_UNPACK_SETTINGS_SETTING_KEY) as { value?: string } | undefined;
@@ -1872,15 +1922,12 @@ export class SafeArchiveUnpacker {
     }
   }
 
-  private resolveTargetVolumeId(): number {
+  private resolveTargetVolumeId(
+    primaryRow: ReturnType<SafeArchiveUnpacker['readPrimaryVolumeRow']> = this.readPrimaryVolumeRow()
+  ): number {
     if (!this.explicitGalleryRoot) {
-      if (tableExists(this.db, 'storage_volumes')) {
-        const primary = this.db
-          .prepare('SELECT id FROM storage_volumes WHERE is_primary = 1 LIMIT 1')
-          .get() as { id: number } | undefined;
-        if (primary && Number.isSafeInteger(Number(primary.id)) && Number(primary.id) > 0) {
-          return Number(primary.id);
-        }
+      if (primaryRow && Number.isSafeInteger(Number(primaryRow.id)) && Number(primaryRow.id) > 0) {
+        return Number(primaryRow.id);
       }
       return PRIMARY_VOLUME_ID;
     }
@@ -1888,19 +1935,41 @@ export class SafeArchiveUnpacker {
     return matched.matched ? matched.volumeId : PRIMARY_VOLUME_ID;
   }
 
-  private resolveWaitingRoot(): string {
+  private resolveWaitingRoot(
+    primaryRow: ReturnType<SafeArchiveUnpacker['readPrimaryVolumeRow']> = this.readPrimaryVolumeRow(),
+    effectiveGalleryRoot = this.resolveEffectiveGalleryRoot(primaryRow)
+  ): string {
     if (this.explicitWaitingRoot) return path.normalize(this.explicitWaitingRoot);
+    if (
+      !this.explicitGalleryRoot &&
+      primaryRow &&
+      typeof primaryRow.waiting_root_path === 'string' &&
+      primaryRow.waiting_root_path.trim().length > 0
+    ) {
+      return path.normalize(primaryRow.waiting_root_path.trim());
+    }
     const row = this.db
       .prepare('SELECT value FROM app_settings WHERE key = ?')
       .get(LOCAL_ADMISSION_WAITING_ROOT_SETTING_KEY) as { value?: string } | undefined;
     if (row?.value && row.value.trim().length > 0) {
       return path.normalize(row.value.trim());
     }
-    return deriveSiblingDir('cos等待入库', this.galleryRoot);
+    return deriveSiblingDir('cos等待入库', effectiveGalleryRoot);
   }
 
-  private resolveProcessingRoot(): string {
+  private resolveProcessingRoot(
+    primaryRow: ReturnType<SafeArchiveUnpacker['readPrimaryVolumeRow']> = this.readPrimaryVolumeRow(),
+    effectiveGalleryRoot = this.resolveEffectiveGalleryRoot(primaryRow)
+  ): string {
     if (this.explicitProcessingRoot) return path.normalize(this.explicitProcessingRoot);
+    if (
+      !this.explicitGalleryRoot &&
+      primaryRow &&
+      typeof primaryRow.processing_root_path === 'string' &&
+      primaryRow.processing_root_path.trim().length > 0
+    ) {
+      return path.normalize(primaryRow.processing_root_path.trim());
+    }
     try {
       const raw = this.db
         .prepare("SELECT value FROM app_settings WHERE key = 'local_ingest.settings'")
@@ -1914,13 +1983,10 @@ export class SafeArchiveUnpacker {
     } catch {
       // Fallback below.
     }
-    if (!this.explicitWaitingRoot && !this.explicitInboxRoot && this.galleryRoot === appConfig.galleryRoot) {
-      return localIngestSettingsService.get().processingRoot;
-    }
-    return deriveSiblingDir('cos处理中', this.galleryRoot);
+    return deriveSiblingDir('cos处理中', effectiveGalleryRoot);
   }
 
-  private resolveLegacyInboxRoot(): string {
+  private resolveLegacyInboxRoot(effectiveGalleryRoot = this.resolveEffectiveGalleryRoot()): string {
     if (this.explicitInboxRoot) return path.normalize(this.explicitInboxRoot);
     try {
       const raw = this.db
@@ -1935,15 +2001,97 @@ export class SafeArchiveUnpacker {
     } catch {
       // Fallback below.
     }
-    return deriveSiblingDir('cos待入库', this.galleryRoot);
+    return deriveSiblingDir('cos待入库', effectiveGalleryRoot);
   }
 
-  private assertUnpackTopology(unpackInboxRoot: string): void {
-    const processingRoot = this.resolveProcessingRoot();
-    const waitingRoot = this.resolveWaitingRoot();
-    const inboxRoot = this.resolveLegacyInboxRoot();
+  private readVolumesPathSignature(): string {
+    if (!tableExists(this.db, 'storage_volumes')) return '';
+    const hasIsPrimary = tableHasColumn(this.db, 'storage_volumes', 'is_primary');
+    const hasIsEnabled = tableHasColumn(this.db, 'storage_volumes', 'is_enabled');
+    const hasWaitingRoot = tableHasColumn(this.db, 'storage_volumes', 'waiting_root_path');
+    const hasProcessingRoot = tableHasColumn(this.db, 'storage_volumes', 'processing_root_path');
+    const rows = this.db
+      .prepare(
+        `SELECT id,
+                ${hasIsPrimary ? 'is_primary' : '0 AS is_primary'},
+                ${hasIsEnabled ? 'is_enabled' : '1 AS is_enabled'},
+                root_path,
+                ${hasWaitingRoot ? 'waiting_root_path' : 'NULL AS waiting_root_path'},
+                ${hasProcessingRoot ? 'processing_root_path' : 'NULL AS processing_root_path'}
+         FROM storage_volumes
+         ORDER BY id ASC`
+      )
+      .all() as Array<{
+      id: number;
+      is_primary: number | null;
+      is_enabled: number | null;
+      root_path: string | null;
+      waiting_root_path: string | null;
+      processing_root_path: string | null;
+    }>;
+    const norm = (val: string | null | undefined) => {
+      if (typeof val !== 'string' || val.trim().length === 0) return '';
+      if (val.trim() === PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER) return PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER;
+      return this.foldPath(path.resolve(val.trim()));
+    };
+    return rows
+      .map(
+        (r) =>
+          `${Number(r.id)}|${Number(r.is_primary ?? 0)}|${Number(r.is_enabled ?? 1)}|${norm(r.root_path)}|${norm(r.waiting_root_path)}|${norm(r.processing_root_path)}`
+      )
+      .join('\n');
+  }
+
+  private resolveLiveRootSnapshot(): {
+    galleryRoot: string;
+    unpackInboxRoot: string;
+    processingRoot: string;
+    waitingRoot: string;
+    legacyInboxRoot: string;
+    fileStableSeconds: number;
+    targetVolumeId: number;
+    volumesPathSignature: string;
+  } {
+    const primaryRow = this.readPrimaryVolumeRow();
+    const galleryRoot = this.resolveEffectiveGalleryRoot(primaryRow);
+    const stored = this.readStoredSettings(galleryRoot);
+    return {
+      galleryRoot,
+      unpackInboxRoot: stored.unpackInboxRoot,
+      processingRoot: this.resolveProcessingRoot(primaryRow, galleryRoot),
+      waitingRoot: this.resolveWaitingRoot(primaryRow, galleryRoot),
+      legacyInboxRoot: this.resolveLegacyInboxRoot(galleryRoot),
+      fileStableSeconds: stored.fileStableSeconds,
+      targetVolumeId: this.resolveTargetVolumeId(primaryRow),
+      volumesPathSignature: this.readVolumesPathSignature()
+    };
+  }
+
+  private hasLiveRootSnapshotDrifted(
+    before: ReturnType<SafeArchiveUnpacker['resolveLiveRootSnapshot']>,
+    after: ReturnType<SafeArchiveUnpacker['resolveLiveRootSnapshot']>
+  ): boolean {
+    if (before.targetVolumeId !== after.targetVolumeId) return true;
+    if (before.volumesPathSignature !== after.volumesPathSignature) return true;
+    return (
+      this.foldPath(path.resolve(before.galleryRoot)) !== this.foldPath(path.resolve(after.galleryRoot)) ||
+      this.foldPath(path.resolve(before.unpackInboxRoot)) !== this.foldPath(path.resolve(after.unpackInboxRoot)) ||
+      this.foldPath(path.resolve(before.processingRoot)) !== this.foldPath(path.resolve(after.processingRoot)) ||
+      this.foldPath(path.resolve(before.waitingRoot)) !== this.foldPath(path.resolve(after.waitingRoot)) ||
+      this.foldPath(path.resolve(before.legacyInboxRoot)) !== this.foldPath(path.resolve(after.legacyInboxRoot))
+    );
+  }
+
+  private assertUnpackTopology(
+    unpackInboxRoot: string,
+    liveSnapshot?: ReturnType<SafeArchiveUnpacker['resolveLiveRootSnapshot']>
+  ): void {
+    const snap = liveSnapshot ?? this.resolveLiveRootSnapshot();
+    const processingRoot = snap.processingRoot;
+    const waitingRoot = snap.waitingRoot;
+    const inboxRoot = snap.legacyInboxRoot;
     const snapshot = buildAppStorageTopologySnapshot({
-      galleryRoot: this.galleryRoot,
+      galleryRoot: snap.galleryRoot,
       inboxRoot,
       unpackInboxRoot,
       processingRoot,
@@ -2001,13 +2149,13 @@ export class SafeArchiveUnpacker {
   }
 
   getSettings(): UpstreamUnpackSettingsView {
-    const stored = this.readStoredSettings();
+    const snap = this.resolveLiveRootSnapshot();
     return {
-      unpackInboxRoot: stored.unpackInboxRoot,
-      processingRoot: this.resolveProcessingRoot(),
-      waitingRoot: this.resolveWaitingRoot(),
-      galleryRoot: this.galleryRoot,
-      fileStableSeconds: stored.fileStableSeconds,
+      unpackInboxRoot: snap.unpackInboxRoot,
+      processingRoot: snap.processingRoot,
+      waitingRoot: snap.waitingRoot,
+      galleryRoot: snap.galleryRoot,
+      fileStableSeconds: snap.fileStableSeconds,
       sevenZipPath: this.sevenZipPath
     };
   }
@@ -2015,11 +2163,11 @@ export class SafeArchiveUnpacker {
   saveSettings(rawInput: unknown): UpstreamUnpackSettingsView {
     const parsed = saveUnpackSettingsSchema.parse(rawInput);
     const normalizedRoot = normalizeAbsoluteLocalIngestPath(parsed.unpackInboxRoot, 'unpackInboxRoot');
-    this.assertUnpackTopology(normalizedRoot);
-    const current = this.readStoredSettings();
+    const snap = this.resolveLiveRootSnapshot();
+    this.assertUnpackTopology(normalizedRoot, snap);
     const next = {
       unpackInboxRoot: normalizedRoot,
-      fileStableSeconds: parsed.fileStableSeconds ?? current.fileStableSeconds
+      fileStableSeconds: parsed.fileStableSeconds ?? snap.fileStableSeconds
     };
     this.db
       .prepare(
@@ -2032,13 +2180,21 @@ export class SafeArchiveUnpacker {
   }
 
   async validateEnvironment(): Promise<UpstreamUnpackValidationView> {
-    const settings = this.getSettings();
+    const snap = this.resolveLiveRootSnapshot();
+    const settings: UpstreamUnpackSettingsView = {
+      unpackInboxRoot: snap.unpackInboxRoot,
+      processingRoot: snap.processingRoot,
+      waitingRoot: snap.waitingRoot,
+      galleryRoot: snap.galleryRoot,
+      fileStableSeconds: snap.fileStableSeconds,
+      sevenZipPath: this.sevenZipPath
+    };
     const errors: string[] = [];
 
     const topology = validateStorageTopology(
       buildAppStorageTopologySnapshot({
-        galleryRoot: this.galleryRoot,
-        inboxRoot: this.resolveLegacyInboxRoot(),
+        galleryRoot: snap.galleryRoot,
+        inboxRoot: snap.legacyInboxRoot,
         unpackInboxRoot: settings.unpackInboxRoot,
         processingRoot: settings.processingRoot,
         waitingRoot: settings.waitingRoot
@@ -2935,8 +3091,16 @@ export class SafeArchiveUnpacker {
     throwIfAborted(effectiveSignal, 'upstream unpack');
 
     const input = unpackExecuteSchema.parse(rawInput);
-    const settings = this.getSettings();
-    this.assertUnpackTopology(settings.unpackInboxRoot);
+    const initialSnapshot = this.resolveLiveRootSnapshot();
+    const settings: UpstreamUnpackSettingsView = {
+      unpackInboxRoot: initialSnapshot.unpackInboxRoot,
+      processingRoot: initialSnapshot.processingRoot,
+      waitingRoot: initialSnapshot.waitingRoot,
+      galleryRoot: initialSnapshot.galleryRoot,
+      fileStableSeconds: initialSnapshot.fileStableSeconds,
+      sevenZipPath: this.sevenZipPath
+    };
+    this.assertUnpackTopology(settings.unpackInboxRoot, initialSnapshot);
 
     const canonicalInbox = await canonicalizeLocalIngestPath(settings.unpackInboxRoot);
     const resolvedArchive = path.resolve(input.archivePath);
@@ -3103,34 +3267,6 @@ export class SafeArchiveUnpacker {
       }
     }
 
-    // Ensure processingRoot and waitingRoot exist as direct non-symlink directories & share the same filesystem device.
-    throwIfAborted(effectiveSignal, 'upstream unpack');
-    const normalizedProcessingRoot = path.normalize(path.resolve(settings.processingRoot));
-    const normalizedWaitingRoot = path.normalize(path.resolve(settings.waitingRoot));
-    await fs.mkdir(normalizedProcessingRoot, { recursive: true });
-    await fs.mkdir(normalizedWaitingRoot, { recursive: true });
-    const [procLstat, waitLstat] = await Promise.all([
-      fs.lstat(normalizedProcessingRoot, { bigint: true }),
-      fs.lstat(normalizedWaitingRoot, { bigint: true })
-    ]);
-    if (procLstat.isSymbolicLink() || !procLstat.isDirectory()) {
-      throw new SafeArchiveUnpackError('解包工作根目录不能是软链接或非目录。', 'UNSAFE_PROCESSING_ROOT', 409);
-    }
-    if (waitLstat.isSymbolicLink() || !waitLstat.isDirectory()) {
-      throw new SafeArchiveUnpackError('等待区根目录不能是软链接或非目录。', 'UNSAFE_WAITING_PATH', 409);
-    }
-    const [canonicalProcessingRoot, canonicalWaitingRoot] = await Promise.all([
-      canonicalizeLocalIngestPath(normalizedProcessingRoot),
-      canonicalizeLocalIngestPath(normalizedWaitingRoot)
-    ]);
-    if (procLstat.dev !== waitLstat.dev) {
-      throw new SafeArchiveUnpackError(
-        '解包工作区与等待区不在同一存储卷，无法执行零拷贝原子移动。',
-        'CROSS_VOLUME_UNSUPPORTED',
-        409
-      );
-    }
-
     // Read & decrypt candidate passwords BEFORE claiming 'unpacking' so a corrupt/unreadable vault
     // fails immediately without stranding upstream_unpack_jobs or upstream_staging_tasks in 'unpacking'.
     const vaultPasswords = this.passwordVault.getCandidatePasswords(source);
@@ -3140,7 +3276,20 @@ export class SafeArchiveUnpacker {
     throwIfAborted(effectiveSignal, 'upstream unpack');
 
     const now = new Date().toISOString();
-    const jobId = runInWriteTransaction(this.db, 'upstream_unpack_start', () => {
+    const { jobId, targetVolumeId } = runInWriteTransaction(this.db, 'upstream_unpack_start', () => {
+      // R78-09: Re-verify live DB storage roots & volume bindings inside SQLite BEGIN IMMEDIATE
+      // (pure O(1) SQLite reads, zero disk I/O, zero maintenanceOperationLock) BEFORE creating any
+      // directory or claiming 'unpacking', closing the pre-registration TOCTOU window against
+      // concurrent volume rebind or unpack/waiting/processing root setting changes.
+      const liveSnapshot = this.resolveLiveRootSnapshot();
+      if (this.hasLiveRootSnapshotDrifted(initialSnapshot, liveSnapshot)) {
+        throw new SafeArchiveUnpackError(
+          '解包准备期间检测到存储卷或目录配置已变更，为防止跨卷误写已中止本次解包，请刷新后重试。',
+          'UNPACK_STORAGE_CONFIG_CHANGED',
+          409
+        );
+      }
+
       const activeSamePath = this.db
         .prepare("SELECT id FROM upstream_unpack_jobs WHERE source_archive_path = ? AND status = 'unpacking' LIMIT 1")
         .get(resolvedArchive) as { id: number } | undefined;
@@ -3369,16 +3518,49 @@ export class SafeArchiveUnpacker {
           now,
           now
         );
-      return Number(inserted.lastInsertRowid);
+      return {
+        jobId: Number(inserted.lastInsertRowid),
+        targetVolumeId: liveSnapshot.targetVolumeId
+      };
     });
     invalidateUpstreamRadarCache();
 
     const expectedWorkDirName = `unpack-${jobId}`;
-    const jobWorkDir = path.normalize(path.join(canonicalProcessingRoot, expectedWorkDirName));
+    const normalizedProcessingRoot = path.normalize(path.resolve(settings.processingRoot));
+    const normalizedWaitingRoot = path.normalize(path.resolve(settings.waitingRoot));
     let workdirProof: UpstreamUnpackWorkdirProof | null = null;
     let publishIntent: UpstreamUnpackPublishIntent | null = null;
 
     try {
+      // Ensure processingRoot and waitingRoot exist strictly AFTER upstream_unpack_start commits
+      // so a pre-registration storage rebind never leaves directories created in an obsolete root.
+      throwIfAborted(effectiveSignal, 'upstream unpack');
+      await fs.mkdir(normalizedProcessingRoot, { recursive: true });
+      await fs.mkdir(normalizedWaitingRoot, { recursive: true });
+      const [procLstat, waitLstat] = await Promise.all([
+        fs.lstat(normalizedProcessingRoot, { bigint: true }),
+        fs.lstat(normalizedWaitingRoot, { bigint: true })
+      ]);
+      if (procLstat.isSymbolicLink() || !procLstat.isDirectory()) {
+        throw new SafeArchiveUnpackError('解包工作根目录不能是软链接或非目录。', 'UNSAFE_PROCESSING_ROOT', 409);
+      }
+      if (waitLstat.isSymbolicLink() || !waitLstat.isDirectory()) {
+        throw new SafeArchiveUnpackError('等待区根目录不能是软链接或非目录。', 'UNSAFE_WAITING_PATH', 409);
+      }
+      const [canonicalProcessingRoot, canonicalWaitingRoot] = await Promise.all([
+        canonicalizeLocalIngestPath(normalizedProcessingRoot),
+        canonicalizeLocalIngestPath(normalizedWaitingRoot)
+      ]);
+      if (procLstat.dev !== waitLstat.dev) {
+        throw new SafeArchiveUnpackError(
+          '解包工作区与等待区不在同一存储卷，无法执行零拷贝原子移动。',
+          'CROSS_VOLUME_UNSUPPORTED',
+          409
+        );
+      }
+
+      const jobWorkDir = path.normalize(path.join(canonicalProcessingRoot, expectedWorkDirName));
+
       // G01: Exclusively create jobWorkDir (no { recursive: true }) and immediately persist ownership proof.
       // Any pre-existing same-name directory/file/symlink fails atomically with EEXIST and is NEVER deleted.
       await assertPathInsideCanonicalLocalIngestRoot(canonicalProcessingRoot, jobWorkDir, {
@@ -3562,8 +3744,8 @@ export class SafeArchiveUnpacker {
 
       // G03: Capture directory identity + manifest BEFORE fs.rename and persist publishIntent in app_settings
       // (strictly keeping upstream_unpack_jobs.waiting_parent_name/waiting_work_dir_name NULL while 'unpacking').
+      // targetVolumeId was locked atomically inside upstream_unpack_start.
       throwIfAborted(effectiveSignal, 'upstream unpack publish');
-      const targetVolumeId = this.resolveTargetVolumeId();
       const preparedAt = new Date().toISOString();
       const sourceDirStat = await fs.lstat(sourceDirToMove, { bigint: true });
       if (sourceDirStat.isSymbolicLink() || !sourceDirStat.isDirectory()) {
@@ -4180,7 +4362,8 @@ export class SafeArchiveUnpacker {
       settings.processingRoot,
       ...(workdirProof ? [workdirProof.processingRoot] : []),
       settings.waitingRoot,
-      this.galleryRoot
+      settings.galleryRoot,
+      this.fallbackGalleryRoot
     ];
     const rawArchivePath = typeof row.source_archive_path === 'string' ? row.source_archive_path.trim() : '';
     let verifiedTargetArchive = isStrictAbsolutePath(rawArchivePath) ? path.normalize(rawArchivePath) : '';

@@ -1640,27 +1640,6 @@ export class UpstreamStagingService {
       staged_at: string | null;
     }>;
 
-    // G03: Identify failed tasks whose latest unpack job ended in UNPACK_PUBLISH_NEEDS_REVIEW so
-    // listBatches() never counts post-staging / needs-review failures as cloud-retryableFailed.
-    const needsReviewTaskIds = new Set<number>();
-    if (tableExists(this.db, 'upstream_unpack_jobs')) {
-      const nrRows = this.db
-        .prepare(
-          `SELECT DISTINCT t.id
-           FROM upstream_staging_tasks t
-           JOIN upstream_unpack_jobs j ON j.staging_task_id = t.id
-           WHERE t.batch_id IN (${ph})
-             AND t.status = 'failed'
-             AND j.status = 'failed'
-             AND j.error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW'
-             AND j.id = (SELECT MAX(j2.id) FROM upstream_unpack_jobs j2 WHERE j2.staging_task_id = t.id)`
-        )
-        .all(...batchIds) as Array<{ id: number }>;
-      for (const nr of nrRows) {
-        needsReviewTaskIds.add(Number(nr.id));
-      }
-    }
-
     const countsByBatch = new Map<string, UpstreamStagingBatchCounts>();
     const creatorsByBatch = new Map<
       string,
@@ -1704,7 +1683,8 @@ export class UpstreamStagingService {
       const unresolved = hasUnresolvedSaveIntent(row);
       const hasStagedTimestamp = typeof row.staged_at === 'string' && row.staged_at.trim().length > 0;
       const isPostStagingOrNeedsReviewFailed =
-        row.status === 'failed' && (hasStagedTimestamp || needsReviewTaskIds.has(Number(row.id)));
+        row.status === 'failed' &&
+        (hasStagedTimestamp || hasUnresolvedPublishNeedsReviewForStagingTask(this.db, Number(row.id)));
       if (unresolved) {
         counts.unresolvedIntent = (counts.unresolvedIntent ?? 0) + 1;
       } else if (row.status === 'failed' && !isPostStagingOrNeedsReviewFailed) {
@@ -2956,18 +2936,6 @@ export class UpstreamStagingService {
         throw new UpstreamStagingError('指定的暂存任务不存在。', 'TASK_NOT_FOUND', 404);
       }
 
-      const hasUnpackJobsTable = tableExists(this.db, 'upstream_unpack_jobs');
-      const checkUnpackNeedsReviewStmt = hasUnpackJobsTable
-        ? this.db.prepare(
-            `SELECT 1 FROM upstream_unpack_jobs j
-             WHERE j.staging_task_id = ?
-               AND j.status = 'failed'
-               AND j.error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW'
-               AND j.id = (SELECT MAX(j2.id) FROM upstream_unpack_jobs j2 WHERE j2.staging_task_id = ?)
-             LIMIT 1`
-          )
-        : null;
-
       for (const row of rows) {
         if (row.status === 'unpacking' || row.status === 'unpacked' || row.status === 'ingested') {
           throw new UpstreamStagingError(
@@ -2990,7 +2958,7 @@ export class UpstreamStagingService {
             409
           );
         }
-        if (row.status === 'failed' && Boolean(checkUnpackNeedsReviewStmt?.get(row.id, row.id))) {
+        if (row.status === 'failed' && hasUnresolvedPublishNeedsReviewForStagingTask(this.db, Number(row.id))) {
           throw new UpstreamStagingError(
             `任务 #${row.id} 关联尚未复核收敛的等待区发布异常（UNPACK_PUBLISH_NEEDS_REVIEW），不能直接移出或清除转存审计证据；请先确认等待区卷在线并执行中断恢复复验。`,
             'UNPACK_PUBLISH_NEEDS_REVIEW',

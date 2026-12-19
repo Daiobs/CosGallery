@@ -1,3 +1,4 @@
+import { log } from '../log-service.js';
 import type {
   UpstreamAdapterExecutionContext,
   UpstreamFetchIndexResult,
@@ -17,7 +18,11 @@ import {
 } from './upstream-network.js';
 import {
   buildSafeModifiedAfterIso,
+  compareValidGmtTimestamps,
   decodeHtmlEntities,
+  isValidGmtTimestamp,
+  normalizeGmtTimestamp,
+  parseGmtTimestampMs,
   type ParsedCollectionTitleIdentity,
   type ParsedUpstreamCollection
 } from './upstream-parser-shared.js';
@@ -53,24 +58,6 @@ function parseJsonArray<T>(text: string, label: string): T[] {
     throw new UpstreamNetworkError(`上游 ${label} 返回结构非数组。`, 'HTTP_ERROR', 502);
   }
   return parsed as T[];
-}
-
-function normalizeGmtTimestamp(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  return trimmed.endsWith('Z') ? trimmed.slice(0, -1) : trimmed;
-}
-
-function compareGmtStrings(a: string, b: string): number {
-  const ma = Date.parse(a.endsWith('Z') ? a : `${a}Z`);
-  const mb = Date.parse(b.endsWith('Z') ? b : `${b}Z`);
-  if (Number.isFinite(ma) && Number.isFinite(mb)) return ma - mb;
-  return a.localeCompare(b);
-}
-
-function isValidGmtTimestamp(value: string): boolean {
-  if (!value) return false;
-  return Number.isFinite(Date.parse(value.endsWith('Z') ? value : `${value}Z`));
 }
 
 /**
@@ -145,6 +132,8 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
         const matchedCatIdSet = new Set<number>();
         const matchedSlugSet = new Set<string>();
         let pagesFetched = 0;
+        let categoriesTruncated = false;
+        let reportedCategoryTotalPages: number | null = null;
 
         if (requestedSlugs.length > 0) {
           for (let catPage = 1; catPage <= MAX_CATEGORY_PAGES; catPage += 1) {
@@ -165,6 +154,9 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
               throw error;
             }
             pagesFetched += 1;
+            if (catRes.totalPages !== null) {
+              reportedCategoryTotalPages = catRes.totalPages;
+            }
             for (const c of catRes.items) {
               if (!Number.isSafeInteger(c.id) || c.id <= 0) continue;
               const slugLower = String(c.slug ?? '').trim().toLowerCase();
@@ -173,12 +165,25 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
                 matchedSlugSet.add(slugLower);
               }
             }
-            if (
-              matchedSlugSet.size >= requestedSlugSet.size ||
-              catRes.items.length === 0 ||
-              (catRes.totalPages !== null ? catPage >= catRes.totalPages : catRes.items.length < 100)
-            ) {
+            if (matchedSlugSet.size >= requestedSlugSet.size || catRes.items.length === 0) {
               break;
+            }
+            if (catRes.totalPages !== null) {
+              if (catPage >= catRes.totalPages) {
+                break;
+              }
+              if (catPage === MAX_CATEGORY_PAGES && catRes.totalPages > MAX_CATEGORY_PAGES) {
+                categoriesTruncated = true;
+                break;
+              }
+            } else {
+              if (catRes.items.length < 100) {
+                break;
+              }
+              if (catPage === MAX_CATEGORY_PAGES) {
+                categoriesTruncated = true;
+                break;
+              }
             }
           }
 
@@ -193,9 +198,12 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
           }
         }
 
+        const unmatchedCategorySlugs = requestedSlugs.filter((slug) => !matchedSlugSet.has(slug));
         const matchedCatIds = [...matchedCatIdSet].sort((a, b) => a - b);
         const deduped = new Map<number, UpstreamIndexPost>();
         const catQuery = matchedCatIds.length ? `&categories=${matchedCatIds.join(',')}` : '';
+        let indexTruncated = false;
+        let reportedIndexTotalPages: number | null = null;
 
         for (let page = 1; page <= MAX_INDEX_PAGES; page += 1) {
           let postRes: { items: WpPostListItem[]; totalPages: number | null };
@@ -214,6 +222,9 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
             throw error;
           }
           pagesFetched += 1;
+          if (postRes.totalPages !== null) {
+            reportedIndexTotalPages = postRes.totalPages;
+          }
 
           for (const raw of postRes.items) {
             if (!Number.isSafeInteger(raw.id) || raw.id <= 0) continue;
@@ -225,29 +236,69 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
             deduped.set(raw.id, {
               wpPostId: raw.id,
               sourceCollectionId: formatCanonicalPostCollectionId(raw.id),
-              modifiedGmt: normalizeGmtTimestamp(raw.modified_gmt ?? ''),
+              modifiedGmt: normalizeGmtTimestamp(raw.modified_gmt),
               categories: cats,
               title,
               parsedIdentity: this.parseIndexCreatorNames(title)
             });
           }
 
-          if ((postRes.totalPages !== null && page >= postRes.totalPages) || postRes.items.length < INDEX_PAGE_SIZE) {
+          if (postRes.items.length === 0) {
             break;
+          }
+          if (postRes.totalPages !== null) {
+            if (page >= postRes.totalPages) {
+              break;
+            }
+            if (page === MAX_INDEX_PAGES && postRes.totalPages > MAX_INDEX_PAGES) {
+              indexTruncated = true;
+              break;
+            }
+          } else {
+            if (postRes.items.length < INDEX_PAGE_SIZE) {
+              break;
+            }
+            if (page === MAX_INDEX_PAGES) {
+              indexTruncated = true;
+              break;
+            }
           }
         }
 
         return {
           items: [...deduped.values()].sort((a, b) => b.wpPostId - a.wpPostId),
-          pagesFetched
+          pagesFetched,
+          indexTruncated,
+          categoriesTruncated,
+          unmatchedCategorySlugs,
+          reportedIndexTotalPages,
+          reportedCategoryTotalPages
         };
       }
     );
 
+    if (result.categoriesTruncated) {
+      log.warn(
+        `Upstream category discovery truncated at ${MAX_CATEGORY_PAGES} pages`,
+        `source=${this.source} domain=${domain} reportedTotalPages=${result.reportedCategoryTotalPages ?? 'unknown'} unmatchedSlugs=${result.unmatchedCategorySlugs.join(',') || 'none'}`
+      );
+    }
+    if (result.indexTruncated) {
+      log.warn(
+        `Upstream post index truncated at ${MAX_INDEX_PAGES} pages`,
+        `source=${this.source} domain=${domain} fetchedPosts=${result.items.length} reportedTotalPages=${result.reportedIndexTotalPages ?? 'unknown'}`
+      );
+    }
+
     return {
       items: result.items,
       resolvedDomain: domain,
-      pagesFetched: result.pagesFetched
+      pagesFetched: result.pagesFetched,
+      indexTruncated: result.indexTruncated,
+      categoriesTruncated: result.categoriesTruncated,
+      unmatchedCategorySlugs: result.unmatchedCategorySlugs,
+      reportedIndexTotalPages: result.reportedIndexTotalPages,
+      reportedCategoryTotalPages: result.reportedCategoryTotalPages
     };
   }
 
@@ -272,19 +323,25 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
         let pagesFetched = 0;
 
         const updateStageAMaxModified = (modifiedGmt: string) => {
-          if (
-            isValidGmtTimestamp(modifiedGmt) &&
-            (!stageAMaxModifiedGmt || compareGmtStrings(modifiedGmt, stageAMaxModifiedGmt) > 0)
-          ) {
+          if (!isValidGmtTimestamp(modifiedGmt)) return;
+          if (!stageAMaxModifiedGmt) {
+            stageAMaxModifiedGmt = modifiedGmt;
+            return;
+          }
+          const cmp = compareValidGmtTimestamps(modifiedGmt, stageAMaxModifiedGmt);
+          if (cmp !== null && cmp > 0) {
             stageAMaxModifiedGmt = modifiedGmt;
           }
         };
 
         const updateSiteWatermark = (modifiedGmt: string) => {
-          if (
-            isValidGmtTimestamp(modifiedGmt) &&
-            (!siteWatermarkModifiedGmt || compareGmtStrings(modifiedGmt, siteWatermarkModifiedGmt) > 0)
-          ) {
+          if (!isValidGmtTimestamp(modifiedGmt)) return;
+          if (!siteWatermarkModifiedGmt) {
+            siteWatermarkModifiedGmt = modifiedGmt;
+            return;
+          }
+          const cmp = compareValidGmtTimestamps(modifiedGmt, siteWatermarkModifiedGmt);
+          if (cmp !== null && cmp > 0) {
             siteWatermarkModifiedGmt = modifiedGmt;
           }
         };
@@ -293,7 +350,7 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
           if (!Number.isSafeInteger(raw.id) || raw.id <= 0) return;
           const cats = Array.isArray(raw.categories) ? raw.categories.filter((n) => Number.isInteger(n)) : [];
           if (cats.some((c) => excludedCatSet.has(c))) return;
-          const modifiedGmt = normalizeGmtTimestamp(raw.modified_gmt ?? '');
+          const modifiedGmt = normalizeGmtTimestamp(raw.modified_gmt);
           postsById.set(raw.id, {
             wpPostId: raw.id,
             sourceCollectionId: formatCanonicalPostCollectionId(raw.id),
@@ -308,6 +365,7 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
           (options.includePostIds ?? []).filter((n) => Number.isSafeInteger(n) && n > 0)
         );
         const discoveredPostIdSet = new Set<number>();
+        const stageAModifiedByPostId = new Map<number, { iso: string; ms: number }>();
         let incrementalTruncated = false;
 
         if (options.cursorModifiedGmt) {
@@ -331,7 +389,8 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
             pagesFetched += 1;
             for (const raw of res.items) {
               if (!Number.isSafeInteger(raw.id) || raw.id <= 0) continue;
-              const modifiedGmt = normalizeGmtTimestamp(raw.modified_gmt ?? '');
+              const modifiedGmt = normalizeGmtTimestamp(raw.modified_gmt);
+              const rawMs = parseGmtTimestampMs(modifiedGmt);
               updateStageAMaxModified(modifiedGmt);
               const cats = Array.isArray(raw.categories) ? raw.categories.filter((n) => Number.isInteger(n)) : [];
               if (cats.some((c) => excludedCatSet.has(c))) continue;
@@ -341,12 +400,21 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
                   continue;
                 }
                 const knownModified = options.subscribedPostModifiedMap.get(raw.id);
-                if (knownModified && modifiedGmt && knownModified === modifiedGmt) {
+                const knownMs = parseGmtTimestampMs(knownModified);
+                if (knownMs !== null && rawMs !== null && knownMs === rawMs) {
                   continue;
                 }
               }
               discoveredPostIdSet.add(raw.id);
               fullFetchIdSet.add(raw.id);
+              // R78-04: Retain strictly valid Stage A list timestamps in memory for this run only.
+              // Empty/malformed timestamps are ignored here so they NEVER trigger false-stale cursor loops.
+              if (rawMs !== null) {
+                const prev = stageAModifiedByPostId.get(raw.id);
+                if (!prev || rawMs > prev.ms) {
+                  stageAModifiedByPostId.set(raw.id, { iso: modifiedGmt, ms: rawMs });
+                }
+              }
             }
             if (res.totalPages !== null) {
               if (page >= res.totalPages) {
@@ -377,7 +445,7 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
           pagesFetched += 1;
           for (const raw of headRes.items) {
             if (!Number.isSafeInteger(raw.id) || raw.id <= 0) continue;
-            updateSiteWatermark(normalizeGmtTimestamp(raw.modified_gmt ?? ''));
+            updateSiteWatermark(normalizeGmtTimestamp(raw.modified_gmt));
           }
         }
 
@@ -397,7 +465,21 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
 
         const missingFullPostIds = fullFetchIds.filter((id) => !postsById.has(id));
         const discoveredPostIds = [...discoveredPostIdSet];
-        const isComplete = !incrementalTruncated && missingFullPostIds.length === 0;
+        const staleFullPostIds: number[] = [];
+        const stageAObservedModifiedGmtByPostId: Record<number, string> = {};
+        for (const [postId, stageAInfo] of stageAModifiedByPostId.entries()) {
+          stageAObservedModifiedGmtByPostId[postId] = stageAInfo.iso;
+          const detailPost = postsById.get(postId);
+          if (!detailPost) continue;
+          const detailMs = parseGmtTimestampMs(detailPost.modifiedGmt);
+          if (detailMs === null) continue;
+          const knownLocalMs = parseGmtTimestampMs(options.subscribedPostModifiedMap?.get(postId));
+          if (detailMs < stageAInfo.ms && (knownLocalMs === null || knownLocalMs < stageAInfo.ms)) {
+            staleFullPostIds.push(postId);
+          }
+        }
+
+        const isComplete = !incrementalTruncated && missingFullPostIds.length === 0 && staleFullPostIds.length === 0;
         const maxModifiedGmt = options.cursorModifiedGmt
           ? stageAMaxModifiedGmt
           : options.captureSiteWatermark
@@ -410,6 +492,8 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
           pagesFetched,
           discoveredPostIds,
           missingFullPostIds,
+          staleFullPostIds,
+          stageAObservedModifiedGmtByPostId,
           incrementalTruncated,
           isComplete
         };
@@ -423,6 +507,8 @@ export abstract class WordPressJsonUpstreamAdapterBase implements UpstreamSource
       pagesFetched: result.pagesFetched,
       discoveredPostIds: result.discoveredPostIds,
       missingFullPostIds: result.missingFullPostIds,
+      staleFullPostIds: result.staleFullPostIds,
+      stageAObservedModifiedGmtByPostId: result.stageAObservedModifiedGmtByPostId,
       incrementalTruncated: result.incrementalTruncated,
       isComplete: result.isComplete
     };

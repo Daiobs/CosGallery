@@ -104,7 +104,7 @@
             <button
               type="button"
               class="btn-ghost px-2 py-1 text-xs"
-              :disabled="busy || currentEditingSource.mirrorDomains.length === 0 || currentEditingSource.subscriptionCount === 0"
+              :disabled="busy || sourceMismatch || currentEditingSource.mirrorDomains.length === 0 || currentEditingSource.subscriptionCount === 0"
               data-test="config-sync-source-btn"
               @click="$emit('sync-source', { source: currentEditingSource.source, force: false })"
             >
@@ -113,7 +113,7 @@
             <button
               type="button"
               class="btn-ghost px-2 py-1 text-xs"
-              :disabled="busy || currentEditingSource.mirrorDomains.length === 0 || currentEditingSource.subscriptionCount === 0"
+              :disabled="busy || sourceMismatch || currentEditingSource.mirrorDomains.length === 0 || currentEditingSource.subscriptionCount === 0"
               data-test="config-full-sync-source-btn"
               @click="$emit('sync-source', { source: currentEditingSource.source, force: true })"
             >
@@ -188,6 +188,7 @@ const props = withDefaults(
     selectedSource?: string;
     activeSource?: UpstreamSourceSummary | null;
     busy: boolean;
+    sourceMismatch?: boolean;
     error?: string;
     notice?: string;
   }>(),
@@ -195,7 +196,8 @@ const props = withDefaults(
     sources: () => [],
     initialSource: '',
     selectedSource: '',
-    activeSource: null
+    activeSource: null,
+    sourceMismatch: false
   }
 );
 
