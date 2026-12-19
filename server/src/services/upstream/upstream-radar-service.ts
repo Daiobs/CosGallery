@@ -2746,10 +2746,11 @@ export class UpstreamRadarService {
 
         const staleComparedToLatestSync = isStaleSubSync(sub.id, liveSub.last_synced_at);
 
-        // R78-03 + M-03: Same-timestamp (or malformed post timestamp when DB holds a valid timestamp)
+        // R78-03 + M-03: Same-timestamp or uncomparable timestamp (`liveMs === null` or `postMs === null`)
         // from an earlier-started in-flight sync MUST NOT overwrite snapshot, wash out a newer
-        // `error`/`circuit_open`, or advance `last_synced_at`.
-        if ((versionCmp === 0 || (postMs === null && liveMs !== null)) && staleComparedToLatestSync) {
+        // `error`/`circuit_open` (including missing_from_upstream when `last_modified_gmt` is NULL),
+        // or advance `last_synced_at`.
+        if ((versionCmp === null || versionCmp === 0) && staleComparedToLatestSync) {
           unchangedCount += 1;
           outcomes.push({
             subscriptionId: sub.id,

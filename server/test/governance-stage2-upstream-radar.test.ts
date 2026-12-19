@@ -9,6 +9,7 @@ import {
   configureUpstreamRadarSchedulerForTest,
   triggerUpstreamRadarSchedulerTick
 } from '../src/services/upstream/upstream-scheduler.js';
+import { isValidGmtTimestamp, parseGmtTimestampMs } from '../src/services/upstream/upstream-parser-shared.js';
 import {
   buildCanonicalDeclarationSnapshot,
   detectSubstantiveDeclarationDrift,
@@ -2333,6 +2334,109 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
       expect(
         db.prepare('SELECT last_modified_gmt, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 1').get()
       ).toEqual({ last_modified_gmt: '2026-12-10T10:09:30', last_parsed_entry_count: 4 });
+
+      // 5) Round 2 P2-1: When liveSub.last_modified_gmt is NULL (liveMs === null, e.g. brand-new subscription),
+      //    an earlier-started in-flight sync arriving AFTER a newer sync set status='error' (missing_from_upstream)
+      //    MUST skip with ZERO DB writes (does NOT overwrite NULL snapshot or wash out 'error' -> 'ok')!
+      db.prepare(
+        `INSERT INTO archive_catalog_creators (id, canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at)
+         VALUES (2, 'SynthNullLive', 'synthnulllive', 'test', 'creator-mono-2', 1, ?, ?)`
+      ).run(NOW, NOW);
+      seedSubscription(db, {
+        id: 2,
+        creatorId: 2,
+        wpPostId: 911,
+        title: 'SynthNullLive 合集',
+        lastModifiedGmt: null
+      });
+
+      let markNullLiveAEntered!: () => void;
+      const nullLiveAEntered = new Promise<void>((resolve) => {
+        markNullLiveAEntered = resolve;
+      });
+      let releaseNullLiveA!: () => void;
+      const nullLiveAGate = new Promise<void>((resolve) => {
+        releaseNullLiveA = resolve;
+      });
+      let nullLiveCall = 0;
+      const radarNullLive = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async () => {
+          nullLiveCall += 1;
+          if (nullLiveCall === 1) {
+            markNullLiveAEntered();
+            await nullLiveAGate;
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 911,
+                  modified_gmt: '2026-12-10T10:05:00',
+                  categories: [2],
+                  title: { rendered: 'SynthNullLive 合集 [1套]' },
+                  content: { rendered: '<blockquote>NO.001 Late Overwrite [10P-20MB]</blockquote>' }
+                }
+              ]),
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+            );
+          }
+          if (nullLiveCall === 2) {
+            // Newer request observes missing_from_upstream -> keeps last_modified_gmt = NULL and sets status = 'error'
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' }
+            });
+          }
+          // Fresh non-stale retry afterwards recovers cleanly!
+          return new Response(
+            JSON.stringify([
+              {
+                id: 911,
+                modified_gmt: '2026-12-10T10:06:00',
+                categories: [2],
+                title: { rendered: 'SynthNullLive 合集 [1套]' },
+                content: { rendered: '<blockquote>NO.001 Fresh Recovery [10P-20MB]</blockquote>' }
+              }
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+          );
+        }) as typeof fetch
+      });
+
+      const lateNullLiveA = radarNullLive.syncSource('ecytt', { creatorId: 2, force: false });
+      await nullLiveAEntered;
+      await radarNullLive.syncSource('ecytt', { subscriptionId: 2, force: true });
+      const sub2AfterError = db
+        .prepare('SELECT last_modified_gmt, last_sync_status, last_synced_at, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 2')
+        .get() as {
+        last_modified_gmt: string | null;
+        last_sync_status: string;
+        last_synced_at: string;
+        last_parsed_entry_count: number;
+      };
+      expect(sub2AfterError.last_modified_gmt).toBeNull();
+      expect(sub2AfterError.last_sync_status).toBe('error');
+
+      releaseNullLiveA();
+      await lateNullLiveA;
+      expect(
+        db
+          .prepare('SELECT last_modified_gmt, last_sync_status, last_synced_at, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 2')
+          .get()
+      ).toEqual(sub2AfterError);
+      expect(
+        (db.prepare('SELECT COUNT(*) AS cnt FROM upstream_catalog_entries WHERE subscription_id = 2').get() as { cnt: number }).cnt
+      ).toBe(0);
+
+      // Fresh non-stale retry recovers cleanly
+      const recoveredSub2 = await radarNullLive.syncSource('ecytt', { creatorId: 2, force: false });
+      expect(recoveredSub2.updatedCount).toBe(1);
+      expect(
+        db.prepare('SELECT last_modified_gmt, last_sync_status, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 2').get()
+      ).toEqual({
+        last_modified_gmt: '2026-12-10T10:06:00',
+        last_sync_status: 'ok',
+        last_parsed_entry_count: 1
+      });
     } finally {
       db.close();
     }
@@ -2391,7 +2495,8 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
             if (stageBMode === 'malformed') {
               return new Response(
                 JSON.stringify([
-                  { id: 9998, modified_gmt: '2026-02-31T99:99:99', categories: [2] },
+                  { id: 9998, modified_gmt: '2026-02-31T10:00:00', categories: [2] },
+                  { id: 9997, modified_gmt: '2026-02-29T10:00:00', categories: [2] },
                   { id: 920, modified_gmt: '', categories: [2] }
                 ]),
                 { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
@@ -2440,7 +2545,7 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
               JSON.stringify([
                 {
                   id: 920,
-                  modified_gmt: 'not-a-valid-date',
+                  modified_gmt: '2026-02-29T10:00:00',
                   categories: [2],
                   title: { rendered: 'SynthStageAB 合集 [2套]' },
                   content: {
@@ -2495,7 +2600,16 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
         db.prepare('SELECT last_modified_gmt, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 1').get()
       ).toEqual({ last_modified_gmt: '2026-12-10T10:05:00', last_parsed_entry_count: 2 });
 
-      // 3) Malformed/empty/rollover timestamps do NOT trigger false-stale infinite loop and NEVER corrupt cursor or last_modified_gmt!
+      // 3) Calendar-rollover dates with valid HH:MM:SS ('2026-02-31T10:00:00', '2026-02-29T10:00:00') MUST be rejected
+      //    by V8 UTC calendar round-trip validation while leap-year '2024-02-29T10:00:00' is accepted,
+      //    and malformed/empty timestamps NEVER trigger false-stale loops or corrupt cursor / last_modified_gmt!
+      expect(isValidGmtTimestamp('2026-02-31T10:00:00')).toBe(false);
+      expect(parseGmtTimestampMs('2026-02-31T10:00:00')).toBeNull();
+      expect(isValidGmtTimestamp('2026-02-29T10:00:00')).toBe(false);
+      expect(parseGmtTimestampMs('2026-02-29T10:00:00')).toBeNull();
+      expect(isValidGmtTimestamp('2024-02-29T10:00:00')).toBe(true);
+      expect(parseGmtTimestampMs('2024-02-29T10:00:00')).toBe(Date.UTC(2024, 1, 29, 10, 0, 0));
+
       stageBMode = 'malformed';
       const rMalformed = await radarAB.syncSource('ecytt');
       expect(rMalformed.isComplete).toBe(true);

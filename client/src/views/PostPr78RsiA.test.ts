@@ -1284,8 +1284,67 @@ describe('Post-PR78 RSI-A Client Hardening', () => {
     expect(truncBanner.text()).toContain('安全上限 10 页');
     expect(truncBanner.text()).toContain('missing-cat');
     expect(truncBanner.text()).toContain('12');
+    expect(truncBanner.text()).toContain('7');
     // Non-blocking: commit button stays usable!
     const commitBtn = wrapper.get('[data-test="commit-cold-start-btn"]').element as HTMLButtonElement;
     expect(commitBtn.disabled).toBe(false);
+
+    // Round 2 P2-2: Non-truncated preview (categoriesTruncated=false, indexTruncated=false) with unmatchedCategorySlugs
+    // MUST still render cold-start-truncation-notice without blocking commit!
+    apiMocks.previewUpstreamColdStart.mockResolvedValueOnce({
+      source: 'ecytt',
+      resolvedDomain: 'synth-ecytt.example',
+      pagesFetched: 2,
+      totalIndexPosts: 10,
+      exactUniqueCount: 1,
+      exactUniqueOwnedCount: 1,
+      exactUniqueRosterOnlyCount: 0,
+      ambiguousCount: 0,
+      unmatchedCount: 0,
+      alreadyBoundCount: 0,
+      indexTruncated: false,
+      categoriesTruncated: false,
+      unmatchedCategorySlugs: ['typo-cat'],
+      reportedIndexTotalPages: 1,
+      reportedCategoryTotalPages: 1,
+      items: [
+        {
+          wpPostId: 902,
+          sourceCollectionId: 'post:902',
+          title: 'SynthMatch2 合集',
+          primaryName: 'SynthMatch2',
+          aliases: [],
+          declaredWorkCount: 3,
+          categories: [2],
+          collectionUrl: 'https://synth-ecytt.example/902.html',
+          alreadyBound: false,
+          boundCreatorId: null,
+          boundCreatorName: null,
+          confidence: 'exact_unique',
+          defaultSelected: true,
+          recommendedCreatorId: 1,
+          recommendedLocalWorkCount: 5,
+          isRosterOnly: false,
+          candidates: [
+            {
+              creatorId: 1,
+              canonicalName: 'SynthP3R22',
+              preference: null,
+              localWorkCount: 5,
+              matchedBy: 'canonical_name',
+              isRosterOnly: false
+            }
+          ]
+        }
+      ],
+      unboundOwnedCreators: []
+    });
+    await wrapper.get('[data-test="cold-start-source-select"]').setValue('ecytt');
+    await flushPromises();
+    const unmatchedOnlyBanner = wrapper.get('[data-test="cold-start-truncation-notice"]');
+    expect(unmatchedOnlyBanner.attributes('role')).toBe('status');
+    expect(unmatchedOnlyBanner.text()).toContain('typo-cat');
+    expect(unmatchedOnlyBanner.text()).not.toContain('安全上限');
+    expect((wrapper.get('[data-test="commit-cold-start-btn"]').element as HTMLButtonElement).disabled).toBe(false);
   });
 });
