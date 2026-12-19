@@ -1,6 +1,6 @@
 import { createPinia, setActivePinia } from 'pinia';
 import { flushPromises, mount } from '@vue/test-utils';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as galleryApi from '../api/gallery';
 import type { AdminDiagnosticsResponse, AppStats, AppStatus, HealthResponseV1, PlacesStatus, ScanSafetyGuardReport } from '../types/api';
@@ -272,6 +272,11 @@ async function openGeneralSettingsSidebarTab(wrapper: ReturnType<typeof mountSet
 }
 
 describe('SettingsView', () => {
+  // These tests mount the settings view without App, which normally stops polling on unmount.
+  afterEach(() => {
+    useAppStore().stopStatsPolling();
+  });
+
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.restoreAllMocks();

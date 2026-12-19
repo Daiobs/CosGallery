@@ -516,6 +516,53 @@ describe('WorkGalleryView', () => {
     vi.unstubAllGlobals();
   });
 
+  it('bounds card creation from the first mount of a measurable large grid', async ({ onTestFinished }) => {
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1280);
+    const created = vi.spyOn(document, 'createElement');
+    onTestFinished(() => {
+      created.mockRestore();
+      width.mockRestore();
+    });
+    fetchMock.mockResolvedValue(workDetail(mixedOrientationItems(500)));
+
+    const { wrapper } = await render();
+    const articles = created.mock.calls.filter(([tag]) => tag === 'article');
+    expect(articles.length).toBeGreaterThan(0);
+    expect(articles.length).toBeLessThan(100);
+    expect(wrapper.get('article.work-media-card').attributes('data-position')).toBe('1');
+  });
+
+  it('retains the deep grid window when the Viewer locks body scrolling during a queued frame', async ({ onTestFinished }) => {
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1280);
+    const { position, top } = document.body.style;
+    onTestFinished(() => {
+      width.mockRestore();
+      vi.unstubAllGlobals();
+      Object.assign(document.body.style, { position, top });
+    });
+    vi.stubGlobal('scrollY', 0);
+    fetchCanonicalWorkMock.mockResolvedValue(workDetail(mixedOrientationItems(500)));
+    const { wrapper } = await renderCanonical();
+    const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    const first = () => wrapper.get('article.work-media-card');
+    vi.stubGlobal('scrollY', 12000);
+    window.dispatchEvent(new Event('scroll'));
+    await frame();
+    const deep = first().element;
+    expect(Number(first().attributes('data-position'))).toBeGreaterThan(50);
+
+    window.dispatchEvent(new Event('scroll'));
+    Object.assign(document.body.style, { position: 'fixed', top: '-12000px' });
+    vi.stubGlobal('scrollY', 0);
+    await frame();
+    expect(first().element).toBe(deep);
+
+    Object.assign(document.body.style, { position, top });
+    window.dispatchEvent(new Event('scroll'));
+    await frame();
+    expect(first().attributes('data-position')).toBe('1');
+  });
+
   it('virtualizes large measured grids in both fixed and justified modes and updates on scroll', async () => {
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1280);
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
