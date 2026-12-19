@@ -33,7 +33,7 @@ describe('refreshLibraryAfterRemoval (§8.2 & §7.3(3))', () => {
     const reelsSpy = vi.spyOn(reelsStore, 'reset');
     const foldersSpy = vi.spyOn(foldersStore, 'fetchFolders').mockResolvedValue();
     const feedSpy = vi.spyOn(feedStore, 'loadInitial').mockResolvedValue();
-    const likesSpy = vi.spyOn(likesStore, 'initialize').mockResolvedValue();
+    const likesSpy = vi.spyOn(likesStore, 'refreshAfterLibraryMutation').mockResolvedValue();
     const collectionsSpy = vi.spyOn(collectionsStore, 'refreshAfterLibraryMutation').mockResolvedValue();
     const statsSpy = vi.spyOn(appStore, 'fetchStats').mockResolvedValue();
     const momentsSpy = vi.spyOn(momentsStore, 'fetchMoments').mockResolvedValue();
@@ -45,7 +45,7 @@ describe('refreshLibraryAfterRemoval (§8.2 & §7.3(3))', () => {
     expect(reelsSpy).toHaveBeenCalledTimes(1);
     expect(foldersSpy).toHaveBeenCalledWith(true);
     expect(feedSpy).toHaveBeenCalledWith(true);
-    expect(likesSpy).toHaveBeenCalledWith(true);
+    expect(likesSpy).toHaveBeenCalledTimes(1);
     expect(collectionsSpy).toHaveBeenCalledTimes(1);
     expect(statsSpy).toHaveBeenCalledWith({ background: true });
     expect(momentsSpy).not.toHaveBeenCalled();

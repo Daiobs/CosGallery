@@ -542,6 +542,7 @@ const authIdentityKey = computed(() =>
 let lastAppliedAuthKey = authIdentityKey.value;
 let pendingBackgroundDefaultReload = false;
 let pendingBackgroundSearchReload = false;
+let pendingBackgroundTextSearchReload = false;
 const searchDataGeneration = computed(() =>
   `${authIdentityKey.value}:${creatorReadingStore.generation}:${completedScanId.value ?? 'none'}:${workTagsStore.generation}`
 );
@@ -844,6 +845,7 @@ function applyAuthIdentityChange(nextAuthKey: string) {
   lastAppliedAuthKey = nextAuthKey;
   pendingBackgroundDefaultReload = false;
   pendingBackgroundSearchReload = false;
+  pendingBackgroundTextSearchReload = false;
   openSmartModalSeq += 1;
   smartCollectionModalOpen.value = false;
   savedSmartCollectionNotice.value = null;
@@ -861,10 +863,16 @@ function applyAuthIdentityChange(nextAuthKey: string) {
 }
 
 watch(
-  [authIdentityKey, () => creatorReadingStore.generation, completedScanId, () => workTagsStore.generation],
+  [
+    authIdentityKey,
+    () => creatorReadingStore.generation,
+    completedScanId,
+    () => workTagsStore.generation,
+    () => exploreStore.captionVersion
+  ],
   (
-    [nextAuthKey, nextReadingGeneration, nextScanId, nextTagGeneration],
-    [previousAuthKey, previousReadingGeneration, previousScanId, previousTagGeneration]
+    [nextAuthKey, nextReadingGeneration, nextScanId, nextTagGeneration, nextCaptionVersion],
+    [previousAuthKey, previousReadingGeneration, previousScanId, previousTagGeneration, previousCaptionVersion]
   ) => {
     if (disposed) {
       return;
@@ -874,19 +882,25 @@ watch(
     const readingChanged = nextReadingGeneration !== previousReadingGeneration;
     const scanChanged = previousScanId !== null && nextScanId !== previousScanId;
     const tagsChanged = nextTagGeneration !== previousTagGeneration;
-    if (!authChanged && !readingChanged && !scanChanged && !tagsChanged) {
+    const captionChanged = nextCaptionVersion !== previousCaptionVersion;
+    if (!authChanged && !readingChanged && !scanChanged && !tagsChanged && !captionChanged) {
       return;
     }
 
     if (!isExploreRouteActive()) {
       // Explore can stay mounted behind a PostView modal; remember background invalidations
-      // with separate default/search granularity so background tag updates never reset the
-      // user's random Explore feed on return.
+      // with separate default/search/text-search granularity so background tag/caption updates
+      // never reset the user's random Explore feed (or caption edits reload empty-q filters).
       if (readingChanged || scanChanged) {
         pendingBackgroundDefaultReload = true;
         pendingBackgroundSearchReload = true;
-      } else if (tagsChanged) {
-        pendingBackgroundSearchReload = true;
+      } else {
+        if (tagsChanged) {
+          pendingBackgroundSearchReload = true;
+        }
+        if (captionChanged) {
+          pendingBackgroundTextSearchReload = true;
+        }
       }
       return;
     }
@@ -904,10 +918,18 @@ watch(
         pendingBackgroundDefaultReload = false;
         pendingBackgroundSearchReload = false;
       }
+      pendingBackgroundTextSearchReload = false;
+      reloadActiveExploreSurface({ includeDefault: true });
     } else if (tagsChanged) {
       pendingBackgroundSearchReload = false;
+      pendingBackgroundTextSearchReload = false;
+      reloadActiveExploreSurface({ includeDefault: false });
+    } else if (captionChanged) {
+      pendingBackgroundTextSearchReload = false;
+      if (hasActiveQuery.value) {
+        reloadActiveExploreSurface({ includeDefault: false });
+      }
     }
-    reloadActiveExploreSurface({ includeDefault: readingChanged || scanChanged });
   },
   { flush: 'post' }
 );
@@ -927,10 +949,14 @@ watch(
     }
     if (hasActiveSearchOrFilter.value) {
       const hadPendingSearch = pendingBackgroundSearchReload;
+      const hadPendingTextSearch = pendingBackgroundTextSearchReload;
       pendingBackgroundSearchReload = false;
+      pendingBackgroundTextSearchReload = false;
       if (
         activeSearchTab.value === 'media' &&
-        (hadPendingSearch || (!exploreStore.searchInitialized && !exploreStore.searchLoading))
+        (hadPendingSearch ||
+          (hasActiveQuery.value && hadPendingTextSearch) ||
+          (!exploreStore.searchInitialized && !exploreStore.searchLoading))
       ) {
         reloadActiveExploreSurface({ includeDefault: false });
       }
@@ -939,6 +965,7 @@ watch(
     const hadPendingDefault = pendingBackgroundDefaultReload;
     pendingBackgroundDefaultReload = false;
     pendingBackgroundSearchReload = false;
+    pendingBackgroundTextSearchReload = false;
     if (hadPendingDefault || (!exploreStore.initialized && !exploreStore.loading)) {
       reloadActiveExploreSurface({ includeDefault: true });
     }

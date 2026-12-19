@@ -1016,5 +1016,183 @@ describe.sequential('Governance Stage 1 Track 3: G02 (Offline Pending-Deletion R
       );
       expect(committed.ok).toBe(true);
     });
+
+    it('Post-PR78 RSI-B [R78-09 + M-06]: closes pre-registration unpack-vs-rebind TOCTOU (409 UNPACK_STORAGE_CONFIG_CHANGED, 0 DB rows, 0 stale dirs) and dynamically resolves rebound primary roots without restart', async () => {
+      const env = await initTwoVolumeEnv();
+      const { SafeArchiveUnpacker } = await import('../src/services/upstream/safe-archive-unpacker.js');
+      const { UpstreamPasswordVault } = await import('../src/services/upstream/upstream-password-vault.js');
+      const now = new Date().toISOString();
+      const valid7zHeader = Buffer.from([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00]);
+
+      const creatorId = Number(
+        env.db
+          .prepare(
+            `INSERT INTO archive_catalog_creators (canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at)
+             VALUES ('SynthUnpackRebind', 'synthunpackrebind', 'manual', 'seed-unpack-rebind-1', 1, ?, ?)`
+          )
+          .run(now, now).lastInsertRowid
+      );
+
+      // Start with non-existent old processing/waiting subdirs so we also prove pre-registration
+      // does NOT prematurely fs.mkdir old roots before upstream_unpack_start checks config drift!
+      const inboxOld = path.join(root, 'unpack-inbox-old');
+      const procOld = path.join(root, 'unpack-proc-old-uncreated');
+      const waitOld = path.join(root, 'unpack-wait-old-uncreated');
+      const privateDir = path.join(root, 'private-vault');
+      await fs.mkdir(inboxOld, { recursive: true });
+      await fs.mkdir(privateDir, { recursive: true });
+      env.db
+        .prepare("INSERT OR REPLACE INTO app_settings(key, value) VALUES ('local-admission.waiting-root.v1', ?)")
+        .run(waitOld);
+      env.db
+        .prepare("INSERT OR REPLACE INTO app_settings(key, value) VALUES ('local_ingest.settings', ?)")
+        .run(JSON.stringify({ libraryRoot: env.dirs.GALLERY_ROOT, processingRoot: procOld }));
+
+      const archive1 = path.join(inboxOld, '001.7z');
+      await fs.writeFile(archive1, valid7zHeader);
+
+      let markSleepEntered!: () => void;
+      const sleepEntered = new Promise<void>((resolve) => {
+        markSleepEntered = resolve;
+      });
+      let releaseSleep!: () => void;
+      const sleepGate = new Promise<void>((resolve) => {
+        releaseSleep = resolve;
+      });
+      let gateActive = true;
+
+      // Single long-lived SafeArchiveUnpacker instance (NO explicitGalleryRoot/WaitingRoot/ProcessingRoot)
+      // to verify BOTH pre-registration TOCTOU (R78-09) AND hot primary rebind root resolution (M-06)!
+      const unpacker = new SafeArchiveUnpacker({
+        db: env.db,
+        passwordVault: new UpstreamPasswordVault(env.db, privateDir),
+        diskGuard: { assertSufficientSpace: async () => undefined },
+        sleepFn: async () => {
+          if (gateActive) {
+            markSleepEntered();
+            await sleepGate;
+          }
+        },
+        sevenZipRunner: async (_req, args) => {
+          if (args[0] === 'l') {
+            return { code: 0, stdout: '----------\nPath = NO.001 Synth PostRebind/001.jpg\nSize = 2048\n', stderr: '' };
+          }
+          if (args[0] === 'x') {
+            const outArg = args.find((a) => a.startsWith('-o')) ?? '';
+            const outDir = outArg.slice(2);
+            await writeFileEnsuringDir(path.join(outDir, 'NO.001 Synth PostRebind', '001.jpg'), tinyJpegA);
+            return { code: 0, stdout: 'Everything is Ok', stderr: '' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        }
+      });
+      unpacker.saveSettings({ unpackInboxRoot: inboxOld, fileStableSeconds: 1 });
+
+      // 1) Concurrent primary volume rebind (T -> U) during SafeArchiveUnpacker's pre-registration window
+      const unpackPromise = unpacker.unpackItem({
+        mode: 'manual',
+        archivePath: archive1,
+        source: 'ecytt',
+        creatorId,
+        entryId: null
+      });
+      await sleepEntered;
+
+      const movedPrimaryU = path.join(root, 'vol-1-rebound-U');
+      const procU = path.join(root, 'unpack-proc-U');
+      const waitU = path.join(root, 'unpack-wait-U');
+      await fs.rename(env.dirs.GALLERY_ROOT, movedPrimaryU);
+      await fs.mkdir(procU, { recursive: true });
+      await fs.mkdir(waitU, { recursive: true });
+      env.volumeRegistryService.invalidateCache();
+
+      const pre = env.preflightVolumeRebind(
+        { volumeId: 1, newRootPath: movedPrimaryU, waitingRootPath: waitU, processingRootPath: procU },
+        env.db
+      );
+      expect(pre.canCommit).toBe(true);
+      const committed = await env.commitVolumeRebind(
+        {
+          volumeId: 1,
+          newRootPath: movedPrimaryU,
+          waitingRootPath: waitU,
+          processingRootPath: procU,
+          planDigest: pre.planDigest
+        },
+        env.db
+      );
+      expect(committed.ok).toBe(true);
+
+      // Resume unpack -> MUST reject 409 UNPACK_STORAGE_CONFIG_CHANGED, 0 DB rows, 0 old roots created!
+      releaseSleep();
+      await expect(unpackPromise).rejects.toMatchObject({
+        status: 409,
+        code: 'UNPACK_STORAGE_CONFIG_CHANGED'
+      });
+      expect(
+        (env.db.prepare('SELECT COUNT(*) AS cnt FROM upstream_unpack_jobs').get() as { cnt: number }).cnt
+      ).toBe(0);
+      expect(fsSync.existsSync(procOld)).toBe(false);
+      expect(fsSync.existsSync(waitOld)).toBe(false);
+
+      // 2) M-06: On the SAME SafeArchiveUnpacker instance (zero restart), settings dynamically reflect rebound U!
+      const liveSettingsAfterRebind = unpacker.getSettings();
+      expect(path.normalize(liveSettingsAfterRebind.galleryRoot)).toBe(path.normalize(movedPrimaryU));
+      expect(path.normalize(liveSettingsAfterRebind.waitingRoot)).toBe(path.normalize(waitU));
+      expect(path.normalize(liveSettingsAfterRebind.processingRoot)).toBe(path.normalize(procU));
+
+      // 3) Concurrent settings root change (saveSettings changing unpackInboxRoot during pre-registration)
+      const inboxAlt = path.join(root, 'unpack-inbox-alt');
+      await fs.mkdir(inboxAlt, { recursive: true });
+      let markSleep2Entered!: () => void;
+      const sleep2Entered = new Promise<void>((resolve) => {
+        markSleep2Entered = resolve;
+      });
+      let releaseSleep2!: () => void;
+      const sleep2Gate = new Promise<void>((resolve) => {
+        releaseSleep2 = resolve;
+      });
+      const unpackerSettingsRace = new SafeArchiveUnpacker({
+        db: env.db,
+        passwordVault: new UpstreamPasswordVault(env.db, privateDir),
+        diskGuard: { assertSufficientSpace: async () => undefined },
+        sleepFn: async () => {
+          markSleep2Entered();
+          await sleep2Gate;
+        },
+        sevenZipRunner: async () => ({ code: 0, stdout: '', stderr: '' })
+      });
+      const settingsRacePromise = unpackerSettingsRace.unpackItem({
+        mode: 'manual',
+        archivePath: archive1,
+        source: 'ecytt',
+        creatorId,
+        entryId: null
+      });
+      await sleep2Entered;
+      unpacker.saveSettings({ unpackInboxRoot: inboxAlt, fileStableSeconds: 1 });
+      releaseSleep2();
+      await expect(settingsRacePromise).rejects.toMatchObject({
+        status: 409,
+        code: 'UNPACK_STORAGE_CONFIG_CHANGED'
+      });
+      expect(
+        (env.db.prepare('SELECT COUNT(*) AS cnt FROM upstream_unpack_jobs').get() as { cnt: number }).cnt
+      ).toBe(0);
+
+      // 4) Subsequent unpack on the SAME SafeArchiveUnpacker instance with updated inboxAlt succeeds and publishes to waitU!
+      gateActive = false;
+      const archive2 = path.join(inboxAlt, '002.7z');
+      await fs.writeFile(archive2, valid7zHeader);
+      const job = await unpacker.unpackItem({
+        mode: 'manual',
+        archivePath: archive2,
+        source: 'ecytt',
+        creatorId,
+        entryId: null
+      });
+      expect(job.status).toBe('unpacked');
+      expect(fsSync.existsSync(path.join(waitU, 'SynthUnpackRebind', 'NO.001 Synth PostRebind', '001.jpg'))).toBe(true);
+    }, 15_000);
   });
 });

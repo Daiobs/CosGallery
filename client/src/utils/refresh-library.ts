@@ -15,7 +15,7 @@ export async function refreshLibraryAfterRemoval() {
   await Promise.all([
     useFoldersStore().fetchFolders(true),
     useFeedStore().loadInitial(true),
-    useLikesStore().initialize(true),
+    useLikesStore().refreshAfterLibraryMutation(),
     useCollectionsStore().refreshAfterLibraryMutation(),
     useAppStore().fetchStats({ background: true }),
   ]);

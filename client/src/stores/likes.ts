@@ -30,6 +30,7 @@ interface LikesRuntimeState {
   removedFolderVersions: Map<string, number>;
   itemMutationVersions: Map<number, { version: number; liked: boolean; item: FeedItem | null }>;
   mutationVersion: number;
+  broadInvalidationEpoch: number;
 }
 
 const runtimeStateByStore = new WeakMap<LikesState, LikesRuntimeState>();
@@ -43,7 +44,8 @@ function getLikesRuntime(state: LikesState): LikesRuntimeState {
       removedItemVersions: new Map(),
       removedFolderVersions: new Map(),
       itemMutationVersions: new Map(),
-      mutationVersion: 0
+      mutationVersion: 0,
+      broadInvalidationEpoch: 0
     };
     runtimeStateByStore.set(state, runtime);
   }
@@ -215,6 +217,7 @@ export const useLikesStore = defineStore('likes', {
       runtime.removedFolderVersions.clear();
       runtime.itemMutationVersions.clear();
       runtime.mutationVersion += 1;
+      runtime.broadInvalidationEpoch += 1;
       this.stateGeneration += 1;
       this.initializeRequestToken += 1;
       this.mode = authStore.likesMode;
@@ -262,6 +265,7 @@ export const useLikesStore = defineStore('likes', {
         runtime.removedFolderVersions.clear();
         runtime.itemMutationVersions.clear();
         runtime.mutationVersion += 1;
+        runtime.broadInvalidationEpoch += 1;
         this.stateGeneration += 1;
         this.initialized = false;
         this.items = [];
@@ -397,6 +401,7 @@ export const useLikesStore = defineStore('likes', {
         runtime.removedFolderVersions.clear();
         runtime.itemMutationVersions.clear();
         runtime.mutationVersion += 1;
+        runtime.broadInvalidationEpoch += 1;
         this.stateGeneration += 1;
         this.initializeRequestToken += 1;
         this.items = [];
@@ -418,6 +423,7 @@ export const useLikesStore = defineStore('likes', {
       }
 
       const generation = this.stateGeneration;
+      const broadInvalidationEpoch = runtime.broadInvalidationEpoch;
       const itemRemovedVersion = runtime.removedItemVersions.get(item.id) ?? 0;
       const folderRemovedVersion = runtime.removedFolderVersions.get(item.folderSlug) ?? 0;
       const lockOwner = Symbol('toggleLike');
@@ -455,10 +461,11 @@ export const useLikesStore = defineStore('likes', {
         if (
           generation !== this.stateGeneration ||
           this.mode !== mode ||
+          runtime.broadInvalidationEpoch !== broadInvalidationEpoch ||
           currentItemRemovedVersion !== itemRemovedVersion ||
           currentFolderRemovedVersion !== folderRemovedVersion
         ) {
-          // Session/mode changed or this item was deleted while request was in flight:
+          // Session/mode changed, library was broadly refreshed, or this item was deleted while request was in flight:
           // do NOT resurrect deleted items or pollute a different session/mode.
           return;
         }
@@ -525,6 +532,52 @@ export const useLikesStore = defineStore('likes', {
       if (this.mode === 'local' && this.initialized) {
         writeLocalFavorites(this.items);
       }
+    },
+
+    async refreshAfterLibraryMutation(options: { removedPostIds?: readonly number[] } = {}) {
+      const authStore = useAuthStore();
+      if (!authStore.canUseSavedItems) {
+        this.resetForRebuild();
+        return;
+      }
+
+      if (!authStore.canUseSharedLikes || authStore.likesMode !== 'shared') {
+        if (this.mode !== authStore.likesMode) {
+          await this.initialize(true);
+        }
+        return;
+      }
+
+      const runtime = getLikesRuntime(this.$state);
+      const removedIds = Array.isArray(options.removedPostIds)
+        ? Array.from(
+            new Set(
+              options.removedPostIds.filter((id): id is number => typeof id === 'number' && Number.isFinite(id))
+            )
+          )
+        : [];
+
+      if (removedIds.length > 0) {
+        const removedSet = new Set(removedIds);
+        const nextVersion = ++runtime.mutationVersion;
+        for (const id of removedSet) {
+          runtime.removedItemVersions.set(id, nextVersion);
+          runtime.itemMutationVersions.set(id, { version: nextVersion, liked: false, item: null });
+          runtime.pendingOwners.delete(id);
+          delete this.actionErrors[id];
+        }
+        this.items = this.items.filter((entry) => !removedSet.has(entry.id));
+        this.likedIds = this.likedIds.filter((id) => !removedSet.has(id));
+        this.pendingIds = this.pendingIds.filter((id) => !removedSet.has(id));
+      } else {
+        // Broad library mutation (e.g. trash purge / folder removal / restore):
+        // advance broadInvalidationEpoch so in-flight unlike/like 404 rollbacks cannot resurrect
+        // deleted items, and clear stale per-item actionErrors from 404s that arrived just before refresh.
+        runtime.broadInvalidationEpoch += 1;
+        this.actionErrors = {};
+      }
+
+      await this.initialize(true);
     },
 
     updateImageCaption(id: number, caption: string | null) {

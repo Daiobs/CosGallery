@@ -1995,4 +1995,638 @@ describe('Governance Stage 2 — Module 3: Upstream Declaration Drift, Sync Hard
       db.close();
     }
   });
+
+  // =========================================================================
+  // Post-PR78 RSI-B: R78-03 + M-03 (Unconditional Monotonicity & Stale In-Flight Guard)
+  // =========================================================================
+  it('Post-PR78 RSI-B [R78-03 + M-03]: enforces unconditional snapshot monotonicity under error/circuit_open, blocks 3-request A/B/C interleave & late T2===T2 washing, while keeping self-healing retries and force re-parse', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedSource(db, '2026-12-10T10:00:00');
+      db.prepare(
+        `INSERT INTO archive_catalog_creators (id, canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at)
+         VALUES (1, 'SynthMonotonic', 'synthmonotonic', 'test', 'creator-mono-1', 1, ?, ?)`
+      ).run(NOW, NOW);
+      seedSubscription(db, {
+        id: 1,
+        creatorId: 1,
+        wpPostId: 910,
+        title: 'SynthMonotonic 合集',
+        lastModifiedGmt: '2026-12-10T10:00:00'
+      });
+
+      // 1) Deterministic 3-request interleave:
+      //    A starts and stalls holding older T1 = 10:03:00 (1 entry);
+      //    B runs while A is in-flight and commits newer T2 = 10:08:00 (2 entries, status = 'ok');
+      //    C runs while A is STILL in-flight, fails to find post 910 and sets status = 'error' (preserving T2);
+      //    Release A -> MUST NOT roll back entries to 10:03:00 and MUST NOT wash status 'error' -> 'ok'!
+      let markAEntered!: () => void;
+      const aEntered = new Promise<void>((resolve) => {
+        markAEntered = resolve;
+      });
+      let releaseA!: () => void;
+      const aGate = new Promise<void>((resolve) => {
+        releaseA = resolve;
+      });
+      let phase: 'A' | 'B' | 'C' = 'A';
+      const radarInterleave = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async (url: string | URL) => {
+          const parsedUrl = new URL(String(url));
+          if (parsedUrl.searchParams.get('per_page') === '1' && parsedUrl.searchParams.get('orderby') === 'modified') {
+            return new Response(JSON.stringify([{ id: 910, modified_gmt: '2026-12-10T10:08:00' }]), {
+              status: 200,
+              headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' }
+            });
+          }
+          const current = phase;
+          if (current === 'A') {
+            markAEntered();
+            await aGate;
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 910,
+                  modified_gmt: '2026-12-10T10:03:00',
+                  categories: [2],
+                  title: { rendered: 'SynthMonotonic 合集 [1套]' },
+                  content: { rendered: '<blockquote>NO.001 Old One [10P-20MB]</blockquote>' }
+                }
+              ]),
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+            );
+          }
+          if (current === 'B') {
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 910,
+                  modified_gmt: '2026-12-10T10:08:00',
+                  categories: [2],
+                  title: { rendered: 'SynthMonotonic 合集 [2套]' },
+                  content: {
+                    rendered:
+                      '<blockquote>NO.001 Fresh One [10P-20MB]<br>NO.002 Fresh Two [15P-30MB]</blockquote>'
+                  }
+                }
+              ]),
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+            );
+          }
+          // Phase C: post missing from response -> marks subscription last_sync_status = 'error'
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' }
+          });
+        }) as typeof fetch
+      });
+
+      const promiseA = radarInterleave.syncSource('ecytt', { creatorId: 1, force: true });
+      await aEntered;
+      phase = 'B';
+      await radarInterleave.syncSource('ecytt', { subscriptionId: 1, force: false });
+      expect(
+        db.prepare('SELECT last_modified_gmt, last_sync_status, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({
+        last_modified_gmt: '2026-12-10T10:08:00',
+        last_sync_status: 'ok',
+        last_parsed_entry_count: 2
+      });
+
+      phase = 'C';
+      await radarInterleave.syncSource('ecytt', { subscriptionId: 1, force: true });
+      expect(
+        db.prepare('SELECT last_modified_gmt, last_sync_status, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({
+        last_modified_gmt: '2026-12-10T10:08:00',
+        last_sync_status: 'error',
+        last_parsed_entry_count: 2
+      });
+
+      releaseA();
+      await promiseA;
+      expect(
+        db.prepare('SELECT last_modified_gmt, last_sync_status, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({
+        last_modified_gmt: '2026-12-10T10:08:00',
+        last_sync_status: 'error',
+        last_parsed_entry_count: 2
+      });
+      const activeOrdersAfterA = (
+        db.prepare('SELECT source_order FROM upstream_catalog_entries WHERE subscription_id = 1 AND is_active = 1 ORDER BY source_order ASC').all() as Array<{ source_order: number }>
+      ).map((r) => r.source_order);
+      expect(activeOrdersAfterA).toEqual([1, 2]);
+
+      // 2) Single stale-mirror hit (non-concurrent) under 'error' AND under 'circuit_open' (both force:false & force:true):
+      //    MUST NEVER roll back T2 -> T1 or wash error/circuit_open!
+      const radarStaleMirror = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify([
+              {
+                id: 910,
+                modified_gmt: '2026-12-10T10:02:00',
+                categories: [2],
+                title: { rendered: 'SynthMonotonic 合集 [1套]' },
+                content: { rendered: '<blockquote>NO.001 Stale Mirror [10P-20MB]</blockquote>' }
+              }
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+          )) as typeof fetch
+      });
+      await radarStaleMirror.syncSource('ecytt', { creatorId: 1, force: false });
+      await radarStaleMirror.syncSource('ecytt', { creatorId: 1, force: true });
+      expect(
+        db.prepare('SELECT last_modified_gmt, last_sync_status, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({
+        last_modified_gmt: '2026-12-10T10:08:00',
+        last_sync_status: 'error',
+        last_parsed_entry_count: 2
+      });
+
+      db.prepare(
+        "UPDATE upstream_subscriptions SET last_sync_status = 'circuit_open', last_sync_error = 'circuit open hold' WHERE id = 1"
+      ).run();
+      await radarStaleMirror.syncSource('ecytt', { creatorId: 1, force: true });
+      expect(
+        db.prepare('SELECT last_modified_gmt, last_sync_status, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({
+        last_modified_gmt: '2026-12-10T10:08:00',
+        last_sync_status: 'circuit_open',
+        last_parsed_entry_count: 2
+      });
+
+      // 3) Same-timestamp (T2 === T2) late in-flight sync arriving AFTER a newer sync flipped status to circuit_open:
+      //    MUST skip with ZERO DB writes (does NOT wash circuit_open -> ok, does NOT bump last_synced_at)!
+      db.prepare("UPDATE upstream_subscriptions SET last_sync_status = 'ok', last_sync_error = NULL WHERE id = 1").run();
+      let markLateEqEntered!: () => void;
+      const lateEqEntered = new Promise<void>((resolve) => {
+        markLateEqEntered = resolve;
+      });
+      let releaseLateEq!: () => void;
+      const lateEqGate = new Promise<void>((resolve) => {
+        releaseLateEq = resolve;
+      });
+      let eqCall = 0;
+      const radarLateEq = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async () => {
+          eqCall += 1;
+          if (eqCall === 1) {
+            markLateEqEntered();
+            await lateEqGate;
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 910,
+                  modified_gmt: '2026-12-10T10:08:00',
+                  categories: [2],
+                  title: { rendered: 'SynthMonotonic 合集 [2套]' },
+                  content: {
+                    rendered:
+                      '<blockquote>NO.001 Fresh One [10P-20MB]<br>NO.002 Fresh Two [15P-30MB]</blockquote>'
+                  }
+                }
+              ]),
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+            );
+          }
+          // Newer request triggers circuit breaker (50% drop from 2 entries -> 0 entries while declared >= 1)
+          return new Response(
+            JSON.stringify([
+              {
+                id: 910,
+                modified_gmt: '2026-12-10T10:08:00',
+                categories: [2],
+                title: { rendered: 'SynthMonotonic 合集 [2套]' },
+                content: { rendered: '<div>temporary html layout break</div>' }
+              }
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+          );
+        }) as typeof fetch
+      });
+
+      const lateEqPromise = radarLateEq.syncSource('ecytt', { creatorId: 1, force: true });
+      await lateEqEntered;
+      await radarLateEq.syncSource('ecytt', { subscriptionId: 1, force: true });
+      const beforeLateEqRow = db
+        .prepare('SELECT last_modified_gmt, last_sync_status, last_synced_at FROM upstream_subscriptions WHERE id = 1')
+        .get() as { last_modified_gmt: string; last_sync_status: string; last_synced_at: string };
+      expect(beforeLateEqRow.last_sync_status).toBe('circuit_open');
+
+      releaseLateEq();
+      await lateEqPromise;
+      expect(
+        db.prepare('SELECT last_modified_gmt, last_sync_status, last_synced_at FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual(beforeLateEqRow);
+
+      // 4) Positive controls:
+      //    (a) Fresh non-stale retry returning valid T2 === T2 heals circuit_open -> ok
+      const radarHeal = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify([
+              {
+                id: 910,
+                modified_gmt: '2026-12-10T10:08:00',
+                categories: [2],
+                title: { rendered: 'SynthMonotonic 合集 [2套]' },
+                content: {
+                  rendered:
+                    '<blockquote>NO.001 Healed One [10P-20MB]<br>NO.002 Healed Two [15P-30MB]</blockquote>'
+                }
+              }
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+          )) as typeof fetch
+      });
+      const healRes = await radarHeal.syncSource('ecytt', { creatorId: 1, force: false });
+      expect(healRes.updatedCount).toBe(1);
+      expect(
+        db.prepare('SELECT last_sync_status, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({ last_sync_status: 'ok', last_parsed_entry_count: 2 });
+
+      //    (b) Fresh force:true sync with same T2 === T2 re-parses and updates title
+      const radarForceSame = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify([
+              {
+                id: 910,
+                modified_gmt: '2026-12-10T10:08:00',
+                categories: [2],
+                title: { rendered: 'SynthMonotonic 合集 [2套]' },
+                content: {
+                  rendered:
+                    '<blockquote>NO.001 Reparsed One [10P-20MB]<br>NO.002 Reparsed Two [15P-30MB]</blockquote>'
+                }
+              }
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+          )) as typeof fetch
+      });
+      const forceRes = await radarForceSame.syncSource('ecytt', { creatorId: 1, force: true });
+      expect(forceRes.updatedCount).toBe(1);
+      expect(
+        (
+          db.prepare('SELECT clean_title FROM upstream_catalog_entries WHERE subscription_id = 1 AND source_order = 1').get() as {
+            clean_title: string;
+          }
+        ).clean_title
+      ).toBe('Reparsed One');
+
+      //    (c) Real epoch comparison across timezone offset (+08:00 vs bare UTC; NOT localeCompare)
+      //        2026-12-10T18:09:00+08:00 === 2026-12-10T10:09:00Z > 2026-12-10T10:08:00Z
+      const radarTz = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify([
+              {
+                id: 910,
+                modified_gmt: '2026-12-10T18:09:00+08:00',
+                categories: [2],
+                title: { rendered: 'SynthMonotonic 合集 [3套]' },
+                content: {
+                  rendered:
+                    '<blockquote>NO.001 One [10P-20MB]<br>NO.002 Two [15P-30MB]<br>NO.003 Three [20P-40MB]</blockquote>'
+                }
+              }
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+          )) as typeof fetch
+      });
+      const tzRes = await radarTz.syncSource('ecytt', { creatorId: 1, force: false });
+      expect(tzRes.updatedCount).toBe(1);
+      expect(
+        db.prepare('SELECT last_modified_gmt, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({ last_modified_gmt: '2026-12-10T18:09:00+08:00', last_parsed_entry_count: 3 });
+
+      // Lexicographically '2026-12-10T10:09:30Z' < '2026-12-10T18:09:00+08:00',
+      // yet in UTC epoch ms 10:09:30Z > 10:09:00Z -> MUST update (proves real epoch comparison, zero localeCompare!)
+      const radarTzNewerUtc = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify([
+              {
+                id: 910,
+                modified_gmt: '2026-12-10T10:09:30Z',
+                categories: [2],
+                title: { rendered: 'SynthMonotonic 合集 [4套]' },
+                content: {
+                  rendered:
+                    '<blockquote>NO.001 One [10P-20MB]<br>NO.002 Two [15P-30MB]<br>NO.003 Three [20P-40MB]<br>NO.004 Four [25P-50MB]</blockquote>'
+                }
+              }
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+          )) as typeof fetch
+      });
+      const tzNewerRes = await radarTzNewerUtc.syncSource('ecytt', { creatorId: 1, force: false });
+      expect(tzNewerRes.updatedCount).toBe(1);
+      expect(
+        db.prepare('SELECT last_modified_gmt, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({ last_modified_gmt: '2026-12-10T10:09:30', last_parsed_entry_count: 4 });
+    } finally {
+      db.close();
+    }
+  });
+
+  // =========================================================================
+  // Post-PR78 RSI-B: R78-04 (Stage A/B Cross-Mirror Stale Detail Detection)
+  // =========================================================================
+  it('Post-PR78 RSI-B [R78-04]: flags Stage B stale mirror detail against Stage A, holds cursor for catch-up, avoids false-stale loops on malformed timestamps, and keeps Stage A cursor when Stage B is newer', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      seedSource(db, '2026-12-10T10:00:00');
+      db.prepare(
+        `INSERT INTO archive_catalog_creators (id, canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at)
+         VALUES (1, 'SynthStageAB', 'synthstageab', 'test', 'creator-ab-1', 1, ?, ?)`
+      ).run(NOW, NOW);
+      seedSubscription(db, {
+        id: 1,
+        creatorId: 1,
+        wpPostId: 920,
+        title: 'SynthStageAB 合集',
+        lastModifiedGmt: '2026-12-10T10:00:00'
+      });
+      seedEntry(db, {
+        id: 1,
+        subscriptionId: 1,
+        entryKey: 'ord:1',
+        sourceOrder: 1,
+        sourceOrderLabel: 'NO.001',
+        cleanTitle: 'Existing Usable Work',
+        mediaSummary: '10P-20MB',
+        declaredImages: 10,
+        declaredVideos: 0,
+        declaredBytes: 20 * 1024 * 1024
+      });
+
+      // 1) Round 1: Stage A sees post 920 at 10:05:00 & site-wide max 10:09:00;
+      //    Stage B returns stale cached detail body 10:00:00!
+      //    -> MUST mark isComplete=false, cursorAdvanced=false, stalePostIds=[920], preserve existing snapshot!
+      let stageBMode: 'stale' | 'fresh' | 'malformed' | 'newer_than_stage_a' = 'stale';
+      const radarAB = new UpstreamRadarService(db, {
+        dnsLookupImpl: TEST_DNS,
+        fetchImpl: (async (url: string | URL) => {
+          const parsedUrl = new URL(String(url));
+          if (parsedUrl.searchParams.has('modified_after')) {
+            if (stageBMode === 'stale' || stageBMode === 'fresh') {
+              return new Response(
+                JSON.stringify([
+                  { id: 9999, modified_gmt: '2026-12-10T10:09:00', categories: [2] },
+                  { id: 920, modified_gmt: '2026-12-10T10:05:00', categories: [2] }
+                ]),
+                { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+              );
+            }
+            if (stageBMode === 'malformed') {
+              return new Response(
+                JSON.stringify([
+                  { id: 9998, modified_gmt: '2026-02-31T99:99:99', categories: [2] },
+                  { id: 920, modified_gmt: '', categories: [2] }
+                ]),
+                { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+              );
+            }
+            // newer_than_stage_a positive control: Stage A sees 10:15:00, Stage B returns 10:19:00
+            return new Response(
+              JSON.stringify([{ id: 920, modified_gmt: '2026-12-10T10:15:00', categories: [2] }]),
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+            );
+          }
+
+          if (stageBMode === 'stale') {
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 920,
+                  modified_gmt: '2026-12-10T10:00:00',
+                  categories: [2],
+                  title: { rendered: 'SynthStageAB 合集 [1套]' },
+                  content: { rendered: '<blockquote>NO.001 Stale Body [10P-20MB]</blockquote>' }
+                }
+              ]),
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+            );
+          }
+          if (stageBMode === 'fresh') {
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 920,
+                  modified_gmt: '2026-12-10T10:05:00',
+                  categories: [2],
+                  title: { rendered: 'SynthStageAB 合集 [2套]' },
+                  content: {
+                    rendered:
+                      '<blockquote>NO.001 Existing Usable Work [10P-20MB]<br>NO.002 Newly Added Work [12P-25MB]</blockquote>'
+                  }
+                }
+              ]),
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+            );
+          }
+          if (stageBMode === 'malformed') {
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 920,
+                  modified_gmt: 'not-a-valid-date',
+                  categories: [2],
+                  title: { rendered: 'SynthStageAB 合集 [2套]' },
+                  content: {
+                    rendered:
+                      '<blockquote>NO.001 Existing Usable Work [10P-20MB]<br>NO.002 Newly Added Work [12P-25MB]</blockquote>'
+                  }
+                }
+              ]),
+              { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+            );
+          }
+          return new Response(
+            JSON.stringify([
+              {
+                id: 920,
+                modified_gmt: '2026-12-10T10:19:00',
+                categories: [2],
+                title: { rendered: 'SynthStageAB 合集 [3套]' },
+                content: {
+                  rendered:
+                    '<blockquote>NO.001 Work 1 [10P-20MB]<br>NO.002 Work 2 [12P-25MB]<br>NO.003 Work 3 [15P-30MB]</blockquote>'
+                }
+              }
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' } }
+          );
+        }) as typeof fetch
+      });
+
+      const rStale = await radarAB.syncSource('ecytt');
+      expect(rStale.isComplete).toBe(false);
+      expect(rStale.cursorAdvanced).toBe(false);
+      expect(rStale.stalePostIds).toEqual([920]);
+      expect(rStale.cursorModifiedGmt).toBe('2026-12-10T10:00:00');
+      expect(db.prepare("SELECT cursor_modified_gmt, last_sync_status FROM upstream_sources WHERE source = 'ecytt'").get()).toEqual({
+        cursor_modified_gmt: '2026-12-10T10:00:00',
+        last_sync_status: 'partial'
+      });
+      // Existing usable snapshot stays intact (not overwritten by stale body)
+      expect(
+        (db.prepare('SELECT clean_title FROM upstream_catalog_entries WHERE id = 1').get() as { clean_title: string }).clean_title
+      ).toBe('Existing Usable Work');
+
+      // 2) Round 2: Stage B now serves fresh 10:05:00 -> catches up post 920 and advances cursor to 10:09:00!
+      stageBMode = 'fresh';
+      const rFresh = await radarAB.syncSource('ecytt');
+      expect(rFresh.isComplete).toBe(true);
+      expect(rFresh.cursorAdvanced).toBe(true);
+      expect(rFresh.stalePostIds).toEqual([]);
+      expect(rFresh.cursorModifiedGmt).toBe('2026-12-10T10:09:00');
+      expect(
+        db.prepare('SELECT last_modified_gmt, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({ last_modified_gmt: '2026-12-10T10:05:00', last_parsed_entry_count: 2 });
+
+      // 3) Malformed/empty/rollover timestamps do NOT trigger false-stale infinite loop and NEVER corrupt cursor or last_modified_gmt!
+      stageBMode = 'malformed';
+      const rMalformed = await radarAB.syncSource('ecytt');
+      expect(rMalformed.isComplete).toBe(true);
+      expect(rMalformed.stalePostIds).toEqual([]);
+      expect(
+        db.prepare("SELECT cursor_modified_gmt FROM upstream_sources WHERE source = 'ecytt'").get()
+      ).toEqual({ cursor_modified_gmt: '2026-12-10T10:09:00' });
+      expect(
+        db.prepare('SELECT last_modified_gmt FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({ last_modified_gmt: '2026-12-10T10:05:00' });
+
+      // 4) Positive control: Stage A list sees 10:15:00 while Stage B detail returns 10:19:00 ->
+      //    NOT flagged stale, subscription updates to 10:19:00, source cursor stays at Stage A's 10:15:00!
+      stageBMode = 'newer_than_stage_a';
+      const rNewer = await radarAB.syncSource('ecytt');
+      expect(rNewer.isComplete).toBe(true);
+      expect(rNewer.stalePostIds).toEqual([]);
+      expect(rNewer.cursorModifiedGmt).toBe('2026-12-10T10:15:00');
+      expect(
+        db.prepare('SELECT last_modified_gmt, last_parsed_entry_count FROM upstream_subscriptions WHERE id = 1').get()
+      ).toEqual({ last_modified_gmt: '2026-12-10T10:19:00', last_parsed_entry_count: 3 });
+    } finally {
+      db.close();
+    }
+  });
+
+  // =========================================================================
+  // Post-PR78 RSI-B: §9.1b + M-07 (fetchIndex Bounded Cap Truncation Signals)
+  // =========================================================================
+  it('Post-PR78 RSI-B [§9.1b + M-07]: propagates indexTruncated / categoriesTruncated / unmatchedCategorySlugs with log.warn at cap and emits false at exact 10-page EOF', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      db.prepare(
+        `INSERT OR REPLACE INTO upstream_sources
+         (source, adapter_kind, display_name, enabled, mirror_domains_json, active_domain, category_slugs_json, excluded_category_ids_json, sync_interval_minutes, updated_at)
+         VALUES ('ecytt', 'wordpress-zibll', 'Ecytt', 1, '["example.invalid"]', 'example.invalid', '["cosplay-gallery","missing-cat"]', '[]', 720, ?)`
+      ).run(NOW);
+
+      // 1) 11-page post index + 6-page categories where only 1 of 2 slugs resolves -> BOTH truncated + log.warn!
+      let postPagesRequested = 0;
+      let catPagesRequested = 0;
+      const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
+      try {
+        const radarTrunc = new UpstreamRadarService(db, {
+          dnsLookupImpl: TEST_DNS,
+          fetchImpl: (async (url: string | URL) => {
+            const u = new URL(String(url));
+            const page = Number(u.searchParams.get('page') ?? '1');
+            if (u.pathname.endsWith('/categories')) {
+              catPagesRequested += 1;
+              const items =
+                page === 1
+                  ? [{ id: 2, slug: 'cosplay-gallery' }]
+                  : [{ id: 100 + page, slug: `other-cat-${page}` }];
+              return new Response(JSON.stringify(items), {
+                status: 200,
+                headers: { 'content-type': 'application/json', 'x-wp-totalpages': '6' }
+              });
+            }
+            postPagesRequested += 1;
+            const items = [
+              {
+                id: 5000 + page,
+                modified_gmt: '2026-12-10T10:00:00',
+                categories: [2],
+                title: { rendered: `SynthCreator${page} 合集 [10套]` }
+              }
+            ];
+            return new Response(JSON.stringify(items), {
+              status: 200,
+              headers: { 'content-type': 'application/json', 'x-wp-totalpages': '11' }
+            });
+          }) as typeof fetch
+        });
+
+        const preview = await radarTrunc.previewColdStartBindings('ecytt');
+        expect(catPagesRequested).toBe(5);
+        expect(postPagesRequested).toBe(10);
+        expect(preview.categoriesTruncated).toBe(true);
+        expect(preview.unmatchedCategorySlugs).toEqual(['missing-cat']);
+        expect(preview.reportedCategoryTotalPages).toBe(6);
+        expect(preview.indexTruncated).toBe(true);
+        expect(preview.reportedIndexTotalPages).toBe(11);
+        expect(warnSpy).toHaveBeenCalled();
+        const warnMessages = warnSpy.mock.calls.map((c) => String(c[0] ?? ''));
+        expect(warnMessages.some((m) => m.includes('Upstream category discovery truncated'))).toBe(true);
+        expect(warnMessages.some((m) => m.includes('Upstream post index truncated'))).toBe(true);
+
+        // 2) Exact 10-page EOF (x-wp-totalpages: 10) + all slugs matched on page 1 -> ZERO truncation & ZERO warn!
+        warnSpy.mockClear();
+        db.prepare(`UPDATE upstream_sources SET category_slugs_json = '["cosplay-gallery"]' WHERE source = 'ecytt'`).run();
+        const radarExact = new UpstreamRadarService(db, {
+          dnsLookupImpl: TEST_DNS,
+          fetchImpl: (async (url: string | URL) => {
+            const u = new URL(String(url));
+            const page = Number(u.searchParams.get('page') ?? '1');
+            if (u.pathname.endsWith('/categories')) {
+              return new Response(JSON.stringify([{ id: 2, slug: 'cosplay-gallery' }]), {
+                status: 200,
+                headers: { 'content-type': 'application/json', 'x-wp-totalpages': '1' }
+              });
+            }
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 6000 + page,
+                  modified_gmt: '2026-12-10T10:00:00',
+                  categories: [2],
+                  title: { rendered: `SynthExact${page} 合集 [5套]` }
+                }
+              ]),
+              {
+                status: 200,
+                headers: { 'content-type': 'application/json', 'x-wp-totalpages': '10' }
+              }
+            );
+          }) as typeof fetch
+        });
+
+        const exactPreview = await radarExact.previewColdStartBindings('ecytt');
+        expect(exactPreview.categoriesTruncated).toBe(false);
+        expect(exactPreview.unmatchedCategorySlugs).toEqual([]);
+        expect(exactPreview.indexTruncated).toBe(false);
+        expect(exactPreview.reportedIndexTotalPages).toBe(10);
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+    } finally {
+      db.close();
+    }
+  });
 });

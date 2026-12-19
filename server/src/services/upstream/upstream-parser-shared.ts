@@ -443,16 +443,93 @@ export function evaluateParseCircuitBreaker(
   };
 }
 
+const STRICT_GMT_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})?$/i;
+
+/**
+ * Normalizes a WordPress `modified_gmt` string (trimming whitespace and stripping a bare trailing `Z`/`z`)
+ * while failing safely on non-string values.
+ */
+export function normalizeGmtTimestamp(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return /(?:^|[^+-])Z$/i.test(trimmed) ? trimmed.slice(0, -1) : trimmed;
+}
+
+/**
+ * Strictly parses an ISO/WordPress GMT timestamp into UTC epoch milliseconds without
+ * V8 calendar rollover (e.g. rejects `2026-02-31`) or loose non-ISO acceptance.
+ * Returns `null` for empty, missing, non-string, or malformed inputs.
+ */
+export function parseGmtTimestampMs(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = STRICT_GMT_TIMESTAMP_RE.exec(trimmed);
+  if (!match) return null;
+
+  const year = Number.parseInt(match[1]!, 10);
+  const month = Number.parseInt(match[2]!, 10);
+  const day = Number.parseInt(match[3]!, 10);
+  const hour = Number.parseInt(match[4]!, 10);
+  const minute = Number.parseInt(match[5]!, 10);
+  const second = Number.parseInt(match[6]!, 10);
+  const fracRaw = match[7] ?? '';
+  const ms = fracRaw ? Number.parseInt(fracRaw.slice(0, 3).padEnd(3, '0'), 10) : 0;
+  const tz = match[8] ?? 'Z';
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+  if (!Number.isFinite(utcMs)) return null;
+  const verify = new Date(utcMs);
+  if (
+    verify.getUTCFullYear() !== year ||
+    verify.getUTCMonth() !== month - 1 ||
+    verify.getUTCDate() !== day ||
+    verify.getUTCHours() !== hour ||
+    verify.getUTCMinutes() !== minute ||
+    verify.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+
+  if (tz.toUpperCase() === 'Z') {
+    return utcMs;
+  }
+  const sign = tz[0] === '-' ? -1 : 1;
+  const offHours = Number.parseInt(tz.slice(1, 3), 10);
+  const offMinutes = Number.parseInt(tz.slice(4, 6), 10);
+  if (offHours > 23 || offMinutes > 59) return null;
+  const offsetMs = sign * (offHours * 60 + offMinutes) * 60 * 1000;
+  return utcMs - offsetMs;
+}
+
+export function isValidGmtTimestamp(raw: unknown): boolean {
+  return parseGmtTimestampMs(raw) !== null;
+}
+
+/**
+ * Compares two GMT timestamps ONLY when both are strictly valid.
+ * Never falls back to `localeCompare` (which would misorder malformed strings against ISO dates).
+ */
+export function compareValidGmtTimestamps(a: unknown, b: unknown): number | null {
+  const ma = parseGmtTimestampMs(a);
+  const mb = parseGmtTimestampMs(b);
+  if (ma === null || mb === null) return null;
+  return ma - mb;
+}
+
 /**
  * Computes the safe UTC `modified_after` cursor parameter for WordPress REST API:
  * always appends explicit `Z` and subtracts overlapSeconds (default 60s) to avoid
  * local-TZ skew and strict-greater-than same-second misses.
  */
 export function buildSafeModifiedAfterIso(cursorModifiedGmt: string, overlapSeconds = 60): string {
-  const trimmed = cursorModifiedGmt.trim();
-  const normalizedUtc = /(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed) ? trimmed : `${trimmed}Z`;
-  const parsedMs = Date.parse(normalizedUtc);
-  if (!Number.isFinite(parsedMs)) {
+  const parsedMs = parseGmtTimestampMs(cursorModifiedGmt);
+  if (parsedMs === null) {
     throw new Error(`Invalid cursor modified_gmt timestamp: ${cursorModifiedGmt}`);
   }
   return new Date(parsedMs - Math.max(0, overlapSeconds) * 1000).toISOString();

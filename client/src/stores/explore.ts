@@ -66,6 +66,8 @@ interface ExploreState {
   searchInitialized: boolean;
   searchRequestToken: number;
   searchDataGeneration: string | null;
+  captionVersion: number;
+  searchCaptionVersion: number;
 }
 
 const RECENT_SEARCHES_STORAGE_KEY = 'foldergram-recent-search-queries';
@@ -163,7 +165,9 @@ export const useExploreStore = defineStore('explore', {
     searchError: null,
     searchInitialized: false,
     searchRequestToken: 0,
-    searchDataGeneration: null
+    searchDataGeneration: null,
+    captionVersion: 0,
+    searchCaptionVersion: 0
   }),
   actions: {
     reset() {
@@ -279,6 +283,7 @@ export const useExploreStore = defineStore('explore', {
     updateImageCaption(id: number, caption: string | null) {
       this.items = updateCaptionInItems(this.items, id, caption);
       this.searchItems = updateCaptionInItems(this.searchItems, id, caption);
+      this.captionVersion += 1;
     },
 
     async loadInitial(force = false) {
@@ -349,6 +354,10 @@ export const useExploreStore = defineStore('explore', {
         return false;
       }
 
+      if (normalizedQuery.length > 0 && this.searchCaptionVersion !== this.captionVersion) {
+        return false;
+      }
+
       return (
         this.searchQuery === normalizedQuery &&
         this.searchFilterKey === filterKey &&
@@ -383,6 +392,7 @@ export const useExploreStore = defineStore('explore', {
       this.searchError = null;
       this.searchInitialized = false;
       this.searchDataGeneration = dataGeneration;
+      this.searchCaptionVersion = this.captionVersion;
     },
 
     async loadSearch(
@@ -479,7 +489,8 @@ export const useExploreStore = defineStore('explore', {
       if (
         retryQuery.trim() !== this.searchQuery ||
         nextFilterKey !== this.searchFilterKey ||
-        nextGeneration !== this.searchDataGeneration
+        nextGeneration !== this.searchDataGeneration ||
+        (retryQuery.trim().length > 0 && this.searchCaptionVersion !== this.captionVersion)
       ) {
         await this.loadSearch(retryQuery, true, nextGeneration, nextFilters);
         return;

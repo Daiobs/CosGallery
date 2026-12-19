@@ -37,6 +37,7 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
   let UpstreamStagingService: typeof import('../src/services/upstream/upstream-staging-service.js')['UpstreamStagingService'];
   let deriveExpectedRemoteFilename: typeof import('../src/services/upstream/upstream-staging-service.js')['deriveExpectedRemoteFilename'];
   let SafeArchiveUnpacker: typeof import('../src/services/upstream/safe-archive-unpacker.js')['SafeArchiveUnpacker'];
+  let writeUpstreamUnpackRuntimeProof: typeof import('../src/services/upstream/safe-archive-unpacker.js')['writeUpstreamUnpackRuntimeProof'];
   let UpstreamPasswordVault: typeof import('../src/services/upstream/upstream-password-vault.js')['UpstreamPasswordVault'];
   let computeCanonicalRootKey: typeof import('../src/db/storage-volume-bootstrap.js')['computeCanonicalRootKey'];
   let volumeRegistryService: typeof import('../src/services/volume-registry-service.js')['volumeRegistryService'];
@@ -80,7 +81,7 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
     ({ LocalFolderAdmissionService } = await import('../src/services/local-folder-admission-service.js'));
     ({ UpstreamRadarService, invalidateUpstreamRadarCache } = await import('../src/services/upstream/upstream-radar-service.js'));
     ({ UpstreamStagingService, deriveExpectedRemoteFilename } = await import('../src/services/upstream/upstream-staging-service.js'));
-    ({ SafeArchiveUnpacker } = await import('../src/services/upstream/safe-archive-unpacker.js'));
+    ({ SafeArchiveUnpacker, writeUpstreamUnpackRuntimeProof } = await import('../src/services/upstream/safe-archive-unpacker.js'));
     ({ UpstreamPasswordVault } = await import('../src/services/upstream/upstream-password-vault.js'));
     ({ computeCanonicalRootKey } = await import('../src/db/storage-volume-bootstrap.js'));
     ({ volumeRegistryService } = await import('../src/services/volume-registry-service.js'));
@@ -1496,5 +1497,91 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
     ).toBe(true);
     expect(revScan.manualItems.some((item) => item.archiveName === '7.zip')).toBe(false);
     expect(revScan.stagingItems.some((item) => item.archiveName === '7.zip')).toBe(false);
+  });
+
+  it('[Post-PR78 RSI-B · P3-R2-1] unifies listBatches/getBatch retryableFailed and cancelTasks onto hasUnresolvedPublishNeedsReviewForStagingTask even when historical publishIntent is behind a newer job', () => {
+    const db = manager.connection;
+    const now = new Date().toISOString();
+    const staging = new UpstreamStagingService(db, galleryRoot);
+
+    const { creatorId } = seedCreator('SynthHistNeedsReview', { withOwnedWork: true });
+    const sub = seedSubscription({
+      creatorId,
+      source: 'ecytt',
+      wpPostId: 9801,
+      entries: [{ entryKey: 'ord:81', sourceOrder: 81, cleanTitle: 'Historical Publish Intent Set' }]
+    });
+    const entryId = sub.entryIds[0]!;
+    const batch = staging.createOrAppendBatch({ entryIds: [entryId], batchId: '2026-12-19-p3r21' });
+    const taskId = (
+      db.prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ?').get(batch.batch.id) as { id: number }
+    ).id;
+
+    // Task failed with staged_at = NULL (so ONLY needs-review helper blocks retryableFailed / cancelTasks)
+    db.prepare(`UPDATE upstream_staging_tasks SET status = 'failed', staged_at = NULL, last_error = 'publish review' WHERE id = ?`).run(
+      taskId
+    );
+
+    // Job J1 (older): UNPACK_PUBLISH_NEEDS_REVIEW WITH live publishIntent in runtime proof
+    const job1Id = Number(
+      db
+        .prepare(
+          `INSERT INTO upstream_unpack_jobs (
+             staging_task_id, subscription_id, entry_id, creator_id, source,
+             source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+             status, cleanup_status, error_code, error_detail, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'ecytt', 'X:/inbox/081.7z', '081.7z', 100, 1700000000000, 'sha-81a',
+                     'failed', 'not_ready', 'UNPACK_PUBLISH_NEEDS_REVIEW', 'unresolved publish intent', ?, ?)`
+        )
+        .run(taskId, sub.subscriptionId, entryId, creatorId, now, now).lastInsertRowid
+    );
+    writeUpstreamUnpackRuntimeProof(db, {
+      version: 1,
+      unpackJobId: job1Id,
+      workdirProof: null,
+      publishIntent: {
+        version: 1,
+        unpackJobId: job1Id,
+        creatorId,
+        targetVolumeId: 1,
+        waitingRoot,
+        waitingRootKey: 'synth-waiting-key',
+        waitingParentName: 'SynthHistNeedsReview',
+        waitingWorkDirName: 'NO.081 Historical Publish Intent Set',
+        sourceDirDev: '1',
+        sourceDirIno: '2',
+        sourceDirMtimeNs: '3',
+        fileCount: 1,
+        totalBytes: 2048,
+        manifestDigest: 'digest-81',
+        preparedAt: now
+      }
+    });
+
+    // Job J2 (newer MAX(id) > J1): ordinary UNPACK_FAILED -> naive MAX(id) query would MISS J1's live publishIntent!
+    db.prepare(
+      `INSERT INTO upstream_unpack_jobs (
+         staging_task_id, subscription_id, entry_id, creator_id, source,
+         source_archive_path, source_archive_name, source_archive_size, source_archive_mtime, source_archive_sha256,
+         status, cleanup_status, error_code, error_detail, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 'ecytt', 'X:/inbox/081.7z', '081.7z', 100, 1700000000000, 'sha-81b',
+                 'failed', 'not_ready', 'UNPACK_FAILED', 'ordinary newer failure', ?, ?)`
+    ).run(taskId, sub.subscriptionId, entryId, creatorId, now, now);
+
+    // Both listBatches/getBatch AND cancelTasks MUST respect J1's unresolved publishIntent!
+    expect(staging.getBatch(batch.batch.id)!.counts.retryableFailed).toBe(0);
+    expect(staging.listBatches().find((b) => b.id === batch.batch.id)!.counts.retryableFailed).toBe(0);
+    expect(() => staging.cancelTasks({ taskIds: [taskId] })).toThrow(/UNPACK_PUBLISH_NEEDS_REVIEW/);
+
+    // Once J1's publishIntent is cleared (converged), both recover cleanly!
+    writeUpstreamUnpackRuntimeProof(db, {
+      version: 1,
+      unpackJobId: job1Id,
+      workdirProof: null,
+      publishIntent: null
+    });
+    expect(staging.getBatch(batch.batch.id)!.counts.retryableFailed).toBe(1);
+    const cancelled = staging.cancelTasks({ taskIds: [taskId] });
+    expect(cancelled.cancelledCount).toBe(1);
   });
 });

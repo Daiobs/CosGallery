@@ -136,6 +136,11 @@ export interface ColdStartPreviewResult {
   boundOwnedCreatorsCount?: number;
   unboundOwnedCreatorsCount?: number;
   unboundOwnedWithSuggestionsCount?: number;
+  indexTruncated?: boolean;
+  categoriesTruncated?: boolean;
+  unmatchedCategorySlugs?: string[];
+  reportedIndexTotalPages?: number | null;
+  reportedCategoryTotalPages?: number | null;
   items: ColdStartBindingCandidate[];
   unboundOwnedCreators?: UnboundOwnedCreatorItem[];
 }
@@ -434,6 +439,7 @@ export interface UpstreamSyncResult {
   isComplete?: boolean;
   cursorAdvanced?: boolean;
   missingPostIds?: number[];
+  stalePostIds?: number[];
 }
 
 export interface ConfirmLegacyCoverageReceipt {

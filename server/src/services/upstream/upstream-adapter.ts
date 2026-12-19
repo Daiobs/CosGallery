@@ -44,6 +44,16 @@ export interface UpstreamFetchIndexResult {
   items: UpstreamIndexPost[];
   resolvedDomain: string;
   pagesFetched: number;
+  /** True when post index pagination stopped at MAX_INDEX_PAGES before proving EOF. */
+  indexTruncated?: boolean;
+  /** True when category discovery stopped at MAX_CATEGORY_PAGES while requested slugs remained unmatched. */
+  categoriesTruncated?: boolean;
+  /** Configured/default category slugs not found within MAX_CATEGORY_PAGES. */
+  unmatchedCategorySlugs?: string[];
+  /** `x-wp-totalpages` reported by the posts endpoint if available. */
+  reportedIndexTotalPages?: number | null;
+  /** `x-wp-totalpages` reported by the categories endpoint if available. */
+  reportedCategoryTotalPages?: number | null;
 }
 
 export interface UpstreamFetchPostsResult {
@@ -55,9 +65,13 @@ export interface UpstreamFetchPostsResult {
   discoveredPostIds?: number[];
   /** Requested Stage B full-fetch post IDs absent from the upstream response (must be reported missing, never unchanged). */
   missingFullPostIds?: number[];
+  /** Subscribed post IDs whose Stage B detail timestamp lagged strictly behind the valid Stage A list timestamp. */
+  staleFullPostIds?: number[];
+  /** Valid Stage A list `modified_gmt` observed in this run for subscribed posts (for service-level freshness verification). */
+  stageAObservedModifiedGmtByPostId?: Record<number, string>;
   /** True when incremental modified_after pagination reached MAX_MODIFIED_PAGES without proving EOF. */
   incrementalTruncated?: boolean;
-  /** True only when incremental pagination was complete and every requested Stage B post was returned. */
+  /** True only when incremental pagination was complete and every requested Stage B post was fresh & present. */
   isComplete?: boolean;
 }
 
