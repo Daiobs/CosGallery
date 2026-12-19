@@ -563,6 +563,38 @@ describe('WorkGalleryView', () => {
     expect(first().attributes('data-position')).toBe('1');
   });
 
+  it('remeasures the physical folder grid after a resize while its separate viewer route is open', async ({ onTestFinished }) => {
+    const y = 12000;
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1280);
+    const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -y, 1280, 36000));
+    onTestFinished(() => {
+      rect.mockRestore();
+      width.mockRestore();
+      vi.unstubAllGlobals();
+    });
+    vi.stubGlobal('scrollY', y);
+    fetchMock.mockResolvedValue(workDetail(mixedOrientationItems(500)));
+    const { wrapper, router } = await render();
+    const first = () => wrapper.get('article.work-media-card');
+    const original = first().attributes('data-position');
+    expect(Number(original)).toBeGreaterThan(50);
+    await first().get('a').trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.name).toBe('image');
+
+    // The pinned body keeps the same viewport rect even though the window reports zero.
+    vi.stubGlobal('scrollY', 0);
+    vi.stubGlobal('innerHeight', 700);
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    vi.stubGlobal('scrollY', y);
+    await router.replace('/f/creator/works/123');
+    await flushPromises();
+    window.dispatchEvent(new Event('scroll'));
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    expect(first().attributes('data-position')).toBe(original);
+  });
+
   it('virtualizes large measured grids in both fixed and justified modes and updates on scroll', async () => {
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1280);
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });

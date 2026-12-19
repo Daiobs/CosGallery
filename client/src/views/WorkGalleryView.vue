@@ -528,13 +528,10 @@ const creatorName = computed(() => canonicalCreatorName.value || work.value?.fol
 const backgroundPath = computed(() => route.name !== 'canonical-work-gallery' ? route.fullPath
   : router.resolve({ path: route.path, query: libraryReadingQuery(route.fullPath) }).fullPath);
 const showMedia = computed(() => route.name === 'canonical-work-gallery' && route.query.media !== undefined);
-const readerModalOpen = computed(
-  () =>
-    showMedia.value ||
-    removalOpen.value ||
-    authStore.unlockDialogOpen ||
-    (route.name === 'image' && Boolean(appStore.imageModalBackgroundPath))
+const viewerOpen = computed(() =>
+  showMedia.value || (route.name === 'image' && Boolean(appStore.imageModalBackgroundPath))
 );
+const readerModalOpen = computed(() => viewerOpen.value || removalOpen.value || authStore.unlockDialogOpen);
 let closingMedia = false;
 async function closeMedia() {
   if (closingMedia || !showMedia.value) return;
@@ -679,7 +676,8 @@ watch(
     });
   }
 );
-watch(showMedia, (open) => {
+// Both viewer routes can resize the grid while App pins the background at a negative offset.
+watch(viewerOpen, (open) => {
   if (!open) {
     void nextTick(() => measureGrid());
   }
