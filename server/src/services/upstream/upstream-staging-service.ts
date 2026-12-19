@@ -12,6 +12,7 @@ import { databaseManager, runInWriteTransaction } from '../../db/database.js';
 import { tableExists, tableHasColumn } from '../../db/schema-compat.js';
 import { chunkArray, SQLITE_IN_CHUNK_SIZE } from '../../db/sql-chunk-utils.js';
 import { PRIMARY_VOLUME_BOOTSTRAP_PLACEHOLDER } from '../../db/storage-volume-bootstrap.js';
+import { fulfillmentValidSql } from '../archive-local-fulfillment-service.js';
 import { volumeRegistryService } from '../volume-registry-service.js';
 import { getUpstreamAdapter } from './upstream-adapters.js';
 import { buildMirrorPostUrl } from './upstream-network.js';
@@ -20,34 +21,23 @@ import {
   UpstreamRadarService,
   type UpstreamPeerEntryMatch
 } from './upstream-radar-service.js';
-import { loadOccupiedStagingTasksByEntryId } from './upstream-staging-occupancy.js';
+import {
+  hasSaveIntentMetadata,
+  hasUnresolvedPublishNeedsReviewForStagingTask,
+  hasUnresolvedSaveIntent,
+  hasValidStageableSourceOrder,
+  loadOccupiedStagingTasksByEntryId,
+  loadOccupiedUnpackJobsByEntryId,
+  refreshUpstreamStagingBatchStatusInTx,
+  type OccupiedUnpackJobStatus
+} from './upstream-staging-occupancy.js';
+
+export { hasSaveIntentMetadata, hasUnresolvedSaveIntent, refreshUpstreamStagingBatchStatusInTx };
 
 export const DEFAULT_CLOUD_STAGING_ROOT = '我的网盘/cos待入库总汇';
 export const DEFAULT_BATCH_MAX_CREATORS = 50;
 export const MAX_BRIDGE_BATCH_ITEMS = 500;
 export const DEFAULT_CLAIM_LEASE_MS = 15 * 60 * 1000;
-
-function hasSaveIntentMetadata(row: { intent_token: string | null; intent_at: string | null }): boolean {
-  return Boolean(
-    (typeof row.intent_token === 'string' && row.intent_token.trim().length > 0) ||
-      (typeof row.intent_at === 'string' && row.intent_at.trim().length > 0)
-  );
-}
-
-function hasUnresolvedSaveIntent(row: {
-  status: UpstreamStagingTaskStatus;
-  intent_token: string | null;
-  intent_at: string | null;
-  staged_at?: string | null;
-}): boolean {
-  if (row.status !== 'claimed' && row.status !== 'failed') {
-    return false;
-  }
-  if (typeof row.staged_at === 'string' && row.staged_at.trim().length > 0) {
-    return false;
-  }
-  return hasSaveIntentMetadata(row);
-}
 
 export function parseIsoTimestampMs(raw: string | null | undefined): number | null {
   if (typeof raw !== 'string') return null;
@@ -196,10 +186,12 @@ export interface RetryStagingTasksResult {
   skippedUnresolvedIntentCount: number;
   skippedConflictCount: number;
   skippedPostStagingCount?: number;
+  cancelledStaleCount?: number;
   skippedClaimedTaskIds: number[];
   skippedUnresolvedIntentTaskIds: number[];
   skippedConflictTaskIds: number[];
   skippedPostStagingTaskIds?: number[];
+  cancelledStaleTaskIds?: number[];
   skippedTaskIds: number[];
   batchIds: string[];
 }
@@ -252,6 +244,8 @@ export interface SkippedPeerInFlightEntry {
     sourceOrderLabel: string | null;
     stagingStatus: string | null;
     stagingBatchId: string | null;
+    unpackJobId?: number | null;
+    unpackStatus?: OccupiedUnpackJobStatus | null;
   }>;
 }
 
@@ -260,6 +254,7 @@ export interface CreateOrAppendStagingBatchResult {
   createdCount: number;
   skippedActiveCount: number;
   skippedIneligibleCount: number;
+  skippedUnnumberedCount: number;
   skippedAmbiguousTargetCount: number;
   skippedAmbiguousTargets: SkippedAmbiguousStagingTarget[];
   skippedPeerInFlightCount: number;
@@ -443,17 +438,20 @@ export function getUpstreamSiteProfile(source: string): UpstreamSiteProfile {
   };
 }
 
-export function deriveExpectedRemoteFilename(source: string, sourceOrder: number | null, entryKey: string): string {
+export function deriveExpectedRemoteFilename(source: string, sourceOrder: number | null, _entryKey: string): string {
   const normalized = source.trim().toLowerCase();
-  if (sourceOrder !== null && Number.isSafeInteger(sourceOrder) && sourceOrder >= 0) {
+  if (hasValidStageableSourceOrder(sourceOrder)) {
     const padded = String(sourceOrder).padStart(3, '0');
     if (normalized === 'costuan') {
       return `${padded}.7z`;
     }
     return padded;
   }
-  const fallback = entryKey.replace(/[^a-zA-Z0-9._-]/gu, '_').slice(0, 120);
-  return fallback || 'item';
+  throw new UpstreamStagingError(
+    '无编号上游条目暂不支持自动推导网盘文件名与自动转存，请下载后通过安全解包台手动绑定解包。',
+    'UNNUMBERED_ENTRY_NOT_STAGEABLE',
+    400
+  );
 }
 
 export function normalizeExpectedRemoteFilename(filename: string): string {
@@ -628,63 +626,6 @@ function mapDeliveryRow(row: DeliveryRow): UpstreamDeliveryCacheView {
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
-}
-
-export function refreshUpstreamStagingBatchStatusInTx(db: DatabaseSync, batchId: string, now: string): void {
-  const batch = db
-    .prepare('SELECT status FROM upstream_staging_batches WHERE id=?')
-    .get(batchId) as { status: UpstreamBatchStatus } | undefined;
-  if (!batch || batch.status === 'cancelled') return;
-
-  const counts = db
-    .prepare(
-      `SELECT
-         SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
-         SUM(CASE WHEN status = 'claimed' THEN 1 ELSE 0 END) AS claimed_count,
-         SUM(CASE WHEN status = 'staged' THEN 1 ELSE 0 END) AS staged_count,
-         SUM(CASE WHEN status IN ('downloaded','unpacking','unpacked') THEN 1 ELSE 0 END) AS local_progress_count,
-         SUM(CASE WHEN status = 'ingested' THEN 1 ELSE 0 END) AS ingested_count,
-         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
-         SUM(CASE WHEN status <> 'cancelled' THEN 1 ELSE 0 END) AS non_cancelled_count
-       FROM upstream_staging_tasks
-       WHERE batch_id=?`
-    )
-    .get(batchId) as {
-    pending_count: number | null;
-    claimed_count: number | null;
-    staged_count: number | null;
-    local_progress_count: number | null;
-    ingested_count: number | null;
-    failed_count: number | null;
-    non_cancelled_count: number | null;
-  };
-
-  const pending = Number(counts.pending_count ?? 0);
-  const claimed = Number(counts.claimed_count ?? 0);
-  const staged = Number(counts.staged_count ?? 0);
-  const localProgress = Number(counts.local_progress_count ?? 0);
-  const ingested = Number(counts.ingested_count ?? 0);
-  const failed = Number(counts.failed_count ?? 0);
-  const nonCancelled = Number(counts.non_cancelled_count ?? 0);
-
-  let nextStatus: UpstreamBatchStatus = batch.status;
-  if (nonCancelled === 0) {
-    nextStatus = 'cancelled';
-  } else if (ingested === nonCancelled) {
-    nextStatus = 'completed';
-  } else if (pending === 0 && claimed === 0 && failed === 0 && staged === 0 && localProgress > 0) {
-    nextStatus = 'downloaded';
-  } else if (pending === 0 && claimed === 0 && failed === 0 && staged + localProgress + ingested === nonCancelled) {
-    nextStatus = 'staged';
-  } else if (claimed > 0 || staged > 0 || localProgress > 0 || ingested > 0) {
-    nextStatus = 'staging';
-  } else {
-    nextStatus = 'open';
-  }
-
-  if (nextStatus !== batch.status) {
-    db.prepare('UPDATE upstream_staging_batches SET status=?, updated_at=? WHERE id=?').run(nextStatus, now, batchId);
-  }
 }
 
 export class UpstreamStagingService {
@@ -872,6 +813,143 @@ export class UpstreamStagingService {
     refreshUpstreamStagingBatchStatusInTx(this.db, batchId, now);
   }
 
+  /**
+   * R78-07a: Detects pre-staging tasks whose upstream target is no longer valid/needed:
+   *  (a) missing or inactive entry / subscription / creator,
+   *  (b) entry marked ignored (metadata_json.ignoredAt),
+   *  (c) entry lacks a valid stageable numeric source_order (legacy unnumbered task), or
+   *  (d) entry is already authoritatively fulfilled in archive_catalog_source_works.
+   */
+  private findStaleTaskReasonsInTx(
+    taskIds: readonly number[],
+    options: { includeOccupiedUnpack?: boolean } = {}
+  ): Map<number, string> {
+    const reasons = new Map<number, string>();
+    const uniqueTaskIds = [...new Set(taskIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
+    if (uniqueTaskIds.length === 0) return reasons;
+
+    const canCheckFulfillment =
+      tableExists(this.db, 'archive_catalog_collections') &&
+      tableExists(this.db, 'archive_catalog_source_works') &&
+      tableExists(this.db, 'archive_catalog_local_fulfillments');
+    const fulfilledStmt = canCheckFulfillment
+      ? this.db.prepare(
+          `SELECT 1
+           FROM archive_catalog_collections col
+           JOIN archive_catalog_source_works sw ON sw.collection_id = col.id
+           WHERE col.source = ?
+             AND col.source_collection_id = ?
+             AND sw.source_work_id = ?
+             AND sw.is_active = 1
+             AND ${fulfillmentValidSql('sw')}
+           LIMIT 1`
+        )
+      : null;
+
+    for (const chunk of chunkArray(uniqueTaskIds, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT t.id AS task_id,
+                  t.source AS task_source,
+                  t.source_collection_id AS task_source_collection_id,
+                  e.id AS found_entry_id,
+                  e.is_active AS entry_active,
+                  e.entry_key AS entry_key,
+                  e.source_order AS entry_source_order,
+                  e.metadata_json AS entry_metadata_json,
+                  s.id AS found_sub_id,
+                  s.is_active AS sub_active,
+                  s.source AS sub_source,
+                  s.source_collection_id AS sub_source_collection_id,
+                  c.id AS found_creator_id,
+                  c.is_active AS creator_active
+           FROM upstream_staging_tasks t
+           LEFT JOIN upstream_catalog_entries e ON e.id = t.entry_id
+           LEFT JOIN upstream_subscriptions s ON s.id = t.subscription_id
+           LEFT JOIN archive_catalog_creators c ON c.id = t.creator_id
+           WHERE t.id IN (${ph})`
+        )
+        .all(...chunk) as Array<{
+        task_id: number;
+        task_source: string;
+        task_source_collection_id: string;
+        found_entry_id: number | null;
+        entry_active: number | null;
+        entry_key: string | null;
+        entry_source_order: number | null;
+        entry_metadata_json: string | null;
+        found_sub_id: number | null;
+        sub_active: number | null;
+        sub_source: string | null;
+        sub_source_collection_id: string | null;
+        found_creator_id: number | null;
+        creator_active: number | null;
+      }>;
+
+      const occupiedUnpackByEntry = options.includeOccupiedUnpack
+        ? loadOccupiedUnpackJobsByEntryId(this.db, {
+            entryIds: rows
+              .map((r) => (r.found_entry_id == null ? null : Number(r.found_entry_id)))
+              .filter((id): id is number => id !== null)
+          })
+        : null;
+
+      for (const row of rows) {
+        const taskId = Number(row.task_id);
+        if (
+          row.found_entry_id == null ||
+          Number(row.entry_active) !== 1 ||
+          row.found_sub_id == null ||
+          Number(row.sub_active) !== 1 ||
+          row.found_creator_id == null ||
+          Number(row.creator_active) !== 1
+        ) {
+          reasons.set(taskId, 'STALE_ENTRY_INACTIVE: 订阅、博主或上游快照条目已失效，自动取消待转存任务');
+          continue;
+        }
+
+        let hasIgnoredAt = false;
+        if (row.entry_metadata_json) {
+          try {
+            const parsed = JSON.parse(row.entry_metadata_json) as { ignoredAt?: unknown };
+            hasIgnoredAt = typeof parsed?.ignoredAt === 'string' && parsed.ignoredAt.trim().length > 0;
+          } catch {
+            hasIgnoredAt = false;
+          }
+        }
+        if (hasIgnoredAt) {
+          reasons.set(taskId, 'STALE_ENTRY_IGNORED: 上游条目已标记忽略，自动取消待转存任务');
+          continue;
+        }
+
+        if (!hasValidStageableSourceOrder(row.entry_source_order == null ? null : Number(row.entry_source_order))) {
+          reasons.set(taskId, 'STALE_UNNUMBERED_ENTRY: 无编号条目不支持自动转存匹配，自动取消待转存任务');
+          continue;
+        }
+
+        if (fulfilledStmt && row.entry_key) {
+          const checkSource = (row.sub_source ?? row.task_source).trim().toLowerCase();
+          const checkCollectionId = row.sub_source_collection_id ?? row.task_source_collection_id;
+          const isFulfilled = Boolean(fulfilledStmt.get(checkSource, checkCollectionId, row.entry_key));
+          if (isFulfilled) {
+            reasons.set(taskId, 'STALE_ENTRY_FULFILLED: 条目已有权威本地满足记录，自动取消待转存任务');
+            continue;
+          }
+        }
+
+        if (occupiedUnpackByEntry?.has(Number(row.found_entry_id))) {
+          reasons.set(
+            taskId,
+            'STALE_ENTRY_LOCAL_UNPACK_OCCUPIED: 条目已存在进行中、待入库或待人工复核的本地解包任务，自动取消重复待转存任务'
+          );
+        }
+      }
+    }
+
+    return reasons;
+  }
+
   getBridgeSummary() {
     if (!tableExists(this.db, 'upstream_staging_batches')) {
       return { activeBatches: [], bySource: [], byCreator: [], totals: { pending: 0, claimed: 0, staged: 0, failed: 0 } };
@@ -977,7 +1055,8 @@ export class UpstreamStagingService {
     const volumeGuard = this.evaluateVolumeGuardState();
     const now = new Date().toISOString();
 
-    return runInWriteTransaction(this.db, 'upstream_staging_bridge_claim', () => {
+    let anyStaleCancelled = false;
+    const claimResult = runInWriteTransaction(this.db, 'upstream_staging_bridge_claim', () => {
       const filters: string[] = ["t.status = 'pending'", "b.status IN ('open', 'staging')"];
       const params: Array<string | number> = [];
       if (input.batchId) {
@@ -1008,152 +1087,200 @@ export class UpstreamStagingService {
       params.push(...effectiveSources);
       filters.push(`NOT (${volumeGuard.creatorVolumeBlockedSql})`);
 
-      const seed = this.db
-        .prepare(
-          `SELECT t.batch_id, t.subscription_id
-           FROM upstream_staging_tasks t
-           JOIN upstream_staging_batches b ON b.id = t.batch_id
-           WHERE ${filters.join(' AND ')}
-           ORDER BY b.created_at ASC, t.id ASC
-           LIMIT 1`
-        )
-        .get(...params) as { batch_id: string; subscription_id: number } | undefined;
+      const selectSeedStmt = this.db.prepare(
+        `SELECT t.batch_id, t.subscription_id
+         FROM upstream_staging_tasks t
+         JOIN upstream_staging_batches b ON b.id = t.batch_id
+         WHERE ${filters.join(' AND ')}
+         ORDER BY b.created_at ASC, t.id ASC
+         LIMIT 1`
+      );
+      const selectPendingTasksStmt = this.db.prepare(
+        `SELECT t.id, t.entry_id, t.source_order, t.expected_remote_filename,
+                t.cloud_target_relative_dir, t.attempt_count,
+                e.entry_key, e.clean_title, e.declared_bytes
+         FROM upstream_staging_tasks t
+         LEFT JOIN upstream_catalog_entries e ON e.id = t.entry_id
+         WHERE t.batch_id = ?
+           AND t.subscription_id = ?
+           AND t.status = 'pending'
+           AND NOT (${volumeGuard.creatorVolumeBlockedSql})
+         ORDER BY COALESCE(t.source_order, 2147483647) ASC, t.id ASC
+         LIMIT ?`
+      );
+      const cancelStaleTaskStmt = this.db.prepare(
+        `UPDATE upstream_staging_tasks
+         SET status = 'cancelled',
+             claimed_by = NULL,
+             claimed_at = NULL,
+             intent_token = NULL,
+             intent_at = NULL,
+             completed_at = COALESCE(completed_at, ?),
+             last_error = ?,
+             updated_at = ?
+         WHERE id = ? AND status = 'pending'`
+      );
 
-      if (!seed) return null;
+      // R78-07a: Loop forward inside the write tx so stale pending tasks are auto-cancelled
+      // and NEVER cause head-of-line blocking for subsequent healthy batches/subscriptions.
+      while (true) {
+        const seed = selectSeedStmt.get(...params) as { batch_id: string; subscription_id: number } | undefined;
+        if (!seed) return null;
 
-      const taskRows = this.db
-        .prepare(
-          `SELECT t.id, t.entry_id, t.source_order, t.expected_remote_filename,
-                  t.cloud_target_relative_dir, t.attempt_count,
-                  e.entry_key, e.clean_title, e.declared_bytes
-           FROM upstream_staging_tasks t
-           JOIN upstream_catalog_entries e ON e.id = t.entry_id
-           WHERE t.batch_id = ?
-             AND t.subscription_id = ?
-             AND t.status = 'pending'
-             AND NOT (${volumeGuard.creatorVolumeBlockedSql})
-           ORDER BY COALESCE(t.source_order, 2147483647) ASC, t.id ASC
-           LIMIT ?`
-        )
-        .all(seed.batch_id, seed.subscription_id, input.limit) as Array<{
-        id: number;
-        entry_id: number;
-        source_order: number | null;
-        expected_remote_filename: string;
-        cloud_target_relative_dir: string;
-        attempt_count: number;
-        entry_key: string;
-        clean_title: string;
-        declared_bytes: number | null;
-      }>;
+        const taskRows = selectPendingTasksStmt.all(seed.batch_id, seed.subscription_id, input.limit) as Array<{
+          id: number;
+          entry_id: number;
+          source_order: number | null;
+          expected_remote_filename: string;
+          cloud_target_relative_dir: string;
+          attempt_count: number;
+          entry_key: string | null;
+          clean_title: string | null;
+          declared_bytes: number | null;
+        }>;
 
-      if (taskRows.length === 0) return null;
+        if (taskRows.length === 0) return null;
 
-      const taskIds = taskRows.map((row) => row.id);
-      for (const chunk of chunkArray(taskIds, SQLITE_IN_CHUNK_SIZE)) {
-        const ph = chunk.map(() => '?').join(',');
+        const staleReasons = this.findStaleTaskReasonsInTx(
+          taskRows.map((row) => Number(row.id)),
+          { includeOccupiedUnpack: true }
+        );
+        const healthyRows: typeof taskRows = [];
+        let cancelledInIteration = 0;
+
+        for (const row of taskRows) {
+          const reason = staleReasons.get(Number(row.id));
+          if (reason) {
+            const res = cancelStaleTaskStmt.run(now, reason, now, row.id);
+            if (Number(res.changes ?? 0) > 0) {
+              cancelledInIteration += 1;
+              anyStaleCancelled = true;
+            }
+          } else {
+            healthyRows.push(row);
+          }
+        }
+
+        if (healthyRows.length === 0) {
+          this.refreshBatchStatusInTx(seed.batch_id, now);
+          if (cancelledInIteration === 0) {
+            return null;
+          }
+          continue;
+        }
+
+        const taskIds = healthyRows.map((row) => row.id);
+        for (const chunk of chunkArray(taskIds, SQLITE_IN_CHUNK_SIZE)) {
+          const ph = chunk.map(() => '?').join(',');
+          this.db
+            .prepare(
+              `UPDATE upstream_staging_tasks
+               SET status = 'claimed',
+                   claimed_by = ?,
+                   claimed_at = ?,
+                   attempt_count = attempt_count + 1,
+                   intent_token = NULL,
+                   intent_at = NULL,
+                   last_error = NULL,
+                   updated_at = ?
+               WHERE id IN (${ph})`
+            )
+            .run(input.workerId, now, now, ...chunk);
+        }
+
         this.db
           .prepare(
-            `UPDATE upstream_staging_tasks
-             SET status = 'claimed',
-                 claimed_by = ?,
-                 claimed_at = ?,
-                 attempt_count = attempt_count + 1,
-                 intent_token = NULL,
-                 intent_at = NULL,
-                 last_error = NULL,
+            `UPDATE upstream_staging_batches
+             SET status = CASE WHEN status = 'open' THEN 'staging' ELSE status END,
                  updated_at = ?
-             WHERE id IN (${ph})`
+             WHERE id = ?`
           )
-          .run(input.workerId, now, now, ...chunk);
+          .run(now, seed.batch_id);
+        if (cancelledInIteration > 0) {
+          this.refreshBatchStatusInTx(seed.batch_id, now);
+        }
+
+        const batchRow = this.db
+          .prepare(
+            `SELECT id, cloud_root_path, topology_mode, local_unpack_inbox_root, status
+             FROM upstream_staging_batches
+             WHERE id = ?`
+          )
+          .get(seed.batch_id) as {
+          id: string;
+          cloud_root_path: string;
+          topology_mode: UpstreamTopologyMode;
+          local_unpack_inbox_root: string;
+          status: UpstreamBatchStatus;
+        };
+
+        const subRow = this.db
+          .prepare(
+            `SELECT s.id, s.creator_id, c.canonical_name AS creator_name, s.source,
+                    s.source_collection_id, s.wp_post_id, s.collection_title
+             FROM upstream_subscriptions s
+             JOIN archive_catalog_creators c ON c.id = s.creator_id
+             WHERE s.id = ?`
+          )
+          .get(seed.subscription_id) as {
+          id: number;
+          creator_id: number;
+          creator_name: string;
+          source: string;
+          source_collection_id: string;
+          wp_post_id: number;
+          collection_title: string;
+        };
+
+        const deliveryRow = this.db
+          .prepare('SELECT * FROM upstream_collection_deliveries WHERE subscription_id = ?')
+          .get(seed.subscription_id) as DeliveryRow | undefined;
+
+        const activeDomain = this.resolveActiveDomainForSource(subRow.source);
+        const sourceAdapter = getUpstreamAdapter(subRow.source);
+        const collectionUrl = sourceAdapter
+          ? sourceAdapter.buildCollectionUrl(activeDomain, subRow.source_collection_id)
+          : buildMirrorPostUrl(activeDomain, subRow.source_collection_id);
+
+        return {
+          batch: {
+            id: batchRow.id,
+            cloudRootPath: batchRow.cloud_root_path,
+            topologyMode: batchRow.topology_mode,
+            localUnpackInboxRoot: batchRow.local_unpack_inbox_root,
+            status: batchRow.status
+          },
+          subscription: {
+            id: subRow.id,
+            creatorId: subRow.creator_id,
+            creatorName: subRow.creator_name,
+            source: subRow.source,
+            sourceCollectionId: subRow.source_collection_id,
+            wpPostId: subRow.wp_post_id,
+            collectionTitle: subRow.collection_title,
+            collectionUrl
+          },
+          siteProfile: getUpstreamSiteProfile(subRow.source),
+          cachedDelivery: deliveryRow ? mapDeliveryRow(deliveryRow) : null,
+          cloudTargetRelativeDir: healthyRows[0]!.cloud_target_relative_dir,
+          items: healthyRows.map((row) => ({
+            taskId: Number(row.id),
+            entryId: Number(row.entry_id),
+            entryKey: row.entry_key ?? '',
+            sourceOrder: row.source_order == null ? null : Number(row.source_order),
+            expectedRemoteFilename: row.expected_remote_filename,
+            title: row.clean_title ?? row.expected_remote_filename,
+            declaredBytes: row.declared_bytes == null ? null : Number(row.declared_bytes),
+            attemptCount: Number(row.attempt_count) + 1
+          }))
+        };
       }
-
-      this.db
-        .prepare(
-          `UPDATE upstream_staging_batches
-           SET status = CASE WHEN status = 'open' THEN 'staging' ELSE status END,
-               updated_at = ?
-           WHERE id = ?`
-        )
-        .run(now, seed.batch_id);
-
-      const batchRow = this.db
-        .prepare(
-          `SELECT id, cloud_root_path, topology_mode, local_unpack_inbox_root, status
-           FROM upstream_staging_batches
-           WHERE id = ?`
-        )
-        .get(seed.batch_id) as {
-        id: string;
-        cloud_root_path: string;
-        topology_mode: UpstreamTopologyMode;
-        local_unpack_inbox_root: string;
-        status: UpstreamBatchStatus;
-      };
-
-      const subRow = this.db
-        .prepare(
-          `SELECT s.id, s.creator_id, c.canonical_name AS creator_name, s.source,
-                  s.source_collection_id, s.wp_post_id, s.collection_title
-           FROM upstream_subscriptions s
-           JOIN archive_catalog_creators c ON c.id = s.creator_id
-           WHERE s.id = ?`
-        )
-        .get(seed.subscription_id) as {
-        id: number;
-        creator_id: number;
-        creator_name: string;
-        source: string;
-        source_collection_id: string;
-        wp_post_id: number;
-        collection_title: string;
-      };
-
-      const deliveryRow = this.db
-        .prepare('SELECT * FROM upstream_collection_deliveries WHERE subscription_id = ?')
-        .get(seed.subscription_id) as DeliveryRow | undefined;
-
-      const activeDomain = this.resolveActiveDomainForSource(subRow.source);
-      const sourceAdapter = getUpstreamAdapter(subRow.source);
-      const collectionUrl = sourceAdapter
-        ? sourceAdapter.buildCollectionUrl(activeDomain, subRow.source_collection_id)
-        : buildMirrorPostUrl(activeDomain, subRow.source_collection_id);
-
-      invalidateUpstreamRadarCache();
-
-      return {
-        batch: {
-          id: batchRow.id,
-          cloudRootPath: batchRow.cloud_root_path,
-          topologyMode: batchRow.topology_mode,
-          localUnpackInboxRoot: batchRow.local_unpack_inbox_root,
-          status: batchRow.status
-        },
-        subscription: {
-          id: subRow.id,
-          creatorId: subRow.creator_id,
-          creatorName: subRow.creator_name,
-          source: subRow.source,
-          sourceCollectionId: subRow.source_collection_id,
-          wpPostId: subRow.wp_post_id,
-          collectionTitle: subRow.collection_title,
-          collectionUrl
-        },
-        siteProfile: getUpstreamSiteProfile(subRow.source),
-        cachedDelivery: deliveryRow ? mapDeliveryRow(deliveryRow) : null,
-        cloudTargetRelativeDir: taskRows[0]!.cloud_target_relative_dir,
-        items: taskRows.map((row) => ({
-          taskId: Number(row.id),
-          entryId: Number(row.entry_id),
-          entryKey: row.entry_key,
-          sourceOrder: row.source_order == null ? null : Number(row.source_order),
-          expectedRemoteFilename: row.expected_remote_filename,
-          title: row.clean_title,
-          declaredBytes: row.declared_bytes == null ? null : Number(row.declared_bytes),
-          attemptCount: Number(row.attempt_count) + 1
-        }))
-      };
     });
+
+    if (claimResult !== null || anyStaleCancelled) {
+      invalidateUpstreamRadarCache();
+    }
+    return claimResult;
   }
 
   upsertDeliveryCacheFromBridge(subscriptionId: number, rawInput: unknown): UpstreamDeliveryCacheView {
@@ -1791,6 +1918,7 @@ export class UpstreamStagingService {
 
     // Resolve and validate eligible net-missing entries strictly outside the write transaction.
     let skippedIneligibleCount = 0;
+    let skippedUnnumberedCount = 0;
     const peerMatchesByCandidateEntryId = new Map<number, UpstreamPeerEntryMatch[]>();
     let resolvedEntryIds: number[] = [...new Set(input.entryIds ?? [])];
     if (resolvedEntryIds.length > 0) {
@@ -1799,13 +1927,14 @@ export class UpstreamStagingService {
         subscription_id: number;
         creator_id: number;
         source: string;
+        source_order: number | null;
         metadata_json: string | null;
       }> = [];
       for (const chunk of chunkArray(resolvedEntryIds, SQLITE_IN_CHUNK_SIZE)) {
         const ph = chunk.map(() => '?').join(',');
         const rows = this.db
           .prepare(
-            `SELECT e.id AS entry_id, e.subscription_id, s.creator_id, s.source, e.metadata_json
+            `SELECT e.id AS entry_id, e.subscription_id, s.creator_id, s.source, e.source_order, e.metadata_json
              FROM upstream_catalog_entries e
              JOIN upstream_subscriptions s ON s.id = e.subscription_id
              JOIN archive_catalog_creators c ON c.id = s.creator_id
@@ -1816,6 +1945,7 @@ export class UpstreamStagingService {
           subscription_id: number;
           creator_id: number;
           source: string;
+          source_order: number | null;
           metadata_json: string | null;
         }>;
         lookupRows.push(...rows);
@@ -1836,24 +1966,19 @@ export class UpstreamStagingService {
         }
       }
 
+      // §9.2: Batch reconcile all distinct subscriptions in ONE call instead of N per-subscription queries.
       const radar = new UpstreamRadarService(this.db);
-      const distinctSubscriptions = new Map<number, { subscriptionId: number; creatorId: number; source: string }>();
-      for (const row of lookupRows) {
-        const subId = Number(row.subscription_id);
-        if (!distinctSubscriptions.has(subId)) {
-          distinctSubscriptions.set(subId, {
-            subscriptionId: subId,
-            creatorId: Number(row.creator_id),
-            source: row.source.toLowerCase()
-          });
-        }
-      }
+      const distinctSubIds = [...new Set(lookupRows.map((row) => Number(row.subscription_id)))];
+      const recBySubId = radar.getSubscriptionsReconciliationBatch(distinctSubIds, {
+        includePeerMatches: true
+      });
 
       // Live reconciliation re-check: exclude ignored or already fulfilled/owned entries,
       // while preserving explicit single-entry override for placeholder entries still in netMissing.
       const eligibleNetMissingIds = new Set<number>();
-      for (const { subscriptionId, creatorId, source } of distinctSubscriptions.values()) {
-        const rec = radar.getCreatorReconciliation(creatorId, source, { subscriptionId });
+      for (const subId of distinctSubIds) {
+        const rec = recBySubId.get(subId);
+        if (!rec) continue;
         for (const item of rec.buckets.netMissing) {
           eligibleNetMissingIds.add(item.entryId);
           if (item.peerMatches && item.peerMatches.length > 0) {
@@ -1870,7 +1995,10 @@ export class UpstreamStagingService {
       const validatedIds: number[] = [];
       for (const entryId of resolvedEntryIds) {
         const row = lookupById.get(entryId);
-        if (!row) continue;
+        if (!row) {
+          skippedIneligibleCount += 1;
+          continue;
+        }
         let hasIgnoredAt = false;
         if (row.metadata_json) {
           try {
@@ -1881,35 +2009,71 @@ export class UpstreamStagingService {
           }
         }
         if (hasIgnoredAt || !eligibleNetMissingIds.has(entryId)) {
+          skippedIneligibleCount += 1;
+          continue;
+        }
+        // R78-06: Exclude unnumbered entries from automated staging.
+        const orderVal = row.source_order == null ? null : Number(row.source_order);
+        if (!hasValidStageableSourceOrder(orderVal)) {
+          skippedUnnumberedCount += 1;
           continue;
         }
         validatedIds.push(entryId);
       }
 
-      skippedIneligibleCount = resolvedEntryIds.length - validatedIds.length;
       resolvedEntryIds = validatedIds;
     } else if (input.subscriptionIds && input.subscriptionIds.length > 0) {
       const radar = new UpstreamRadarService(this.db);
-      const subRows = this.db
-        .prepare(
-          `SELECT id, creator_id, source FROM upstream_subscriptions WHERE id IN (${input.subscriptionIds.map(() => '?').join(',')}) AND is_active = 1`
-        )
-        .all(...input.subscriptionIds) as Array<{ id: number; creator_id: number; source: string }>;
+      const uniqueInputSubIds = [...new Set(input.subscriptionIds)];
+      const subRows: Array<{ id: number; creator_id: number; source: string }> = [];
+      for (const chunk of chunkArray(uniqueInputSubIds, SQLITE_IN_CHUNK_SIZE)) {
+        const ph = chunk.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(
+            `SELECT s.id, s.creator_id, s.source
+             FROM upstream_subscriptions s
+             JOIN archive_catalog_creators c ON c.id = s.creator_id
+             WHERE s.id IN (${ph}) AND s.is_active = 1 AND c.is_active = 1`
+          )
+          .all(...chunk) as Array<{ id: number; creator_id: number; source: string }>;
+        subRows.push(...rows);
+      }
       const subById = new Map<number, (typeof subRows)[number]>();
       for (const sub of subRows) {
         subById.set(Number(sub.id), sub);
       }
-      const orderedSubs = [...new Set(input.subscriptionIds)]
+      const orderedSubs = uniqueInputSubIds
         .map((id) => subById.get(id))
         .filter((sub): sub is (typeof subRows)[number] => sub !== undefined);
       for (const sub of orderedSubs) {
         this.assertSourceSupportsAutomatedStaging(sub.source);
       }
+      if (input.source) {
+        const expectedSource = input.source.toLowerCase();
+        if (orderedSubs.some((sub) => sub.source.toLowerCase() !== expectedSource)) {
+          throw new UpstreamStagingError(`所选订阅与指定上游来源 ${expectedSource} 不一致。`, 'SOURCE_MISMATCH', 400);
+        }
+      }
+
+      // §9.2: Single batch reconciliation across all selected subscriptions.
+      const recBySubId =
+        orderedSubs.length > 0
+          ? radar.getSubscriptionsReconciliationBatch(
+              orderedSubs.map((sub) => Number(sub.id)),
+              { includePeerMatches: true }
+            )
+          : new Map();
       const collected: number[] = [];
       for (const sub of orderedSubs) {
-        const rec = radar.getCreatorReconciliation(sub.creator_id, sub.source, { subscriptionId: sub.id });
+        const rec = recBySubId.get(Number(sub.id));
+        if (!rec) continue;
         for (const item of rec.buckets.netMissing) {
-          if (!item.stagingStatus && !item.isUpstreamPlaceholder) {
+          if (item.isUpstreamPlaceholder) continue;
+          if (!hasValidStageableSourceOrder(item.sourceOrder)) {
+            skippedUnnumberedCount += 1;
+            continue;
+          }
+          if (!item.stagingStatus && !item.unpackStatus) {
             collected.push(item.entryId);
             if (item.peerMatches && item.peerMatches.length > 0) {
               peerMatchesByCandidateEntryId.set(item.entryId, item.peerMatches);
@@ -1921,6 +2085,13 @@ export class UpstreamStagingService {
     }
 
     if (resolvedEntryIds.length === 0) {
+      if (skippedUnnumberedCount > 0 && skippedIneligibleCount === 0) {
+        throw new UpstreamStagingError(
+          '所选无编号条目暂不支持自动转存匹配，没有可加入暂存批次的带编号净缺失条目；请下载后通过安全解包台手动绑定解包。',
+          'NO_ELIGIBLE_ENTRIES',
+          400
+        );
+      }
       throw new UpstreamStagingError('所选范围内没有可加入暂存批次的新增净缺失条目。', 'NO_ELIGIBLE_ENTRIES', 400);
     }
 
@@ -1977,9 +2148,10 @@ export class UpstreamStagingService {
         }
       }
 
-      // Guard inside write tx against concurrent ignore right before entering tx
+      // Guard inside write tx against concurrent ignore or source_order clearing right before entering tx
       const nonIgnoredCandidates: CandidateEntry[] = [];
       let txSkippedIneligibleCount = skippedIneligibleCount;
+      let txSkippedUnnumberedCount = skippedUnnumberedCount;
       for (const row of candidateEntries) {
         let hasIgnoredAt = false;
         if (row.metadata_json) {
@@ -1992,21 +2164,39 @@ export class UpstreamStagingService {
         }
         if (hasIgnoredAt) {
           txSkippedIneligibleCount += 1;
-        } else {
-          nonIgnoredCandidates.push(row);
+          continue;
         }
+        const orderVal = row.source_order == null ? null : Number(row.source_order);
+        if (!hasValidStageableSourceOrder(orderVal)) {
+          txSkippedUnnumberedCount += 1;
+          continue;
+        }
+        nonIgnoredCandidates.push(row);
       }
       if (nonIgnoredCandidates.length === 0) {
+        if (txSkippedUnnumberedCount > 0 && txSkippedIneligibleCount === 0) {
+          throw new UpstreamStagingError(
+            '所选无编号条目暂不支持自动转存匹配，没有可加入暂存批次的带编号净缺失条目；请下载后通过安全解包台手动绑定解包。',
+            'NO_ELIGIBLE_ENTRIES',
+            400
+          );
+        }
         throw new UpstreamStagingError('所选范围内没有可加入暂存批次的新增净缺失条目。', 'NO_ELIGIBLE_ENTRIES', 400);
       }
 
-      // Check existing occupying staging tasks for these entries via the shared occupancy helper
-      // (aligned with radar reconciliation, pending-feed & computePipelineSummary).
-      const occupiedByEntry = loadOccupiedStagingTasksByEntryId(this.db, {
-        entryIds: nonIgnoredCandidates.map((c) => c.entry_id)
+      // R78-08: Check BOTH existing occupying staging tasks AND local unpack jobs for these entries
+      // via the shared occupancy helpers (aligned with radar reconciliation, pending-feed & computePipelineSummary).
+      const candidateEntryIds = nonIgnoredCandidates.map((c) => c.entry_id);
+      const occupiedStagingByEntry = loadOccupiedStagingTasksByEntryId(this.db, {
+        entryIds: candidateEntryIds
+      });
+      const occupiedUnpackByEntry = loadOccupiedUnpackJobsByEntryId(this.db, {
+        entryIds: candidateEntryIds
       });
 
-      const nonOccupiedCandidates = nonIgnoredCandidates.filter((c) => !occupiedByEntry.has(c.entry_id));
+      const nonOccupiedCandidates = nonIgnoredCandidates.filter(
+        (c) => !occupiedStagingByEntry.has(c.entry_id) && !occupiedUnpackByEntry.has(c.entry_id)
+      );
       const skippedActiveCount = nonIgnoredCandidates.length - nonOccupiedCandidates.length;
 
       // Resolve target batch & existing batch tasks FIRST so same-batch filename collision screening
@@ -2065,11 +2255,16 @@ export class UpstreamStagingService {
         }
       }
 
-      // 1) Filter entries whose cross-site peer is ALREADY in-flight in DB before computing same-request filename groups
+      // 1) Filter entries whose cross-site peer is ALREADY in-flight in DB (staging OR local unpack)
+      //    before computing same-request filename groups
       //    (a skipped DB-peer entry should never cause an unrelated entry in the same request to collide with it).
       const dbPeerSkippedEntries: SkippedPeerInFlightEntry[] = [];
       let afterDbPeerFilter = nonOccupiedCandidates;
       const occupiedPeerByEntry = new Map<number, { taskId: number; entryId: number; batchId: string; status: string }>();
+      const occupiedPeerUnpackByEntry = new Map<
+        number,
+        { jobId: number; entryId: number; status: OccupiedUnpackJobStatus }
+      >();
       if (!input.allowPeerDuplicate && peerMatchesByCandidateEntryId.size > 0 && nonOccupiedCandidates.length > 0) {
         const allPeerIds = new Set<number>();
         for (const cand of nonOccupiedCandidates) {
@@ -2078,8 +2273,12 @@ export class UpstreamStagingService {
           }
         }
         if (allPeerIds.size > 0) {
-          for (const [k, v] of loadOccupiedStagingTasksByEntryId(this.db, { entryIds: [...allPeerIds] }).entries()) {
+          const peerIdList = [...allPeerIds];
+          for (const [k, v] of loadOccupiedStagingTasksByEntryId(this.db, { entryIds: peerIdList }).entries()) {
             occupiedPeerByEntry.set(k, v);
+          }
+          for (const [k, v] of loadOccupiedUnpackJobsByEntryId(this.db, { entryIds: peerIdList }).entries()) {
+            occupiedPeerUnpackByEntry.set(k, { jobId: v.jobId, entryId: v.entryId, status: v.status });
           }
         }
         const keptAfterDbPeer: CandidateEntry[] = [];
@@ -2091,15 +2290,17 @@ export class UpstreamStagingService {
           }
           const activeDbPeers = peerList
             .map((pm) => {
-              const live = occupiedPeerByEntry.get(pm.entryId);
-              if (!live) return null;
+              const liveStaging = occupiedPeerByEntry.get(pm.entryId);
+              const liveUnpack = occupiedPeerUnpackByEntry.get(pm.entryId);
+              if (!liveStaging && !liveUnpack) return null;
               return {
                 source: pm.source,
                 subscriptionId: pm.subscriptionId,
                 entryId: pm.entryId,
                 sourceOrderLabel: pm.sourceOrderLabel,
-                stagingStatus: live.status,
-                stagingBatchId: live.batchId
+                stagingStatus: liveStaging?.status ?? null,
+                stagingBatchId: liveStaging?.batchId ?? null,
+                ...(liveUnpack ? { unpackJobId: liveUnpack.jobId, unpackStatus: liveUnpack.status } : {})
               };
             })
             .filter((item): item is NonNullable<typeof item> => item !== null);
@@ -2246,7 +2447,7 @@ export class UpstreamStagingService {
           ...new Set(skippedPeerInFlightEntries.flatMap((item) => item.peerMatches.map((m) => m.source)))
         ].join(' / ');
         throw new UpstreamStagingError(
-          `所选条目均已在其他上游源（${peerSources}）的活跃暂存批次中，已自动防重跳过；若确需重复排批，可选择「仍强制加入批次」。`,
+          `所选条目均已在其他上游源（${peerSources}）的活跃暂存批次或本地解包队列中，已自动防重跳过；若确需重复排批，可选择「仍强制加入批次」。`,
           'PEER_SOURCE_ALREADY_IN_FLIGHT',
           409,
           {
@@ -2257,8 +2458,12 @@ export class UpstreamStagingService {
       }
 
       if (!existingBatch && toInsert.length === 0) {
+        const hasStagingOccupancy = nonIgnoredCandidates.some((c) => occupiedStagingByEntry.has(c.entry_id));
+        const hasUnpackOccupancy = nonIgnoredCandidates.some((c) => occupiedUnpackByEntry.has(c.entry_id));
         throw new UpstreamStagingError(
-          '所选条目均已在活跃暂存批次中，未创建空批次。',
+          !hasStagingOccupancy && hasUnpackOccupancy
+            ? '所选条目均已在本地解包或待入库队列中，未创建空批次。'
+            : '所选条目均已在活跃暂存批次中，未创建空批次。',
           'NO_ELIGIBLE_ENTRIES',
           400
         );
@@ -2307,6 +2512,7 @@ export class UpstreamStagingService {
         createdCount: toInsert.length,
         skippedActiveCount,
         skippedIneligibleCount: txSkippedIneligibleCount,
+        skippedUnnumberedCount: txSkippedUnnumberedCount,
         skippedAmbiguousTargetCount: skippedAmbiguousTargets.length,
         skippedAmbiguousTargets,
         skippedPeerInFlightCount: skippedPeerInFlightEntries.length,
@@ -2322,6 +2528,7 @@ export class UpstreamStagingService {
       createdCount: txResult.createdCount,
       skippedActiveCount: txResult.skippedActiveCount,
       skippedIneligibleCount: txResult.skippedIneligibleCount,
+      skippedUnnumberedCount: txResult.skippedUnnumberedCount,
       skippedAmbiguousTargetCount: txResult.skippedAmbiguousTargetCount,
       skippedAmbiguousTargets: txResult.skippedAmbiguousTargets,
       skippedPeerInFlightCount: txResult.skippedPeerInFlightCount,
@@ -2369,17 +2576,6 @@ export class UpstreamStagingService {
       const skippedUnpackedTaskIds: number[] = [];
       const skippedIngestedTaskIds: number[] = [];
       const skippedNeedsReviewTaskIds: number[] = [];
-      const hasUnpackJobsTable = tableExists(this.db, 'upstream_unpack_jobs');
-      const checkUnpackNeedsReviewStmt = hasUnpackJobsTable
-        ? this.db.prepare(
-            `SELECT 1 FROM upstream_unpack_jobs j
-             WHERE j.staging_task_id = ?
-               AND j.status = 'failed'
-               AND j.error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW'
-               AND j.id = (SELECT MAX(j2.id) FROM upstream_unpack_jobs j2 WHERE j2.staging_task_id = ?)
-             LIMIT 1`
-          )
-        : null;
 
       const cancelNotStagedStmt = this.db.prepare(
         `UPDATE upstream_staging_tasks
@@ -2426,7 +2622,7 @@ export class UpstreamStagingService {
         }
         // E02 + M-05: Never cancel tasks linked to an unresolved UNPACK_PUBLISH_NEEDS_REVIEW unpack job
         // or wipe their claimed_by/intent_token/staged_at transfer audit evidence.
-        if (row.status === 'failed' && Boolean(checkUnpackNeedsReviewStmt?.get(taskId, taskId))) {
+        if (row.status === 'failed' && hasUnresolvedPublishNeedsReviewForStagingTask(this.db, taskId)) {
           skippedNeedsReviewTaskIds.push(taskId);
           continue;
         }
@@ -2517,8 +2713,8 @@ export class UpstreamStagingService {
         staged_at: string | null;
       };
 
-      const statusFilterSql = includeFailed ? "status IN ('failed', 'claimed')" : "status = 'claimed'";
-      const batchFilterSql = input.batchId ? ' AND batch_id = ?' : '';
+      const statusFilterSql = includeFailed ? "t.status IN ('failed', 'claimed')" : "t.status = 'claimed'";
+      const batchFilterSql = input.batchId ? ' AND t.batch_id = ?' : '';
       const batchFilterParams = input.batchId ? [input.batchId] : [];
 
       const rows: RetryCandidateRow[] = [];
@@ -2528,10 +2724,14 @@ export class UpstreamStagingService {
           const ph = chunk.map(() => '?').join(',');
           const chunkRows = this.db
             .prepare(
-              `SELECT id, batch_id, entry_id, status, claimed_by, claimed_at, intent_token, intent_at, staged_at
-               FROM upstream_staging_tasks
-               WHERE id IN (${ph}) AND ${statusFilterSql}${batchFilterSql}
-               ORDER BY id ASC`
+              `SELECT t.id, t.batch_id, t.entry_id, t.status, t.claimed_by, t.claimed_at,
+                      t.intent_token, t.intent_at, t.staged_at
+               FROM upstream_staging_tasks t
+               JOIN upstream_staging_batches b ON b.id = t.batch_id
+               WHERE t.id IN (${ph})
+                 AND b.status NOT IN ('cancelled', 'completed')
+                 AND ${statusFilterSql}${batchFilterSql}
+               ORDER BY t.id ASC`
             )
             .all(...chunk, ...batchFilterParams) as RetryCandidateRow[];
           rows.push(...chunkRows);
@@ -2540,10 +2740,14 @@ export class UpstreamStagingService {
       } else {
         const batchRows = this.db
           .prepare(
-            `SELECT id, batch_id, entry_id, status, claimed_by, claimed_at, intent_token, intent_at, staged_at
-             FROM upstream_staging_tasks
-             WHERE batch_id = ? AND ${statusFilterSql}
-             ORDER BY id ASC`
+            `SELECT t.id, t.batch_id, t.entry_id, t.status, t.claimed_by, t.claimed_at,
+                    t.intent_token, t.intent_at, t.staged_at
+             FROM upstream_staging_tasks t
+             JOIN upstream_staging_batches b ON b.id = t.batch_id
+             WHERE t.batch_id = ?
+               AND b.status NOT IN ('cancelled', 'completed')
+               AND ${statusFilterSql}
+             ORDER BY t.id ASC`
           )
           .all(input.batchId!) as RetryCandidateRow[];
         rows.push(...batchRows);
@@ -2556,17 +2760,21 @@ export class UpstreamStagingService {
       const skippedUnresolvedIntentTaskIds: number[] = [];
       const skippedConflictTaskIds: number[] = [];
       const skippedPostStagingTaskIds: number[] = [];
-      const hasUnpackJobsTable = tableExists(this.db, 'upstream_unpack_jobs');
-      const checkUnpackNeedsReviewStmt = hasUnpackJobsTable
-        ? this.db.prepare(
-            `SELECT 1 FROM upstream_unpack_jobs j
-             WHERE j.staging_task_id = ?
-               AND j.status = 'failed'
-               AND j.error_code = 'UNPACK_PUBLISH_NEEDS_REVIEW'
-               AND j.id = (SELECT MAX(j2.id) FROM upstream_unpack_jobs j2 WHERE j2.staging_task_id = ?)
-             LIMIT 1`
-          )
-        : null;
+      const cancelledStaleTaskIds: number[] = [];
+      const reopenedBatchIds = new Set<string>();
+      const staleCancelledBatchIds = new Set<string>();
+
+      // R78-07a + R78-08: Precompute staleness and local unpack occupancy inside tx.
+      const staleReasons = this.findStaleTaskReasonsInTx(rows.map((r) => Number(r.id)));
+      const occupiedUnpackByEntry = loadOccupiedUnpackJobsByEntryId(this.db, {
+        entryIds: rows.map((r) => Number(r.entry_id))
+      });
+      const conflictActiveTaskStmt = this.db.prepare(
+        `SELECT id FROM upstream_staging_tasks
+         WHERE entry_id = ? AND id <> ?
+           AND status IN ('pending','claimed','staged','downloaded','unpacking','unpacked')
+         LIMIT 1`
+      );
 
       const retryCleanFailedStmt = this.db.prepare(
         `UPDATE upstream_staging_tasks
@@ -2580,10 +2788,16 @@ export class UpstreamStagingService {
              last_error = NULL, updated_at = ?
          WHERE id = ?`
       );
+      const cancelStaleCleanTaskStmt = this.db.prepare(
+        `UPDATE upstream_staging_tasks
+         SET status = 'cancelled', claimed_by = NULL, claimed_at = NULL, intent_token = NULL, intent_at = NULL,
+             completed_at = COALESCE(completed_at, ?), last_error = ?, updated_at = ?
+         WHERE id = ?`
+      );
 
       for (const row of rows) {
         const taskId = Number(row.id);
-        // Never blindly reset or wipe tasks with unresolved external save-intent evidence
+        // M-05: Never blindly reset, wipe, or auto-cancel tasks with unresolved external save-intent evidence
         // (even under explicit releaseStuckClaims: external action may already have succeeded in cloud).
         if (hasUnresolvedSaveIntent(row)) {
           skippedUnresolvedIntentTaskIds.push(taskId);
@@ -2595,9 +2809,23 @@ export class UpstreamStagingService {
             skippedClaimedTaskIds.push(taskId);
             continue;
           }
+          const staleReason = staleReasons.get(taskId);
+          if (staleReason) {
+            cancelStaleCleanTaskStmt.run(now, staleReason, now, taskId);
+            staleCancelledBatchIds.add(row.batch_id);
+            touchedBatchIds.add(row.batch_id);
+            cancelledStaleTaskIds.push(taskId);
+            continue;
+          }
+          const conflicting = conflictActiveTaskStmt.get(row.entry_id, taskId) as { id: number } | undefined;
+          if (conflicting || occupiedUnpackByEntry.has(Number(row.entry_id))) {
+            skippedConflictTaskIds.push(taskId);
+            continue;
+          }
           // Release truly expired claim with NO save intent; attempt_count remains monotonic so
           // stale receipts from the prior leaseholder are rejected with LEASE_MISMATCH / ATTEMPT_MISMATCH.
           releaseExpiredClaimStmt.run(now, taskId);
+          reopenedBatchIds.add(row.batch_id);
           touchedBatchIds.add(row.batch_id);
           retriedTaskIds.push(taskId);
           releasedStuckClaimCount += 1;
@@ -2605,42 +2833,50 @@ export class UpstreamStagingService {
         }
 
         if (row.status === 'failed' && includeFailed) {
-          // G03: Never reset already-staged tasks (staged_at IS NOT NULL) or tasks linked to an
-          // unresolved UNPACK_PUBLISH_NEEDS_REVIEW unpack job back to 'pending' (preserving last_error).
+          // G03 + M-05: Never reset or auto-cancel already-staged tasks (staged_at IS NOT NULL) or tasks linked to an
+          // unresolved UNPACK_PUBLISH_NEEDS_REVIEW unpack job (preserving last_error & external audit evidence).
           const alreadyStaged = typeof row.staged_at === 'string' && row.staged_at.trim().length > 0;
-          const hasNeedsReviewUnpack = Boolean(checkUnpackNeedsReviewStmt?.get(taskId, taskId));
+          const hasNeedsReviewUnpack = hasUnresolvedPublishNeedsReviewForStagingTask(this.db, taskId);
           if (alreadyStaged || hasNeedsReviewUnpack) {
             skippedPostStagingTaskIds.push(taskId);
             continue;
           }
-          const conflicting = this.db
-            .prepare(
-              `SELECT id FROM upstream_staging_tasks
-               WHERE entry_id = ? AND id <> ?
-                 AND status IN ('pending','claimed','staged','downloaded','unpacking','unpacked')
-               LIMIT 1`
-            )
-            .get(row.entry_id, taskId) as { id: number } | undefined;
-          if (conflicting) {
+          const staleReason = staleReasons.get(taskId);
+          if (staleReason) {
+            cancelStaleCleanTaskStmt.run(now, staleReason, now, taskId);
+            staleCancelledBatchIds.add(row.batch_id);
+            touchedBatchIds.add(row.batch_id);
+            cancelledStaleTaskIds.push(taskId);
+            continue;
+          }
+          const conflicting = conflictActiveTaskStmt.get(row.entry_id, taskId) as { id: number } | undefined;
+          if (conflicting || occupiedUnpackByEntry.has(Number(row.entry_id))) {
             skippedConflictTaskIds.push(taskId);
             continue;
           }
           retryCleanFailedStmt.run(now, taskId);
+          reopenedBatchIds.add(row.batch_id);
           touchedBatchIds.add(row.batch_id);
           retriedTaskIds.push(taskId);
           retriedFailedCount += 1;
         }
       }
 
-      for (const batchId of touchedBatchIds) {
+      // Only transition non-terminal 'staged' batches back to 'open' when tasks were genuinely retried to 'pending';
+      // terminal 'completed' and 'cancelled' batches are NEVER reopened.
+      for (const batchId of reopenedBatchIds) {
         this.db
           .prepare(
             `UPDATE upstream_staging_batches
-             SET status = CASE WHEN status IN ('cancelled','staged','completed') THEN 'open' ELSE status END,
+             SET status = CASE WHEN status = 'staged' THEN 'open' ELSE status END,
                  updated_at = ?
              WHERE id = ?`
           )
           .run(now, batchId);
+        this.refreshBatchStatusInTx(batchId, now);
+      }
+      for (const batchId of staleCancelledBatchIds) {
+        if (reopenedBatchIds.has(batchId)) continue;
         this.refreshBatchStatusInTx(batchId, now);
       }
 
@@ -2658,6 +2894,7 @@ export class UpstreamStagingService {
         skippedUnresolvedIntentTaskIds,
         skippedConflictTaskIds,
         skippedPostStagingTaskIds,
+        cancelledStaleTaskIds,
         skippedTaskIds
       };
     });
@@ -2675,6 +2912,12 @@ export class UpstreamStagingService {
         ? {
             skippedPostStagingCount: txSummary.skippedPostStagingTaskIds.length,
             skippedPostStagingTaskIds: txSummary.skippedPostStagingTaskIds
+          }
+        : {}),
+      ...(txSummary.cancelledStaleTaskIds.length > 0
+        ? {
+            cancelledStaleCount: txSummary.cancelledStaleTaskIds.length,
+            cancelledStaleTaskIds: txSummary.cancelledStaleTaskIds
           }
         : {}),
       skippedClaimedTaskIds: txSummary.skippedClaimedTaskIds,

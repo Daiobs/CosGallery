@@ -2208,18 +2208,32 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
         unpackedReadyCount: 2
       });
 
-      // Cancelling the batch immediately returns all scheduled owned entries back to Tab 1!
+      // Cancelling the batch returns scheduled staging-only entries back to Tab 1, while eUnpacked still has an
+      // active 'unpacked' job in waitingRoot (Tab 3) so R78-08 prevents double-counting it in Tab 1 + Tab 3!
       db.prepare(`UPDATE upstream_staging_batches SET status = 'cancelled', updated_at = ? WHERE id = 'batch-p2-active'`).run(now);
       db.prepare(`UPDATE upstream_staging_tasks SET status = 'cancelled', updated_at = ? WHERE batch_id = 'batch-p2-active'`).run(now);
       invalidateUpstreamRadarCache();
 
       const afterCancel = service.getSummary();
       expect(afterCancel.pipeline).toEqual({
-        unscheduledOwnedNetMissing: 4,
+        unscheduledOwnedNetMissing: 3,
         stagingInFlightCount: 0,
         stagingFailedCount: 0,
         recycleFailedCount: 1,
         unpackedReadyCount: 2
+      });
+
+      // Once eUnpacked's unpack job is also cancelled/dismissed, all 4 owned entries return to Tab 1.
+      db.prepare(`UPDATE upstream_unpack_jobs SET status = 'cancelled', updated_at = ? WHERE entry_id = ?`).run(now, eUnpacked);
+      invalidateUpstreamRadarCache();
+
+      const afterUnpackCancel = service.getSummary();
+      expect(afterUnpackCancel.pipeline).toEqual({
+        unscheduledOwnedNetMissing: 4,
+        stagingInFlightCount: 0,
+        stagingFailedCount: 0,
+        recycleFailedCount: 1,
+        unpackedReadyCount: 1
       });
 
       // Minimal DB compatibility: gracefully works even when 000040 staging/unpack tables do not exist

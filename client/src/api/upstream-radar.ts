@@ -186,6 +186,8 @@ export interface UpstreamPeerEntryMatch {
   cleanTitle: string;
   stagingStatus: string | null;
   stagingBatchId: string | null;
+  unpackJobId?: number | null;
+  unpackStatus?: string | null;
 }
 
 export interface ReconciledUpstreamEntry {
@@ -242,6 +244,8 @@ export interface UpstreamPendingFeedEntry {
   isHistorical: boolean;
   stagingStatus: string | null;
   stagingBatchId: string | null;
+  unpackJobId?: number | null;
+  unpackStatus?: string | null;
   isUpstreamPlaceholder: boolean;
   orderCollision?: boolean;
   peerMatches?: UpstreamPeerEntryMatch[];
@@ -515,14 +519,18 @@ export async function deleteUpstreamSubscription(subscriptionId: number): Promis
 }
 
 export async function batchDeleteUpstreamSubscriptions(
-  subscriptionIds: number[]
+  subscriptionIds: number[],
+  options?: { source?: string }
 ): Promise<{ deletedCount: number; cleanedEmptyCollectionCount: number }> {
   return requestJson<{ deletedCount: number; cleanedEmptyCollectionCount: number }>(
     '/api/admin/upstream-radar/subscriptions/batch-delete',
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ subscriptionIds })
+      body: JSON.stringify({
+        subscriptionIds,
+        ...(options?.source ? { source: options.source } : {})
+      })
     }
   );
 }
@@ -741,9 +749,13 @@ export interface RetryUpstreamStagingTasksResult {
   skippedClaimedCount?: number;
   skippedUnresolvedIntentCount?: number;
   skippedConflictCount?: number;
+  skippedPostStagingCount?: number;
+  cancelledStaleCount?: number;
   skippedClaimedTaskIds?: number[];
   skippedUnresolvedIntentTaskIds?: number[];
   skippedConflictTaskIds?: number[];
+  skippedPostStagingTaskIds?: number[];
+  cancelledStaleTaskIds?: number[];
   skippedTaskIds?: number[];
   batchIds?: string[];
 }
@@ -961,6 +973,8 @@ export interface SkippedPeerInFlightEntry {
     sourceOrderLabel: string | null;
     stagingStatus: string | null;
     stagingBatchId: string | null;
+    unpackJobId?: number | null;
+    unpackStatus?: string | null;
   }>;
 }
 
@@ -978,6 +992,7 @@ export async function createOrAppendUpstreamStagingBatch(payload: {
   createdCount: number;
   skippedActiveCount: number;
   skippedIneligibleCount?: number;
+  skippedUnnumberedCount?: number;
   skippedAmbiguousTargetCount?: number;
   skippedAmbiguousTargets?: SkippedAmbiguousStagingTarget[];
   skippedPeerInFlightCount?: number;

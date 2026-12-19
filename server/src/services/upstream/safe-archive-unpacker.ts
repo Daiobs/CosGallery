@@ -60,6 +60,13 @@ import {
 import { UpstreamPasswordVault } from './upstream-password-vault.js';
 import { invalidateUpstreamRadarCache } from './upstream-radar-service.js';
 import {
+  extractBoundedStagingArchiveOrder,
+  findManualUnpackBlockingStagingTask,
+  hasValidStageableSourceOrder,
+  loadOccupiedUnpackJobsByEntryId,
+  matchBoundedStagingArchiveFilename
+} from './upstream-staging-occupancy.js';
+import {
   buildStagingBatchFilenameKey,
   parseSourcePrefixedCreatorDir,
   refreshUpstreamStagingBatchStatusInTx,
@@ -2155,17 +2162,20 @@ export class SafeArchiveUnpacker {
     // while superseded historical rows without publishIntent never permanently poison newer runs.
     const existingJobsByPath = new Map<string, { id: number; status: UpstreamUnpackJobStatus; errorCode: string | null }>();
     const seenLatestByStagingTaskId = new Set<number>();
+    const seenLatestByEntryId = new Set<number>();
     const needsReviewPaths = new Set<string>();
     const needsReviewStagingTaskIds = new Set<number>();
+    const needsReviewEntryIds = new Set<number>();
     if (tableExists(this.db, 'upstream_unpack_jobs')) {
       const jobs = this.db
-        .prepare('SELECT id, source_archive_path, status, error_code, staging_task_id FROM upstream_unpack_jobs ORDER BY id DESC')
+        .prepare('SELECT id, source_archive_path, status, error_code, staging_task_id, entry_id FROM upstream_unpack_jobs ORDER BY id DESC')
         .all() as Array<{
         id: number;
         source_archive_path: string;
         status: UpstreamUnpackJobStatus;
         error_code: string | null;
         staging_task_id: number | null;
+        entry_id: number | null;
       }>;
       for (const job of jobs) {
         const key = this.foldPath(job.source_archive_path);
@@ -2178,16 +2188,27 @@ export class SafeArchiveUnpacker {
         if (isLatestForTask) {
           seenLatestByStagingTaskId.add(taskId);
         }
+        const rowEntryId = job.entry_id === null ? null : Number(job.entry_id);
+        const isLatestForEntry = rowEntryId !== null && !seenLatestByEntryId.has(rowEntryId);
+        if (isLatestForEntry) {
+          seenLatestByEntryId.add(rowEntryId);
+        }
         if (job.status === 'failed' && job.error_code === 'UNPACK_PUBLISH_NEEDS_REVIEW') {
-          const hasUnconvergedIntent =
-            (!isLatestForPath || (taskId !== null && !isLatestForTask))
-              ? Boolean(readUpstreamUnpackRuntimeProof(this.db, Number(job.id))?.publishIntent)
-              : false;
+          const needsIntentCheck =
+            !isLatestForPath ||
+            (taskId !== null && !isLatestForTask) ||
+            (rowEntryId !== null && !isLatestForEntry);
+          const hasUnconvergedIntent = needsIntentCheck
+            ? Boolean(readUpstreamUnpackRuntimeProof(this.db, Number(job.id))?.publishIntent)
+            : false;
           if (isLatestForPath || hasUnconvergedIntent) {
             needsReviewPaths.add(key);
           }
           if (taskId !== null && (isLatestForTask || hasUnconvergedIntent)) {
             needsReviewStagingTaskIds.add(taskId);
+          }
+          if (rowEntryId !== null && (isLatestForEntry || hasUnconvergedIntent)) {
+            needsReviewEntryIds.add(rowEntryId);
           }
         }
       }
@@ -2209,6 +2230,7 @@ export class SafeArchiveUnpacker {
       clean_title: string;
     };
     const taskLookup = new Map<string, TaskMatchRow[]>();
+    const orderTaskLookup = new Map<string, TaskMatchRow[]>();
     const knownBatchIds = new Set<string>();
     if (tableExists(this.db, 'upstream_staging_batches') && tableExists(this.db, 'upstream_staging_tasks')) {
       const batches = this.db.prepare('SELECT id FROM upstream_staging_batches').all() as Array<{ id: string }>;
@@ -2230,120 +2252,100 @@ export class SafeArchiveUnpacker {
         const bucket = taskLookup.get(key) ?? [];
         bucket.push(t);
         taskLookup.set(key, bucket);
+
+        const numericOrder = t.source_order == null ? null : Number(t.source_order);
+        if (hasValidStageableSourceOrder(numericOrder)) {
+          const orderKey = `${t.batch_id}::${t.source.trim().toLowerCase()}::${Number(t.creator_id)}::${numericOrder}`;
+          const orderBucket = orderTaskLookup.get(orderKey) ?? [];
+          orderBucket.push(t);
+          orderTaskLookup.set(orderKey, orderBucket);
+        }
       }
     }
+
+    const resolveMatchingBatchTasks = (
+      batchId: string,
+      source: string,
+      creatorId: number,
+      filename: string
+    ): TaskMatchRow[] => {
+      const exactKey = buildStagingBatchFilenameKey(batchId, source, creatorId, filename);
+      const exactMatches = taskLookup.get(exactKey) ?? [];
+      const fallbackOrder = extractBoundedStagingArchiveOrder(source, filename);
+      const orderMatches =
+        fallbackOrder !== null
+          ? (orderTaskLookup.get(`${batchId}::${source.trim().toLowerCase()}::${creatorId}::${fallbackOrder}`) ?? []).filter(
+              (task) =>
+                hasValidStageableSourceOrder(task.source_order == null ? null : Number(task.source_order)) &&
+                matchBoundedStagingArchiveFilename(task.source, Number(task.source_order), filename)
+            )
+          : [];
+      if (orderMatches.length === 0) return exactMatches;
+      if (exactMatches.length === 0) return orderMatches;
+      const mergedById = new Map<number, TaskMatchRow>();
+      for (const t of exactMatches) mergedById.set(Number(t.id), t);
+      for (const t of orderMatches) mergedById.set(Number(t.id), t);
+      return [...mergedById.values()].sort((a, b) => Number(a.id) - Number(b.id));
+    };
 
     const stagingItems: ScannedStagingArchiveItem[] = [];
     const manualItems: ScannedManualArchiveItem[] = [];
     const ignoredItems: ScannedIgnoredItem[] = [];
 
-    const classifyFile = async (
+    const probeArchiveFile = async (
       fullPath: string,
       relativePath: string,
-      filename: string,
-      batchContext?: { batchId: string; source: string; creatorDirName: string; creator?: { id: number; canonicalName: string } },
-      manualHint?: { source: string; creatorDirName: string; creator?: { id: number; canonicalName: string } }
-    ) => {
+      filename: string
+    ): Promise<{ stat: fsSync.Stats; magic: DetectedArchiveMagicFormat } | null> => {
       if (isTemporaryDownloadFilename(filename)) {
         ignoredItems.push({ relativePath, reason: 'temporary_download' });
-        return;
+        return null;
       }
-      let stat: Awaited<ReturnType<typeof fs.lstat>>;
+      let stat: fsSync.Stats;
       try {
         stat = await fs.lstat(fullPath);
       } catch {
         ignoredItems.push({ relativePath, reason: 'unreadable' });
-        return;
+        return null;
       }
       if (stat.isSymbolicLink()) {
         ignoredItems.push({ relativePath, reason: 'symlink' });
-        return;
+        return null;
       }
-      if (!stat.isFile()) return;
+      if (!stat.isFile()) return null;
       let magic: DetectedArchiveMagicFormat | null = null;
       try {
         magic = await detectArchiveMagicFile(fullPath);
       } catch {
         ignoredItems.push({ relativePath, reason: 'unreadable' });
-        return;
+        return null;
       }
       if (!magic) {
         ignoredItems.push({ relativePath, reason: 'non_archive' });
-        return;
+        return null;
       }
+      return { stat, magic };
+    };
+
+    const classifyFile = async (
+      fullPath: string,
+      relativePath: string,
+      filename: string,
+      manualHint?: { source: string; creatorDirName: string; creator?: { id: number; canonicalName: string } }
+    ) => {
+      const probed = await probeArchiveFile(fullPath, relativePath, filename);
+      if (!probed) return;
+      const { stat, magic } = probed;
 
       const foldedFullPath = this.foldPath(fullPath);
       const existingJob = existingJobsByPath.get(foldedFullPath) ?? null;
       const alreadyProcessed = Boolean(existingJob && (existingJob.status === 'unpacked' || existingJob.status === 'ingested'));
-
-      let ambiguousMatch: TaskMatchRow[] | null = null;
-      let matchedTaskHasNeedsReview = false;
-      if (batchContext?.creator) {
-        const key = buildStagingBatchFilenameKey(
-          batchContext.batchId,
-          batchContext.source,
-          batchContext.creator.id,
-          filename
-        );
-        const matchedTasks = taskLookup.get(key) ?? [];
-        matchedTaskHasNeedsReview = matchedTasks.some((t) => needsReviewStagingTaskIds.has(Number(t.id)));
-        if (needsReviewPaths.has(foldedFullPath) || matchedTaskHasNeedsReview) {
-          ignoredItems.push({ relativePath, reason: 'publish_needs_review' });
-          return;
-        }
-        if (matchedTasks.length > 1) {
-          ambiguousMatch = matchedTasks;
-        } else if (matchedTasks.length === 1 && matchedTasks[0]!.status !== 'failed') {
-          const matchedTask = matchedTasks[0]!;
-          stagingItems.push({
-            kind: 'staging',
-            archivePath: fullPath,
-            relativePath,
-            archiveName: filename,
-            size: stat.size,
-            mtimeMs: Math.trunc(stat.mtimeMs),
-            magicFormat: magic,
-            batchId: batchContext.batchId,
-            source: matchedTask.source,
-            creatorDirName: batchContext.creatorDirName,
-            creatorId: matchedTask.creator_id,
-            creatorName: matchedTask.creator_name,
-            stagingTaskId: Number(matchedTask.id),
-            subscriptionId: Number(matchedTask.subscription_id),
-            entryId: Number(matchedTask.entry_id),
-            sourceOrder: matchedTask.source_order == null ? null : Number(matchedTask.source_order),
-            entryTitle: matchedTask.clean_title,
-            stagingStatus: matchedTask.status,
-            alreadyProcessed,
-            existingJobId: existingJob?.id ?? null,
-            existingJobStatus: existingJob?.status ?? null
-          });
-          return;
-        }
-      }
 
       if (needsReviewPaths.has(foldedFullPath)) {
         ignoredItems.push({ relativePath, reason: 'publish_needs_review' });
         return;
       }
 
-      const hint = batchContext ?? manualHint;
-      const ambiguousMetadata = ambiguousMatch
-        ? {
-            ambiguousTarget: true as const,
-            ambiguousBatchId: batchContext!.batchId,
-            ambiguousTaskIds: ambiguousMatch.map((t) => Number(t.id)),
-            ambiguousEntryIds: [...new Set(ambiguousMatch.map((t) => Number(t.entry_id)))],
-            ambiguousTasks: ambiguousMatch.map((t) => ({
-              taskId: Number(t.id),
-              entryId: Number(t.entry_id),
-              sourceOrder: t.source_order == null ? null : Number(t.source_order),
-              entryTitle: t.clean_title,
-              stagingStatus: t.status
-            })),
-            ambiguousReason: `批次 ${batchContext!.batchId} 中存在 ${ambiguousMatch.length} 条非取消暂存任务（${ambiguousMatch.map((t) => `#${Number(t.id)}`).join('、')}）共用目标文件名「${filename}」，已禁止自动按批次匹配与核销，请先核实压缩包内容后再手工处理。`
-          }
-        : {};
       manualItems.push({
         kind: 'manual',
         archivePath: fullPath,
@@ -2352,15 +2354,157 @@ export class SafeArchiveUnpacker {
         size: stat.size,
         mtimeMs: Math.trunc(stat.mtimeMs),
         magicFormat: magic,
-        inferredSource: hint?.source ?? null,
-        inferredCreatorDirName: hint?.creatorDirName ?? null,
-        inferredCreatorId: hint?.creator?.id ?? null,
-        inferredCreatorName: hint?.creator?.canonicalName ?? null,
+        inferredSource: manualHint?.source ?? null,
+        inferredCreatorDirName: manualHint?.creatorDirName ?? null,
+        inferredCreatorId: manualHint?.creator?.id ?? null,
+        inferredCreatorName: manualHint?.creator?.canonicalName ?? null,
         alreadyProcessed,
         existingJobId: existingJob?.id ?? null,
-        existingJobStatus: existingJob?.status ?? null,
-        ...ambiguousMetadata
+        existingJobStatus: existingJob?.status ?? null
       });
+    };
+
+    const classifyBatchCreatorFiles = async (
+      files: Array<{ fullPath: string; relativePath: string; filename: string }>,
+      batchContext: { batchId: string; source: string; creatorDirName: string; creator?: { id: number; canonicalName: string } }
+    ) => {
+      type ProbedBatchFile = {
+        fullPath: string;
+        relativePath: string;
+        filename: string;
+        stat: fsSync.Stats;
+        magic: DetectedArchiveMagicFormat;
+        foldedFullPath: string;
+        matchedTasks: TaskMatchRow[];
+      };
+
+      const probedFiles: ProbedBatchFile[] = [];
+      const filesByTaskId = new Map<number, ProbedBatchFile[]>();
+
+      // Phase 1: Probe all valid archives in this batch creator dir and map every taskId -> matching files
+      // (both exact filename and bounded symmetric fallback) so multi-file collisions fail CLOSED.
+      for (const file of files) {
+        const probed = await probeArchiveFile(file.fullPath, file.relativePath, file.filename);
+        if (!probed) continue;
+        const foldedFullPath = this.foldPath(file.fullPath);
+        const matchedTasks = batchContext.creator
+          ? resolveMatchingBatchTasks(batchContext.batchId, batchContext.source, batchContext.creator.id, file.filename)
+          : [];
+        const item: ProbedBatchFile = {
+          ...file,
+          stat: probed.stat,
+          magic: probed.magic,
+          foldedFullPath,
+          matchedTasks
+        };
+        probedFiles.push(item);
+        for (const task of matchedTasks) {
+          const taskId = Number(task.id);
+          const list = filesByTaskId.get(taskId) ?? [];
+          list.push(item);
+          filesByTaskId.set(taskId, list);
+        }
+      }
+
+      // Phase 2: Emit staging, needs_review, ambiguous manual, or regular manual items.
+      for (const item of probedFiles) {
+        const existingJob = existingJobsByPath.get(item.foldedFullPath) ?? null;
+        const alreadyProcessed = Boolean(
+          existingJob && (existingJob.status === 'unpacked' || existingJob.status === 'ingested')
+        );
+        const matchedTaskHasNeedsReview = item.matchedTasks.some(
+          (t) => needsReviewStagingTaskIds.has(Number(t.id)) || needsReviewEntryIds.has(Number(t.entry_id))
+        );
+        if (needsReviewPaths.has(item.foldedFullPath) || matchedTaskHasNeedsReview) {
+          ignoredItems.push({ relativePath: item.relativePath, reason: 'publish_needs_review' });
+          continue;
+        }
+
+        const multiTaskCollision = item.matchedTasks.length > 1;
+        const singleTask = item.matchedTasks.length === 1 ? item.matchedTasks[0]! : null;
+        const competingFiles = singleTask ? (filesByTaskId.get(Number(singleTask.id)) ?? []) : [];
+        const multiFileCollision = Boolean(singleTask && competingFiles.length > 1);
+
+        if (multiTaskCollision || multiFileCollision) {
+          const ambiguousTasks = item.matchedTasks;
+          const ambiguousReason = multiTaskCollision
+            ? `批次 ${batchContext.batchId} 中存在 ${ambiguousTasks.length} 条非取消暂存任务（${ambiguousTasks.map((t) => `#${Number(t.id)}`).join('、')}）共用目标文件「${item.filename}」，已禁止自动按批次匹配与核销，请先核实压缩包内容后再手工处理。`
+            : `批次 ${batchContext.batchId} 中暂存任务 #${Number(singleTask!.id)}（期望「${singleTask!.expected_remote_filename}」）在本地目录同时命中 ${competingFiles.length} 个归档文件（${competingFiles.map((f) => f.filename).join('、')}），已禁止自动按批次匹配与核销，请先保留唯一有效文件或改用手工核对。`;
+          manualItems.push({
+            kind: 'manual',
+            archivePath: item.fullPath,
+            relativePath: item.relativePath,
+            archiveName: item.filename,
+            size: item.stat.size,
+            mtimeMs: Math.trunc(item.stat.mtimeMs),
+            magicFormat: item.magic,
+            inferredSource: batchContext.source,
+            inferredCreatorDirName: batchContext.creatorDirName,
+            inferredCreatorId: batchContext.creator?.id ?? null,
+            inferredCreatorName: batchContext.creator?.canonicalName ?? null,
+            alreadyProcessed,
+            existingJobId: existingJob?.id ?? null,
+            existingJobStatus: existingJob?.status ?? null,
+            ambiguousTarget: true,
+            ambiguousBatchId: batchContext.batchId,
+            ambiguousTaskIds: ambiguousTasks.map((t) => Number(t.id)),
+            ambiguousEntryIds: [...new Set(ambiguousTasks.map((t) => Number(t.entry_id)))],
+            ambiguousTasks: ambiguousTasks.map((t) => ({
+              taskId: Number(t.id),
+              entryId: Number(t.entry_id),
+              sourceOrder: t.source_order == null ? null : Number(t.source_order),
+              entryTitle: t.clean_title,
+              stagingStatus: t.status
+            })),
+            ambiguousReason
+          });
+          continue;
+        }
+
+        if (singleTask && singleTask.status !== 'failed') {
+          stagingItems.push({
+            kind: 'staging',
+            archivePath: item.fullPath,
+            relativePath: item.relativePath,
+            archiveName: item.filename,
+            size: item.stat.size,
+            mtimeMs: Math.trunc(item.stat.mtimeMs),
+            magicFormat: item.magic,
+            batchId: batchContext.batchId,
+            source: singleTask.source,
+            creatorDirName: batchContext.creatorDirName,
+            creatorId: singleTask.creator_id,
+            creatorName: singleTask.creator_name,
+            stagingTaskId: Number(singleTask.id),
+            subscriptionId: Number(singleTask.subscription_id),
+            entryId: Number(singleTask.entry_id),
+            sourceOrder: singleTask.source_order == null ? null : Number(singleTask.source_order),
+            entryTitle: singleTask.clean_title,
+            stagingStatus: singleTask.status,
+            alreadyProcessed,
+            existingJobId: existingJob?.id ?? null,
+            existingJobStatus: existingJob?.status ?? null
+          });
+          continue;
+        }
+
+        manualItems.push({
+          kind: 'manual',
+          archivePath: item.fullPath,
+          relativePath: item.relativePath,
+          archiveName: item.filename,
+          size: item.stat.size,
+          mtimeMs: Math.trunc(item.stat.mtimeMs),
+          magicFormat: item.magic,
+          inferredSource: batchContext.source,
+          inferredCreatorDirName: batchContext.creatorDirName,
+          inferredCreatorId: batchContext.creator?.id ?? null,
+          inferredCreatorName: batchContext.creator?.canonicalName ?? null,
+          alreadyProcessed,
+          existingJobId: existingJob?.id ?? null,
+          existingJobStatus: existingJob?.status ?? null
+        });
+      }
     };
 
     const topEntries = (await fs.readdir(canonicalRoot, { withFileTypes: true })).sort((a, b) =>
@@ -2395,12 +2539,13 @@ export class SafeArchiveUnpacker {
         }
         if (childStat.isFile()) {
           const parsedTop = parseSourcePrefixedCreatorDir(top.name, registeredSources);
-          const creator = parsedTop ? creatorLookup.get(normalizeCreatorIdentity(parsedTop.creatorName)) : creatorLookup.get(normalizeCreatorIdentity(top.name));
+          const creator = parsedTop
+            ? creatorLookup.get(normalizeCreatorIdentity(parsedTop.creatorName))
+            : creatorLookup.get(normalizeCreatorIdentity(top.name));
           await classifyFile(
             childPath,
             childRel,
             child.name,
-            undefined,
             parsedTop
               ? { source: parsedTop.source, creatorDirName: parsedTop.creatorName, creator }
               : creator
@@ -2419,29 +2564,40 @@ export class SafeArchiveUnpacker {
         const grandChildren = (await fs.readdir(childPath, { withFileTypes: true })).sort((a, b) =>
           a.name.localeCompare(b.name, 'zh-Hans-CN')
         );
-        for (const leaf of grandChildren) {
-          const leafPath = path.join(childPath, leaf.name);
-          const leafRel = `${childRel}/${leaf.name}`;
-          const leafStat = await fs.lstat(leafPath).catch(() => null);
-          if (!leafStat || leafStat.isSymbolicLink()) {
-            if (leafStat?.isSymbolicLink()) ignoredItems.push({ relativePath: leafRel, reason: 'symlink' });
-            continue;
-          }
-          if (!leafStat.isFile()) continue;
 
-          if (!isManualDir && parsedCreatorDir && knownBatchIds.has(top.name)) {
-            await classifyFile(leafPath, leafRel, leaf.name, {
-              batchId: top.name,
-              source: parsedCreatorDir.source,
-              creatorDirName: parsedCreatorDir.creatorName,
-              creator
-            });
-          } else {
+        if (!isManualDir && parsedCreatorDir && knownBatchIds.has(top.name)) {
+          const batchLeafFiles: Array<{ fullPath: string; relativePath: string; filename: string }> = [];
+          for (const leaf of grandChildren) {
+            const leafPath = path.join(childPath, leaf.name);
+            const leafRel = `${childRel}/${leaf.name}`;
+            const leafStat = await fs.lstat(leafPath).catch(() => null);
+            if (!leafStat || leafStat.isSymbolicLink()) {
+              if (leafStat?.isSymbolicLink()) ignoredItems.push({ relativePath: leafRel, reason: 'symlink' });
+              continue;
+            }
+            if (!leafStat.isFile()) continue;
+            batchLeafFiles.push({ fullPath: leafPath, relativePath: leafRel, filename: leaf.name });
+          }
+          await classifyBatchCreatorFiles(batchLeafFiles, {
+            batchId: top.name,
+            source: parsedCreatorDir.source,
+            creatorDirName: parsedCreatorDir.creatorName,
+            creator
+          });
+        } else {
+          for (const leaf of grandChildren) {
+            const leafPath = path.join(childPath, leaf.name);
+            const leafRel = `${childRel}/${leaf.name}`;
+            const leafStat = await fs.lstat(leafPath).catch(() => null);
+            if (!leafStat || leafStat.isSymbolicLink()) {
+              if (leafStat?.isSymbolicLink()) ignoredItems.push({ relativePath: leafRel, reason: 'symlink' });
+              continue;
+            }
+            if (!leafStat.isFile()) continue;
             await classifyFile(
               leafPath,
               leafRel,
               leaf.name,
-              undefined,
               parsedCreatorDir
                 ? { source: parsedCreatorDir.source, creatorDirName: parsedCreatorDir.creatorName, creator }
                 : creator
@@ -2836,7 +2992,7 @@ export class SafeArchiveUnpacker {
       const taskRow = this.db
         .prepare(
           `SELECT t.id, t.batch_id, t.subscription_id, t.entry_id, t.creator_id, t.source, t.source_order,
-                  c.canonical_name AS creator_name, e.clean_title
+                  t.expected_remote_filename, c.canonical_name AS creator_name, e.clean_title
            FROM upstream_staging_tasks t
            JOIN archive_catalog_creators c ON c.id = t.creator_id
            JOIN upstream_catalog_entries e ON e.id = t.entry_id
@@ -2851,6 +3007,7 @@ export class SafeArchiveUnpacker {
             creator_id: number;
             source: string;
             source_order: number | null;
+            expected_remote_filename: string;
             creator_name: string;
             clean_title: string;
           }
@@ -2867,6 +3024,42 @@ export class SafeArchiveUnpacker {
       source = taskRow.source.toLowerCase();
       sourceOrder = taskRow.source_order == null ? null : Number(taskRow.source_order);
       entryTitle = taskRow.clean_title;
+
+      // R78-05 defense-in-depth outside write tx: if this archive matches the task's exact expected filename
+      // OR bounded symmetric fallback order, reject if sibling real archive files in the same directory
+      // also match the same task/order (e.g. both 007.7z and 7.zip coexist, or case-insensitive collisions).
+      const normalizedExpected = taskRow.expected_remote_filename.trim().toLowerCase();
+      const validSourceOrder = hasValidStageableSourceOrder(sourceOrder) ? sourceOrder : null;
+      const archiveMatchesTask =
+        archiveName.trim().toLowerCase() === normalizedExpected ||
+        (validSourceOrder !== null && matchBoundedStagingArchiveFilename(source, validSourceOrder, archiveName));
+      if (archiveMatchesTask) {
+        const parentDir = path.dirname(resolvedArchive);
+        const dirEntries = await fs.readdir(parentDir, { withFileTypes: true }).catch(() => []);
+        const competingNames: string[] = [];
+        for (const dirEntry of dirEntries) {
+          if (isTemporaryDownloadFilename(dirEntry.name)) continue;
+          const candidateName = dirEntry.name;
+          const matchesCandidate =
+            candidateName.trim().toLowerCase() === normalizedExpected ||
+            (validSourceOrder !== null && matchBoundedStagingArchiveFilename(source, validSourceOrder, candidateName));
+          if (!matchesCandidate) continue;
+          const candidatePath = path.join(parentDir, candidateName);
+          const candidateStat = await fs.lstat(candidatePath).catch(() => null);
+          if (!candidateStat || candidateStat.isSymbolicLink() || !candidateStat.isFile()) continue;
+          const candidateMagic = await detectArchiveMagicFile(candidatePath).catch(() => null);
+          if (!candidateMagic) continue;
+          competingNames.push(candidateName);
+        }
+        if (competingNames.length > 1) {
+          competingNames.sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'));
+          throw new SafeArchiveUnpackError(
+            `批次 ${stagingBatchId} 目录中同时存在 ${competingNames.length} 个归档文件（${competingNames.join('、')}）匹配暂存任务 #${stagingTaskId}，已阻断自动批次解包以免误核销，请先保留唯一有效文件或改用手工核对。`,
+            'AMBIGUOUS_STAGING_TARGET',
+            409
+          );
+        }
+      }
     } else {
       const creatorRow = this.db
         .prepare('SELECT id, canonical_name FROM archive_catalog_creators WHERE id = ? AND is_active = 1')
@@ -3017,8 +3210,8 @@ export class SafeArchiveUnpacker {
       if (stagingTaskId !== null) {
         const currentTask = this.db
           .prepare(
-            `SELECT t.status AS task_status, t.batch_id, t.creator_id, t.source, t.expected_remote_filename,
-                    b.status AS batch_status
+            `SELECT t.status AS task_status, t.batch_id, t.creator_id, t.source, t.source_order,
+                    t.expected_remote_filename, b.status AS batch_status
              FROM upstream_staging_tasks t
              JOIN upstream_staging_batches b ON b.id = t.batch_id
              WHERE t.id = ?`
@@ -3029,6 +3222,7 @@ export class SafeArchiveUnpacker {
               batch_id: string;
               creator_id: number;
               source: string;
+              source_order: number | null;
               expected_remote_filename: string;
               batch_status: string;
             }
@@ -3053,18 +3247,20 @@ export class SafeArchiveUnpacker {
             409
           );
         }
-        // §4.3 defense-in-depth: block staging auto-unpack if any sibling non-cancelled task in the same
-        // batch shares the same (source, creator_id, normalized expected_remote_filename) so a direct API
-        // call cannot bypass scanInbox() and auto-fulfill the wrong same-order work.
+        // §4.3 + R78-05 defense-in-depth: block staging auto-unpack if any sibling non-cancelled task in the same
+        // batch shares the same (source, creator_id, normalized expected_remote_filename) OR same (source, source_order)
+        // so a direct API call cannot bypass scanInbox() and auto-fulfill the wrong same-order work.
         const targetFilenameKey = buildStagingBatchFilenameKey(
           currentTask.batch_id,
           currentTask.source,
           Number(currentTask.creator_id),
           currentTask.expected_remote_filename
         );
+        const currentOrder = currentTask.source_order == null ? null : Number(currentTask.source_order);
+        const currentSourceLower = currentTask.source.trim().toLowerCase();
         const siblingRows = this.db
           .prepare(
-            `SELECT id, source, expected_remote_filename
+            `SELECT id, source, source_order, expected_remote_filename
              FROM upstream_staging_tasks
              WHERE batch_id = ?
                AND creator_id = ?
@@ -3075,23 +3271,31 @@ export class SafeArchiveUnpacker {
           .all(currentTask.batch_id, currentTask.creator_id, stagingTaskId) as Array<{
           id: number;
           source: string;
+          source_order: number | null;
           expected_remote_filename: string;
         }>;
         const collidingSiblingIds = siblingRows
-          .filter(
-            (row) =>
+          .filter((row) => {
+            const sameFilename =
               buildStagingBatchFilenameKey(
                 currentTask.batch_id,
                 row.source,
                 Number(currentTask.creator_id),
                 row.expected_remote_filename
-              ) === targetFilenameKey
-          )
+              ) === targetFilenameKey;
+            const rowOrder = row.source_order == null ? null : Number(row.source_order);
+            const sameOrder =
+              row.source.trim().toLowerCase() === currentSourceLower &&
+              hasValidStageableSourceOrder(currentOrder) &&
+              rowOrder !== null &&
+              rowOrder === currentOrder;
+            return sameFilename || sameOrder;
+          })
           .map((row) => Number(row.id));
         if (collidingSiblingIds.length > 0) {
           const allIds = [stagingTaskId, ...collidingSiblingIds].sort((a, b) => a - b);
           throw new SafeArchiveUnpackError(
-            `批次 ${currentTask.batch_id} 中存在多个非取消暂存任务（${allIds.map((id) => `#${id}`).join('、')}）共用同一远端文件名「${currentTask.expected_remote_filename}」，无法自动归属；已阻断自动批次解包以免误核销，请取消歧义任务或改用手工纯本地解包后人工核对。`,
+            `批次 ${currentTask.batch_id} 中存在多个非取消暂存任务（${allIds.map((id) => `#${id}`).join('、')}）共用同一远端文件名或期号「${currentTask.expected_remote_filename}」，无法自动归属；已阻断自动批次解包以免误核销，请取消歧义任务或改用手工纯本地解包后人工核对。`,
             'AMBIGUOUS_STAGING_TARGET',
             409
           );
@@ -3113,6 +3317,33 @@ export class SafeArchiveUnpacker {
         stagingBatchId = currentTask.batch_id;
         if (stagingBatchId) {
           refreshUpstreamStagingBatchStatusInTx(this.db, stagingBatchId, now);
+        }
+      } else if (entryId !== null) {
+        // R78-08 reverse guard (runs strictly AFTER UNPACK_PUBLISH_NEEDS_REVIEW check above):
+        // Block manual unpack bound to entryId if there is an active staging task in a non-cancelled batch,
+        // or a failed task with unresolved external save intent / staged cloud evidence;
+        // ordinary clean converged `failed` staging tasks remain ALLOWED for manual fallback recovery.
+        const blockingStaging = findManualUnpackBlockingStagingTask(this.db, entryId);
+        if (blockingStaging) {
+          const reasonHint =
+            blockingStaging.reason === 'unresolved_save_intent'
+              ? `存在未决云端转存意图（批次 ${blockingStaging.batchId} · 状态 ${blockingStaging.status}）`
+              : blockingStaging.reason === 'already_staged'
+                ? `已存在云端转存完成记录（批次 ${blockingStaging.batchId} · 状态 ${blockingStaging.status}）`
+                : `已存在活跃暂存任务（批次 ${blockingStaging.batchId} · 状态 ${blockingStaging.status}）`;
+          throw new SafeArchiveUnpackError(
+            `该上游条目${reasonHint}，禁止通过手工解包重复绑定核销；请直接在批次队列处理，或先核对并移出该暂存任务。`,
+            'ENTRY_ALREADY_IN_STAGING',
+            409
+          );
+        }
+        const occupiedUnpack = loadOccupiedUnpackJobsByEntryId(this.db, { entryIds: [entryId] }).get(entryId);
+        if (occupiedUnpack) {
+          throw new SafeArchiveUnpackError(
+            `该上游条目已存在进行中或待入库的解包记录（#${occupiedUnpack.jobId} · ${occupiedUnpack.status}），请先完成本地入库或清理后再重试。`,
+            'ENTRY_ALREADY_UNPACKING',
+            409
+          );
         }
       }
 
@@ -3140,6 +3371,7 @@ export class SafeArchiveUnpacker {
         );
       return Number(inserted.lastInsertRowid);
     });
+    invalidateUpstreamRadarCache();
 
     const expectedWorkDirName = `unpack-${jobId}`;
     const jobWorkDir = path.normalize(path.join(canonicalProcessingRoot, expectedWorkDirName));

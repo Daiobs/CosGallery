@@ -10,6 +10,7 @@ import { WorkIdentityService } from './work-identity-service.js';
 import { invalidateGalleryStatisticsCache } from './gallery-statistics-cache.js';
 import { ArchiveLocalFulfillmentService, fulfillmentValidSql } from './archive-local-fulfillment-service.js';
 import { buildCanonicalDeclarationSnapshot, invalidateUpstreamRadarCache } from './upstream/upstream-radar-service.js';
+import { cancelObsoletePreStagingTasksForEntriesInTx } from './upstream/upstream-staging-occupancy.js';
 import {
   computeWaitingManifestSummaryFromEntries,
   computeWaitingRootKey,
@@ -424,6 +425,7 @@ export class LocalFolderAdmissionService {
       const effectiveSubId = unpackJob.subscription_id == null ? null : Number(unpackJob.subscription_id);
       const effectiveEntryId = unpackJob.entry_id == null ? null : Number(unpackJob.entry_id);
       const effectiveStagingTaskId = unpackJob.staging_task_id == null ? null : Number(unpackJob.staging_task_id);
+      let fulfilledEntryId: number | null = null;
 
       if (effectiveSubId !== null && effectiveEntryId !== null && !item.localOnly && tableExists(this.db, 'upstream_catalog_entries')) {
         const sub = this.db
@@ -759,6 +761,7 @@ export class LocalFolderAdmissionService {
 
             savepointSettled = true;
             this.db.exec('RELEASE SAVEPOINT sp_upstream_fulfill');
+            fulfilledEntryId = Number(entry.id);
           } catch (error) {
             rollbackSavepoint();
             throw error;
@@ -808,6 +811,16 @@ export class LocalFolderAdmissionService {
               .run(now, taskRow.batch_id);
           }
         }
+      }
+
+      if (fulfilledEntryId !== null) {
+        cancelObsoletePreStagingTasksForEntriesInTx(
+          this.db,
+          [fulfilledEntryId],
+          'STALE_ENTRY_FULFILLED: 条目已完成本地入库，自动取消其余待转存任务',
+          now,
+          { excludeTaskId: effectiveStagingTaskId }
+        );
       }
 
       return true;

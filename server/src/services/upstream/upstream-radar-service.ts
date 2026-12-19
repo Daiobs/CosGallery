@@ -43,9 +43,17 @@ import {
 } from './upstream-parser-shared.js';
 export type { UpstreamPeerEntryMatch } from './upstream-cross-site-matcher.js';
 import {
+  cancelObsoletePreStagingTasksForEntriesInTx,
+  countStandaloneManualUnpackPipeline,
+  findBlockingUnpackJobForSubscription,
+  hasUnresolvedSaveIntent,
   loadOccupiedStagingTasksByEntryId,
-  PIPELINE_IN_FLIGHT_STAGING_TASK_STATUS_SQL
+  loadOccupiedUnpackJobsByEntryId,
+  PIPELINE_IN_FLIGHT_STAGING_TASK_STATUS_SQL,
+  refreshUpstreamStagingBatchStatusInTx,
+  type OccupiedUnpackJobInfo
 } from './upstream-staging-occupancy.js';
+import type { UpstreamStagingTaskStatus } from './upstream-staging-service.js';
 import type { UpstreamAdapterExecutionContext, UpstreamSourceAdapter, UpstreamSourceRuntimeConfig } from './upstream-adapter.js';
 import {
   formatCanonicalPostCollectionId,
@@ -326,6 +334,8 @@ export interface UpstreamPendingFeedEntry {
   isHistorical: boolean;
   stagingStatus: string | null;
   stagingBatchId: string | null;
+  unpackJobId?: number | null;
+  unpackStatus?: string | null;
   isUpstreamPlaceholder: boolean;
   orderCollision?: boolean;
   peerMatches?: UpstreamPeerEntryMatch[];
@@ -599,7 +609,8 @@ export const commitBatchBindingsSchema = z
 
 export const batchDeleteSubscriptionsSchema = z
   .object({
-    subscriptionIds: z.array(z.number().int().positive()).min(1).max(500)
+    subscriptionIds: z.array(z.number().int().positive()).min(1).max(500),
+    source: z.string().trim().min(1).max(60).optional()
   })
   .strict();
 
@@ -1883,48 +1894,102 @@ export class UpstreamRadarService {
     return { boundCount: subscriptionIds.length, subscriptionIds };
   }
 
-  private deleteSubscriptionInTx(existing: {
-    id: number;
-    creator_id: number;
-    source: string;
-    source_collection_id: string;
-    wp_post_id: number;
-  }): boolean {
+  private deleteSubscriptionInTx(
+    existing: {
+      id: number;
+      creator_id: number;
+      source: string;
+      source_collection_id: string;
+      wp_post_id: number;
+    },
+    options: { deferBatchRefreshTo?: Set<string> } = {}
+  ): boolean {
+    const affectedBatchIds = new Set<string>();
+    const now = new Date().toISOString();
     if (tableExists(this.db, 'upstream_staging_tasks')) {
-      const activeStaging = this.db
-        .prepare(
-          `SELECT id FROM upstream_staging_tasks
-           WHERE subscription_id=? AND status IN ('pending','claimed','staged','downloaded','unpacking','unpacked')
-           LIMIT 1`
-        )
-        .get(existing.id) as { id: number } | undefined;
-      if (activeStaging) {
-        throw new UpstreamRadarError(
-          '该订阅存在进行中的暂存任务，请先完成或取消相关批次后再移除订阅。',
-          'ACTIVE_STAGING_TASK',
-          409
-        );
+      const hasEntriesTable = tableExists(this.db, 'upstream_catalog_entries');
+      const taskRows = (
+        hasEntriesTable
+          ? this.db
+              .prepare(
+                `SELECT id, batch_id, status, intent_token, intent_at, staged_at
+                 FROM upstream_staging_tasks
+                 WHERE subscription_id = ?
+                    OR entry_id IN (SELECT id FROM upstream_catalog_entries WHERE subscription_id = ?)`
+              )
+              .all(existing.id, existing.id)
+          : this.db
+              .prepare(
+                `SELECT id, batch_id, status, intent_token, intent_at, staged_at
+                 FROM upstream_staging_tasks
+                 WHERE subscription_id = ?`
+              )
+              .all(existing.id)
+      ) as Array<{
+        id: number;
+        batch_id: string;
+        status: UpstreamStagingTaskStatus;
+        intent_token: string | null;
+        intent_at: string | null;
+        staged_at: string | null;
+      }>;
+
+      for (const task of taskRows) {
+        if (hasUnresolvedSaveIntent(task)) {
+          throw new UpstreamRadarError(
+            '该订阅存在尚未核实的云端转存意图记录，请先在「转存与解包」确认转存状态后再移除订阅。',
+            'UNRESOLVED_SAVE_INTENT',
+            409
+          );
+        }
+      }
+      for (const task of taskRows) {
+        if (
+          task.status === 'pending' ||
+          task.status === 'claimed' ||
+          task.status === 'staged' ||
+          task.status === 'downloaded' ||
+          task.status === 'unpacking' ||
+          task.status === 'unpacked'
+        ) {
+          throw new UpstreamRadarError(
+            '该订阅存在进行中的暂存任务，请先完成或取消相关批次后再移除订阅。',
+            'ACTIVE_STAGING_TASK',
+            409
+          );
+        }
+        affectedBatchIds.add(task.batch_id);
       }
     }
-    if (tableExists(this.db, 'upstream_unpack_jobs')) {
-      const activeUnpack = this.db
-        .prepare(
-          `SELECT id FROM upstream_unpack_jobs
-           WHERE subscription_id=? AND status IN ('queued','unpacking','unpacked')
-           LIMIT 1`
-        )
-        .get(existing.id) as { id: number } | undefined;
-      if (activeUnpack) {
-        throw new UpstreamRadarError(
-          '该订阅存在进行中或待入库的解包记录，请先处理后再移除订阅。',
-          'ACTIVE_UNPACK_JOB',
-          409
-        );
-      }
+
+    const blockingUnpack = findBlockingUnpackJobForSubscription(this.db, existing.id);
+    if (blockingUnpack?.kind === 'publish_needs_review') {
+      throw new UpstreamRadarError(
+        '该订阅存在待人工复核的解包发布记录（UNPACK_PUBLISH_NEEDS_REVIEW），请先完成复核或清理后再移除订阅。',
+        'UNPACK_PUBLISH_NEEDS_REVIEW',
+        409
+      );
     }
+    if (blockingUnpack?.kind === 'active') {
+      throw new UpstreamRadarError(
+        '该订阅存在进行中或待入库的解包记录，请先处理后再移除订阅。',
+        'ACTIVE_UNPACK_JOB',
+        409
+      );
+    }
+
     let cleanedEmptyCollection = false;
-    // Deleting the subscription cascades only to upstream_catalog_entries (snapshot table).
     this.db.prepare('DELETE FROM upstream_subscriptions WHERE id=?').run(existing.id);
+
+    if (options.deferBatchRefreshTo) {
+      for (const batchId of affectedBatchIds) {
+        options.deferBatchRefreshTo.add(batchId);
+      }
+    } else {
+      for (const batchId of affectedBatchIds) {
+        refreshUpstreamStagingBatchStatusInTx(this.db, batchId, now);
+      }
+    }
 
     // P1 Red-Team Fix: If this subscription had never materialized any authoritative
     // source_works, deliveries, bindings, or metadata tasks, clean up the empty collection
@@ -1979,12 +2044,20 @@ export class UpstreamRadarService {
   }
 
   batchDeleteSubscriptions(rawInput: unknown): { deletedCount: number; cleanedEmptyCollectionCount: number } {
-    const { subscriptionIds } = batchDeleteSubscriptionsSchema.parse(rawInput);
+    const { subscriptionIds, source } = batchDeleteSubscriptionsSchema.parse(rawInput);
+    const expectedSource = source !== undefined ? this.requireAdapter(source).source : null;
     const uniqueIds = [...new Set(subscriptionIds)];
     let deletedCount = 0;
     let cleanedEmptyCollectionCount = 0;
 
     runInWriteTransaction(this.db, 'upstream_batch_delete_subscriptions', () => {
+      const matchedRows: Array<{
+        id: number;
+        creator_id: number;
+        source: string;
+        source_collection_id: string;
+        wp_post_id: number;
+      }> = [];
       for (const chunk of chunkArray(uniqueIds, SQLITE_IN_CHUNK_SIZE)) {
         const ph = chunk.map(() => '?').join(',');
         const rows = this.db
@@ -2000,10 +2073,30 @@ export class UpstreamRadarService {
           source_collection_id: string;
           wp_post_id: number;
         }>;
-        for (const row of rows) {
-          const cleaned = this.deleteSubscriptionInTx(row);
-          deletedCount += 1;
-          if (cleaned) cleanedEmptyCollectionCount += 1;
+        matchedRows.push(...rows);
+      }
+
+      if (expectedSource !== null) {
+        const mismatched = matchedRows.find((row) => row.source !== expectedSource);
+        if (mismatched) {
+          throw new UpstreamRadarError(
+            `订阅 #${mismatched.id} 属于「${mismatched.source}」，与目标站点「${expectedSource}」不一致，已中止批量移出。`,
+            'SOURCE_MISMATCH',
+            400
+          );
+        }
+      }
+
+      const deferredBatchIds = new Set<string>();
+      for (const row of matchedRows) {
+        const cleaned = this.deleteSubscriptionInTx(row, { deferBatchRefreshTo: deferredBatchIds });
+        deletedCount += 1;
+        if (cleaned) cleanedEmptyCollectionCount += 1;
+      }
+      if (deferredBatchIds.size > 0) {
+        const batchRefreshNow = new Date().toISOString();
+        for (const batchId of deferredBatchIds) {
+          refreshUpstreamStagingBatchStatusInTx(this.db, batchId, batchRefreshNow);
         }
       }
     });
@@ -2191,9 +2284,22 @@ export class UpstreamRadarService {
                )
                WHERE id=? AND subscription_id IN (${subPh}) AND is_active=1`
             );
+      const actuallyIgnoredEntryIds: number[] = [];
       for (const entryId of targetEntryIds) {
         const res = stmt.run(patchJson, entryId, ...subIds);
-        ignoredCount += Number(res.changes ?? 0);
+        const changes = Number(res.changes ?? 0);
+        ignoredCount += changes;
+        if (changes > 0) {
+          actuallyIgnoredEntryIds.push(entryId);
+        }
+      }
+      if (actuallyIgnoredEntryIds.length > 0) {
+        cancelObsoletePreStagingTasksForEntriesInTx(
+          this.db,
+          actuallyIgnoredEntryIds,
+          'STALE_ENTRY_IGNORED: 条目已被忽略，自动取消待转存任务',
+          now
+        );
       }
     });
 
@@ -2869,6 +2975,79 @@ export class UpstreamRadarService {
   }
 
   /**
+   * Batch live reconciliation for a set of subscription IDs in a single `reconcileSubscriptionsBatch` call
+   * (eliminates N+1 per-subscription reconciliation in `UpstreamStagingService.createOrAppendBatch`).
+   */
+  getSubscriptionsReconciliationBatch(
+    subscriptionIds: readonly number[],
+    options: { includePeerMatches?: boolean } = {}
+  ): Map<number, CreatorReconciliationResult> {
+    const out = new Map<number, CreatorReconciliationResult>();
+    const uniqueSubIds = [...new Set(subscriptionIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
+    if (uniqueSubIds.length === 0) return out;
+
+    const activeSubs: SubscriptionRow[] = [];
+    for (const chunk of chunkArray(uniqueSubIds, SQLITE_IN_CHUNK_SIZE)) {
+      const ph = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT s.*, c.canonical_name AS creator_name, c.preference
+           FROM upstream_subscriptions s
+           JOIN archive_catalog_creators c ON c.id = s.creator_id
+           WHERE s.id IN (${ph}) AND s.is_active = 1 AND c.is_active = 1
+           ORDER BY s.id`
+        )
+        .all(...chunk) as unknown as SubscriptionRow[];
+      for (const row of rows) {
+        if (getUpstreamAdapter(row.source)) {
+          activeSubs.push(row);
+        }
+      }
+    }
+    if (activeSubs.length === 0) return out;
+
+    const allSources = this.listSources();
+    const configMap = new Map<string, UpstreamSourceSummaryView>(allSources.map((s) => [s.source, s]));
+    for (const sub of activeSubs) {
+      if (!configMap.has(sub.source)) {
+        configMap.set(sub.source, this.getSourceConfig(sub.source));
+      }
+    }
+
+    const batch = this.reconcileSubscriptionsBatch(activeSubs, configMap, {
+      includeBuckets: true,
+      includePeerMatches: options.includePeerMatches ?? true
+    });
+
+    for (const sub of activeSubs) {
+      const result = batch.get(sub.id);
+      if (!result || !result.buckets) continue;
+      out.set(sub.id, {
+        source: sub.source,
+        subscriptionId: sub.id,
+        creatorId: sub.creator_id,
+        creatorName: sub.creator_name,
+        localWorkCount: result.localWorkCount,
+        trackingGroup: result.localWorkCount > 0 ? 'owned' : 'roster_only',
+        sourceCollectionId: sub.source_collection_id,
+        wpPostId: sub.wp_post_id,
+        collectionTitle: sub.collection_title,
+        declaredWorkCount: sub.declared_work_count,
+        collectionUrl: result.collectionUrl,
+        lastModifiedGmt: sub.last_modified_gmt,
+        lastUpdateNote: sub.last_update_note,
+        lastSyncedAt: sub.last_synced_at,
+        circuitBreakerTripped: sub.circuit_breaker_tripped === 1,
+        circuitBreakerReason: sub.circuit_breaker_reason,
+        counts: result.counts,
+        buckets: result.buckets
+      });
+    }
+
+    return out;
+  }
+
+  /**
    * P1-1: O(1) fixed-query-count batch reconciliation across all subscriptions (zero per-creator N+1 SQL).
    * Loads aliases, snapshot entries, works, local copies, decisions, source works, active fulfillments,
    * active download tasks, source bindings, and light live posts in chunked batch queries, computes
@@ -3362,34 +3541,15 @@ export class UpstreamRadarService {
       }
     }
 
-    // 13. Batch load occupying multi-source staging tasks & unpack jobs for subscribed entries via shared helper (§7.3(1))
+    // 13. Batch load occupying multi-source staging tasks & unpack jobs for subscribed entries via shared helpers (§7.3(1) + R78-08)
     const activeStagingByEntryId =
       options.includeBuckets && subscriptionIds.length > 0
         ? loadOccupiedStagingTasksByEntryId(this.db, { subscriptionIds })
         : new Map<number, { taskId: number; entryId: number; batchId: string; status: string }>();
-    const activeUnpackByEntryId = new Map<number, { id: number; status: string }>();
-    if (options.includeBuckets && subscriptionIds.length > 0) {
-      if (tableExists(this.db, 'upstream_unpack_jobs')) {
-        for (const chunk of chunkArray(subscriptionIds, SQLITE_IN_CHUNK_SIZE)) {
-          const ph = chunk.map(() => '?').join(',');
-          const rows = this.db
-            .prepare(
-              `SELECT id, entry_id, status
-               FROM upstream_unpack_jobs
-               WHERE subscription_id IN (${ph})
-                 AND entry_id IS NOT NULL
-                 AND status IN ('queued','unpacking','unpacked')
-               ORDER BY id DESC`
-            )
-            .all(...chunk) as Array<{ id: number; entry_id: number; status: string }>;
-          for (const row of rows) {
-            if (!activeUnpackByEntryId.has(row.entry_id)) {
-              activeUnpackByEntryId.set(row.entry_id, { id: row.id, status: row.status });
-            }
-          }
-        }
-      }
-    }
+    const activeUnpackByEntryId: Map<number, OccupiedUnpackJobInfo> =
+      options.includeBuckets && subscriptionIds.length > 0
+        ? loadOccupiedUnpackJobsByEntryId(this.db, { subscriptionIds })
+        : new Map<number, OccupiedUnpackJobInfo>();
 
     // Helper types for Pass 1 -> minimal batched hasMedia -> Pass 2
     interface IndexedAuthoritativeWork {
@@ -3571,6 +3731,7 @@ export class UpstreamRadarService {
       fallbackMedia?: ParsedMediaTail | null
     ): CrossSiteNetMissingCandidate => {
       const staging = activeStagingByEntryId.get(entry.id);
+      const unpack = activeUnpackByEntryId.get(entry.id);
       const mediaSummary = entry.media_summary ?? fallbackMedia?.mediaSummary ?? null;
       const declaredImages = entry.declared_images ?? fallbackMedia?.declaredImages ?? null;
       const declaredVideos = entry.declared_videos ?? fallbackMedia?.declaredVideos ?? null;
@@ -3591,7 +3752,8 @@ export class UpstreamRadarService {
           declaredBytes
         }),
         stagingStatus: (staging?.status as CrossSiteNetMissingCandidate['stagingStatus']) ?? null,
-        stagingBatchId: staging?.batchId ?? null
+        stagingBatchId: staging?.batchId ?? null,
+        ...(unpack ? { unpackJobId: unpack.jobId, unpackStatus: unpack.status } : {})
       };
     };
 
@@ -4922,7 +5084,7 @@ export class UpstreamRadarService {
           : {}),
         ...(unpack
           ? {
-              unpackJobId: unpack.id,
+              unpackJobId: unpack.jobId,
               unpackStatus: unpack.status
             }
           : {})
@@ -5142,7 +5304,9 @@ export class UpstreamRadarService {
                 ...(hasPeerMatches
                   ? {
                       peerMatches: peerMatches!.map((m) => ({ ...m })),
-                      hasInFlightPeerStaging: peerMatches!.some((m) => m.stagingStatus !== null)
+                      hasInFlightPeerStaging: peerMatches!.some(
+                        (m) => m.stagingStatus !== null || Boolean(m.unpackStatus)
+                      )
                     }
                   : {})
               });
@@ -5455,7 +5619,9 @@ export class UpstreamRadarService {
         const scheduled = scheduledTaskByEntryId.get(entry.entryId);
         const stagingStatus = scheduled?.status ?? null;
         const stagingBatchId = scheduled?.batchId ?? null;
-        if (!scheduled) {
+        const unpackJobId = entry.unpackJobId ?? null;
+        const unpackStatus = entry.unpackStatus ?? null;
+        if (!scheduled && !unpackStatus) {
           unscheduledNetMissing += 1;
         }
         const isHistorical = hwm !== null && entry.sourceOrder !== null && entry.sourceOrder <= hwm;
@@ -5479,6 +5645,7 @@ export class UpstreamRadarService {
           isHistorical,
           stagingStatus,
           stagingBatchId,
+          ...(unpackStatus ? { unpackJobId, unpackStatus } : {}),
           isUpstreamPlaceholder:
             entry.isUpstreamPlaceholder ??
             isUpstreamMissingPlaceholder({
@@ -5590,7 +5757,7 @@ export class UpstreamRadarService {
       let historicalNetMissingCount = 0;
 
       for (const entry of group.entries) {
-        if (options.excludeInFlight && entry.stagingStatus !== null) {
+        if (options.excludeInFlight && (entry.stagingStatus !== null || Boolean(entry.unpackStatus))) {
           inFlightExcludedCount += 1;
           continue;
         }
@@ -5863,11 +6030,11 @@ export class UpstreamRadarService {
 
   private computePipelineSummary(
     ownedClusters: readonly (readonly number[])[],
-    occupiedByEntry: ReadonlyMap<number, { taskId: number; entryId: number; batchId: string; status: string }>
+    occupiedEntryIds: ReadonlySet<number>
   ): UpstreamRadarPipelineSummary {
     let unscheduledOwnedNetMissing = 0;
     for (const cluster of ownedClusters) {
-      if (!cluster.some((entryId) => occupiedByEntry.has(entryId))) {
+      if (!cluster.some((entryId) => occupiedEntryIds.has(entryId))) {
         unscheduledOwnedNetMissing += 1;
       }
     }
@@ -5903,6 +6070,12 @@ export class UpstreamRadarService {
         .get() as { unpackedReadyCount?: number; recycleFailedCount?: number } | undefined;
       unpackedReadyCount = Number(unpackRow?.unpackedReadyCount ?? 0);
       recycleFailedCount = Number(unpackRow?.recycleFailedCount ?? 0);
+
+      // Include standalone manual unpack in-flight / needs-review jobs (`staging_task_id IS NULL`)
+      // so token conservation holds across Tab 1 -> Tab 2 -> Tab 3 with zero double-counting.
+      const manualPipeline = countStandaloneManualUnpackPipeline(this.db);
+      stagingInFlightCount += manualPipeline.inFlightCount;
+      stagingFailedCount += manualPipeline.failedReviewCount;
     }
 
     return {
@@ -5988,13 +6161,21 @@ export class UpstreamRadarService {
       if (item.circuitBreakerTripped) circuitOpenCount += 1;
     }
 
-    // Load active staging occupancy ONCE for all owned net_missing entries across all sources.
-    const occupiedByEntry =
+    // Load active staging & local unpack occupancy ONCE for all owned net_missing entries across all sources.
+    const occupiedStagingByEntry =
       ownedNetMissingEntryIds.length > 0 &&
       tableExists(this.db, 'upstream_staging_tasks') &&
       tableExists(this.db, 'upstream_staging_batches')
         ? loadOccupiedStagingTasksByEntryId(this.db, { entryIds: ownedNetMissingEntryIds })
         : new Map<number, { taskId: number; entryId: number; batchId: string; status: string }>();
+    const occupiedUnpackByEntry =
+      ownedNetMissingEntryIds.length > 0 && tableExists(this.db, 'upstream_unpack_jobs')
+        ? loadOccupiedUnpackJobsByEntryId(this.db, { entryIds: ownedNetMissingEntryIds })
+        : new Map<number, OccupiedUnpackJobInfo>();
+    const occupiedEntryIds = new Set<number>([
+      ...occupiedStagingByEntry.keys(),
+      ...occupiedUnpackByEntry.keys()
+    ]);
 
     // Cross-site cluster deduplication for netMissing & unscheduledOwnedNetMissing (0 overhead for single-source creators).
     const candidatesByCreator = new Map<number, CrossSiteNetMissingCandidate[]>();
@@ -6038,7 +6219,7 @@ export class UpstreamRadarService {
     const unscheduledOwnedCountBySource = new Map<string, number>();
     for (const cand of netMissingCandidates) {
       if (!ownedCreatorIds.has(cand.creatorId)) continue;
-      if (!occupiedByEntry.has(cand.entryId)) {
+      if (!occupiedEntryIds.has(cand.entryId)) {
         unscheduledOwnedCountBySource.set(cand.source, (unscheduledOwnedCountBySource.get(cand.source) ?? 0) + 1);
       }
     }
@@ -6088,7 +6269,7 @@ export class UpstreamRadarService {
       };
     });
 
-    const pipeline = this.computePipelineSummary(ownedClusters, occupiedByEntry);
+    const pipeline = this.computePipelineSummary(ownedClusters, occupiedEntryIds);
 
     const value: UpstreamRadarSummary = {
       enabledSources: sources.filter((s) => s.enabled).length,
@@ -6416,6 +6597,7 @@ export class UpstreamRadarService {
          WHERE id=? AND subscription_id=? AND is_active=1
            AND (metadata_json IS NULL OR NOT json_valid(metadata_json) OR json_extract(metadata_json, '$.ignoredAt') IS NULL)`
       );
+      const actuallyIgnoredIds: number[] = [];
       for (const plan of plans) {
         const patchJson = JSON.stringify({
           ignoredAt: now,
@@ -6424,12 +6606,24 @@ export class UpstreamRadarService {
         let creatorChanges = 0;
         for (const entryId of plan.entryIds) {
           const res = stmt.run(patchJson, entryId, plan.subscriptionId);
-          creatorChanges += Number(res.changes ?? 0);
+          const changes = Number(res.changes ?? 0);
+          creatorChanges += changes;
+          if (changes > 0) {
+            actuallyIgnoredIds.push(entryId);
+          }
         }
         if (creatorChanges > 0) {
           affectedCreators += 1;
           ignoredCount += creatorChanges;
         }
+      }
+      if (actuallyIgnoredIds.length > 0) {
+        cancelObsoletePreStagingTasksForEntriesInTx(
+          this.db,
+          actuallyIgnoredIds,
+          'STALE_ENTRY_IGNORED: 条目已纳入历史旧账忽略，自动取消待转存任务',
+          now
+        );
       }
     });
 
@@ -6675,6 +6869,7 @@ export class UpstreamRadarService {
     let attachedPostCount = 0;
     let skippedAlreadyFulfilled = 0;
     const coMigratedSourceWorkIds: number[] = [];
+    const confirmedOrFulfilledEntryIds: number[] = [];
 
     runInWriteTransaction(this.db, 'upstream_confirm_legacy_coverage', () => {
       const creator = this.db
@@ -7429,6 +7624,7 @@ export class UpstreamRadarService {
           });
           confirmedCount += 1;
         }
+        confirmedOrFulfilledEntryIds.push(entry.id);
 
         // 6. Co-migrate EVERY sibling legacy-covered source (e.g. Costuan) in the SAME transaction (zero disk I/O)!
         for (const sib of siblingLegacySources) {
@@ -7444,6 +7640,16 @@ export class UpstreamRadarService {
           });
           coMigratedSourceWorkIds.push(sib.id);
         }
+      }
+
+      // R78-07a: Eagerly cancel any obsolete pre-staging tasks for entries now authoritatively fulfilled.
+      if (confirmedOrFulfilledEntryIds.length > 0) {
+        cancelObsoletePreStagingTasksForEntriesInTx(
+          this.db,
+          confirmedOrFulfilledEntryIds,
+          'STALE_ENTRY_FULFILLED: 条目已确认本地拥有，自动取消待转存任务',
+          now
+        );
       }
     });
 

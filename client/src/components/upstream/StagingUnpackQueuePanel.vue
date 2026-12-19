@@ -371,6 +371,7 @@ import {
   formatArchiveBytes,
   formatJobFailureReason,
   formatManualEntryOption,
+  isEntryUnpackOccupied,
   type LiveManualArchiveItem,
   type LiveStagingArchiveItem
 } from '../../utils/upstream-radar-formatters';
@@ -577,7 +578,14 @@ async function loadManualCandidatesAndAutoSelect(item: ScannedManualArchiveItem)
   // or if the server marked orderCollision on the entry.
   if (sameOrderEntries.length !== 1) return;
   const [candidate] = sameOrderEntries;
-  if (!candidate || candidate.stagingStatus || candidate.orderCollision) return;
+  if (
+    !candidate ||
+    candidate.stagingStatus ||
+    isEntryUnpackOccupied(candidate) ||
+    candidate.orderCollision
+  ) {
+    return;
+  }
   binding.entryId = candidate.entryId;
   binding.autoMatched = true;
 }

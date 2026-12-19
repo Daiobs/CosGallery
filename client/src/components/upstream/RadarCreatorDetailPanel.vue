@@ -1,10 +1,51 @@
 <template>
   <div class="card p-4 sm:p-5" @click="handleDocumentClick">
-    <div v-if="!reconciliation" class="py-10 text-center text-sm text-muted">
+    <div v-if="!reconciliation && loading" class="py-10 text-center text-sm text-muted" data-test="detail-loading-state">
+      正在加载博主对账详情...
+    </div>
+
+    <div
+      v-else-if="!reconciliation && error"
+      class="space-y-2.5 rounded-lg border border-red-500/35 bg-red-500/5 p-6 text-center text-xs text-red-700 dark:text-red-300"
+      role="alert"
+      data-test="detail-error-state"
+    >
+      <p class="m-0 font-medium">读取博主对账详情失败：{{ error }}</p>
+      <button
+        type="button"
+        class="btn-primary text-xs"
+        :disabled="loading"
+        data-test="detail-retry-btn"
+        @click="$emit('retry-detail')"
+      >
+        重试加载
+      </button>
+    </div>
+
+    <div v-else-if="!reconciliation" class="py-10 text-center text-sm text-muted">
       请选择左侧追更博主查看更新清单与本地收录对照。
     </div>
 
     <template v-else>
+      <!-- Same-creator refresh error banner: keeps retry unlocked even when detailActionsBlocked locks mutations -->
+      <div
+        v-if="error"
+        class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
+        role="alert"
+        data-test="detail-refresh-error-banner"
+      >
+        <span>刷新博主对账详情失败：{{ error }}（当前显示为上次加载快照，操作按钮已暂时锁定）</span>
+        <button
+          type="button"
+          class="btn-ghost shrink-0 border-red-500/40 px-2.5 py-0.5 text-xs font-semibold text-red-800 hover:bg-red-500/15 dark:text-red-200"
+          :disabled="loading"
+          data-test="detail-refresh-retry-btn"
+          @click="$emit('retry-detail')"
+        >
+          重试加载
+        </button>
+      </div>
+
       <!-- Creator Header -->
       <div class="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
         <div class="min-w-0 flex-1">
@@ -51,6 +92,7 @@
               :data-test="`detail-source-tab-${sub.subscriptionId}`"
               :data-source="sub.source"
               :title="sub.collectionTitle"
+              :disabled="sourceMismatch"
               @click="$emit('select-subscription', { creatorId: sub.creatorId, source: sub.source, subscriptionId: sub.subscriptionId })"
             >
               <span class="font-mono">
@@ -420,8 +462,14 @@
               type="checkbox"
               class="mt-0.5"
               :checked="isEntryStagingChecked(entry.entryId)"
-              :disabled="busy || !sourceSupportsAutomatedStaging || Boolean(entry.stagingStatus)"
-              :title="sourceSupportsAutomatedStaging ? undefined : '该来源暂未开放自动转存，请查看原帖下载后手工解包'"
+              :disabled="
+                busy ||
+                !sourceSupportsAutomatedStaging ||
+                Boolean(entry.stagingStatus) ||
+                isEntryUnpackOccupied(entry) ||
+                isEntryUnnumbered(entry)
+              "
+              :title="entryCheckboxDisabledTitle(entry)"
               :data-test="`staging-check-${entry.entryId}`"
               @change="handleToggleSingleStaging(entry, ($event.target as HTMLInputElement).checked)"
             />
@@ -429,6 +477,14 @@
               <div class="flex flex-wrap items-center gap-2">
                 <span v-if="entry.sourceOrderLabel" class="rounded bg-surface-hover px-1.5 py-0.5 font-mono font-semibold">
                   {{ entry.sourceOrderLabel }}
+                </span>
+                <span
+                  v-else-if="isEntryUnnumbered(entry)"
+                  class="rounded bg-slate-500/15 px-1.5 py-0.5 text-[0.68rem] font-medium text-muted"
+                  title="无编号条目暂不支持自动转存匹配，请下载后在「转存与解包」手动绑定解包"
+                  :data-test="`entry-unnumbered-badge-${entry.entryId}`"
+                >
+                  无编号 · 需手动解包
                 </span>
                 <span
                   v-if="isEntryPlaceholder(entry)"
@@ -445,11 +501,16 @@
                   在途：{{ stagingStatusText(entry.stagingStatus) }}<template v-if="entry.stagingBatchId"> ({{ entry.stagingBatchId }})</template>
                 </span>
                 <span
-                  v-if="entry.unpackStatus && entry.unpackStatus !== 'ingested'"
-                  class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-emerald-700 dark:text-emerald-300"
+                  v-if="isEntryUnpackOccupied(entry)"
+                  class="rounded px-1.5 py-0.5 text-[0.68rem] font-semibold"
+                  :class="
+                    entry.unpackStatus === 'publish_needs_review'
+                      ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                      : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  "
                   :data-test="`entry-unpack-badge-${entry.entryId}`"
                 >
-                  解包：{{ entry.unpackStatus }}
+                  解包：{{ unpackStatusText(entry.unpackStatus!) }}
                 </span>
                 <span
                   v-if="reconciliation.counts.reliableHighWaterMark != null && isHistoricalNetMissingEntry(entry, reconciliation.counts.reliableHighWaterMark)"
@@ -839,10 +900,13 @@ import {
   formatLocalMediaBadge,
   formatUpstreamMediaBadge,
   getUniqueManualLocalWorkId,
+  isEntryUnnumbered,
+  isEntryUnpackOccupied,
   isHistoricalNetMissingEntry,
   isUpstreamMissingPlaceholder,
   parseTimestampMs,
   stagingStatusText,
+  unpackStatusText,
   type RadarCartItem
 } from '../../utils/upstream-radar-formatters';
 
@@ -853,7 +917,10 @@ const props = withDefaults(
     hasConfiguredDomain: boolean;
     sourceHasConfiguredDomain?: boolean;
     sourceSupportsAutomatedStaging?: boolean;
+    loading?: boolean;
+    error?: string;
     busy: boolean;
+    sourceMismatch?: boolean;
     openStagingBatches: UpstreamStagingBatchView[];
     targetStagingBatchId: string;
     confirmingRemoveSubId: number | null;
@@ -862,7 +929,10 @@ const props = withDefaults(
   }>(),
   {
     creatorSubscriptions: () => [],
-    sourceSupportsAutomatedStaging: true
+    sourceSupportsAutomatedStaging: true,
+    loading: false,
+    error: '',
+    sourceMismatch: false
   }
 );
 
@@ -871,6 +941,7 @@ const effectiveSourceHasDomain = computed(() =>
 );
 
 const emit = defineEmits<{
+  (e: 'retry-detail'): void;
   (e: 'sync-creator', payload: { creatorId: number; source: string; subscriptionId: number }): void;
   (e: 'select-subscription', payload: { creatorId: number; source: string; subscriptionId: number }): void;
   (e: 'request-remove-subscription'): void;
@@ -952,9 +1023,23 @@ function toCartItem(entry: ReconciledUpstreamEntry): RadarCartItem {
     creatorName: rec.creatorName,
     source: rec.source,
     subscriptionId: rec.subscriptionId,
+    sourceOrder: entry.sourceOrder,
     sourceOrderLabel: entry.sourceOrderLabel,
     cleanTitle: entry.cleanTitle
   };
+}
+
+function entryCheckboxDisabledTitle(entry: ReconciledUpstreamEntry): string | undefined {
+  if (!props.sourceSupportsAutomatedStaging) {
+    return '该来源暂未开放自动转存，请查看原帖下载后手工解包';
+  }
+  if (isEntryUnnumbered(entry)) {
+    return '无编号条目暂不支持自动转存匹配，请下载后在「转存与解包」手动绑定解包';
+  }
+  if (isEntryUnpackOccupied(entry)) {
+    return `该条目当前已在本地解包流程中（${unpackStatusText(entry.unpackStatus!)}）`;
+  }
+  return undefined;
 }
 
 function isEntryStagingChecked(entryId: number): boolean {
@@ -967,8 +1052,20 @@ function formatPeerMatchesBadge(
   hasInFlight: boolean
 ): string {
   if (hasInFlight) {
-    const inFlightSources = [...new Set(peerMatches.filter((m) => m.stagingStatus).map((m) => m.source))];
-    return `已在 ${inFlightSources.join(' / ')} 排批`;
+    const stagingSources = [...new Set(peerMatches.filter((m) => Boolean(m.stagingStatus)).map((m) => m.source))];
+    const unpackOnlySources = [
+      ...new Set(peerMatches.filter((m) => !m.stagingStatus && isEntryUnpackOccupied(m)).map((m) => m.source))
+    ];
+    if (stagingSources.length > 0 && unpackOnlySources.length === 0) {
+      return `已在 ${stagingSources.join(' / ')} 排批`;
+    }
+    if (unpackOnlySources.length > 0 && stagingSources.length === 0) {
+      return `已在 ${unpackOnlySources.join(' / ')} 本地解包中`;
+    }
+    const combined = [...new Set([...stagingSources, ...unpackOnlySources])];
+    if (combined.length > 0) {
+      return `已在 ${combined.join(' / ')} 处理中`;
+    }
   }
   const peerSources = [...new Set(peerMatches.map((m) => m.source))];
   return `${peerSources.join(' / ')} 同有缺口`;
@@ -976,17 +1073,27 @@ function formatPeerMatchesBadge(
 
 function formatPeerMatchesTooltip(peerMatches: readonly UpstreamPeerEntryMatch[]): string {
   return peerMatches
-    .map(
-      (m) =>
+    .map((m) => {
+      const stateParts: string[] = [];
+      if (m.stagingStatus) {
+        stateParts.push(`已在途：${stagingStatusText(m.stagingStatus)}${m.stagingBatchId ? ` · ${m.stagingBatchId}` : ''}`);
+      }
+      if (isEntryUnpackOccupied(m)) {
+        stateParts.push(`本地：${unpackStatusText(m.unpackStatus!)}`);
+      }
+      return (
         `${m.source} ${m.sourceOrderLabel ?? ''} ${m.cleanTitle}` +
-        (m.stagingStatus ? `（已在途：${stagingStatusText(m.stagingStatus)}${m.stagingBatchId ? ` · ${m.stagingBatchId}` : ''}）` : '（只读重叠线索，仅作防重提示）')
-    )
+        (stateParts.length > 0 ? `（${stateParts.join(' / ')}）` : '（只读重叠线索，仅作防重提示）')
+      );
+    })
     .join('\n');
 }
 
 const eligibleNetMissingEntries = computed(() =>
   props.sourceSupportsAutomatedStaging
-    ? (props.reconciliation?.buckets.netMissing ?? []).filter((entry) => !entry.stagingStatus)
+    ? (props.reconciliation?.buckets.netMissing ?? []).filter(
+        (entry) => !entry.stagingStatus && !isEntryUnpackOccupied(entry) && !isEntryUnnumbered(entry)
+      )
     : []
 );
 const autoSelectableNetMissingEntries = computed(() =>

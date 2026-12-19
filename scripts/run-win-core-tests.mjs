@@ -183,6 +183,7 @@ export const OPTIONAL_WAVE1_SUITES = [
   'test/phase2b-costuan-code-retirement.test.ts',
   'test/upstream-multisource-platform.test.ts',
   'test/costuan-upstream-adapter.test.ts',
+  'test/post-pr78-rsi-a-hardening.test.ts',
 ];
 
 // Empirically measured Windows CI suite weights (seconds, with Defender exclusion and
@@ -225,6 +226,7 @@ export const SUITE_WEIGHT_SECONDS = {
   'test/phase2b-costuan-code-retirement.test.ts': 2,
   'test/upstream-multisource-platform.test.ts': 6,
   'test/costuan-upstream-adapter.test.ts': 5,
+  'test/post-pr78-rsi-a-hardening.test.ts': 10,
   'test/storage-topology-validator.test.ts': 7,
   'test/shutdown-coordinator.test.ts': 6,
   'test/local-ingest-hardening.test.ts': 4,

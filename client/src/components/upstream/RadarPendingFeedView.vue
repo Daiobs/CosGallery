@@ -92,7 +92,7 @@
       <button
         type="button"
         class="btn-ghost px-2 py-0.5 text-xs font-semibold"
-        :disabled="busy || loading"
+        :disabled="loading"
         data-test="feed-refresh-retry-btn"
         @click="$emit('refresh')"
       >
@@ -100,8 +100,8 @@
       </button>
     </div>
 
-    <!-- Loading / Error / Empty States -->
-    <div v-if="loading && !feed" class="card p-8 text-center text-xs text-muted" data-test="feed-loading-state">
+    <!-- Loading / Error / Stale / Empty States -->
+    <div v-if="loading && (!feed || stale)" class="card p-8 text-center text-xs text-muted" data-test="feed-loading-state">
       正在加载跨博主待补新更总览...
     </div>
 
@@ -115,11 +115,29 @@
       <button
         type="button"
         class="btn-primary text-xs"
-        :disabled="busy || loading"
+        :disabled="loading"
         data-test="feed-retry-btn"
         @click="$emit('refresh')"
       >
         重试加载
+      </button>
+    </div>
+
+    <div
+      v-else-if="stale"
+      class="card space-y-2.5 border-amber-500/35 bg-amber-500/5 p-6 text-center text-xs text-amber-800 dark:text-amber-200"
+      role="alert"
+      data-test="feed-stale-source-state"
+    >
+      <p class="m-0 font-medium">站点数据尚未加载成功，已隐藏上一站点的过期列表以防误操作。</p>
+      <button
+        type="button"
+        class="btn-primary text-xs"
+        :disabled="loading"
+        data-test="feed-stale-retry-btn"
+        @click="$emit('refresh')"
+      >
+        重试加载当前站点
       </button>
     </div>
 
@@ -292,8 +310,14 @@
                 type="checkbox"
                 class="mt-0.5"
                 :checked="cartEntryIds.has(entry.entryId)"
-                :disabled="busy || isSourceStagingUnsupported(group.source) || Boolean(entry.stagingStatus)"
-                :title="isSourceStagingUnsupported(group.source) ? '该来源暂未开放自动转存，请查看原帖下载后手工解包' : undefined"
+                :disabled="
+                  busy ||
+                  isSourceStagingUnsupported(group.source) ||
+                  Boolean(entry.stagingStatus) ||
+                  isEntryUnpackOccupied(entry) ||
+                  isEntryUnnumbered(entry)
+                "
+                :title="entryCheckboxDisabledTitle(group.source, entry)"
                 :data-test="`feed-entry-check-${entry.entryId}`"
                 @change="handleToggleEntry(group, entry, ($event.target as HTMLInputElement).checked)"
               />
@@ -304,6 +328,14 @@
                     class="rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[0.7rem] font-semibold"
                   >
                     {{ entry.sourceOrderLabel }}
+                  </span>
+                  <span
+                    v-else-if="isEntryUnnumbered(entry)"
+                    class="rounded bg-slate-500/15 px-1.5 py-0.5 text-[0.68rem] font-medium text-muted"
+                    title="无编号条目暂不支持自动转存匹配，请下载后在「转存与解包」手动绑定解包"
+                    :data-test="`entry-unnumbered-badge-${entry.entryId}`"
+                  >
+                    无编号 · 需手动解包
                   </span>
                   <span
                     v-if="entry.orderCollision"
@@ -321,19 +353,31 @@
                     上游缺档占位
                   </span>
                   <span
-                    v-else-if="entry.stagingStatus"
+                    v-if="entry.stagingStatus"
                     class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-sky-700 dark:text-sky-300"
                   >
                     在途：{{ stagingStatusText(entry.stagingStatus) }}
                   </span>
                   <span
-                    v-else-if="group.reliableHighWaterMark != null && entry.isHistorical"
+                    v-if="isEntryUnpackOccupied(entry)"
+                    class="rounded px-1.5 py-0.5 text-[0.68rem] font-semibold"
+                    :class="
+                      entry.unpackStatus === 'publish_needs_review'
+                        ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                        : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    "
+                    :data-test="`feed-entry-unpack-badge-${entry.entryId}`"
+                  >
+                    {{ unpackStatusText(entry.unpackStatus!) }}
+                  </span>
+                  <span
+                    v-if="!isEntryPlaceholder(entry) && !entry.stagingStatus && !isEntryUnpackOccupied(entry) && group.reliableHighWaterMark != null && entry.isHistorical"
                     class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.68rem] text-amber-700 dark:text-amber-300"
                   >
                     历史旧账
                   </span>
                   <span
-                    v-else-if="group.reliableHighWaterMark != null"
+                    v-else-if="!isEntryPlaceholder(entry) && !entry.stagingStatus && !isEntryUnpackOccupied(entry) && group.reliableHighWaterMark != null"
                     class="rounded bg-red-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-red-700 dark:text-red-300"
                   >
                     真新更
@@ -421,9 +465,12 @@ import type {
 import {
   formatDateShort,
   formatUpstreamMediaBadge,
+  isEntryUnnumbered,
+  isEntryUnpackOccupied,
   isUpstreamMissingPlaceholder,
   parseTimestampMs,
   stagingStatusText,
+  unpackStatusText,
   type RadarCartItem
 } from '../../utils/upstream-radar-formatters';
 import RadarStagingCartBar from './RadarStagingCartBar.vue';
@@ -434,6 +481,7 @@ const props = withDefaults(
   defineProps<{
     feed: UpstreamPendingFeedResult | null;
     feedError?: string;
+    stale?: boolean;
     loading: boolean;
     busy: boolean;
     hasConfiguredDomain: boolean;
@@ -450,6 +498,7 @@ const props = withDefaults(
   }>(),
   {
     feedError: '',
+    stale: false,
     inFlightCount: 0,
     showCartBar: true,
     ambiguousSkipTargets: () => [],
@@ -483,13 +532,38 @@ function isSourceStagingUnsupported(source: string): boolean {
   return props.unsupportedStagingSources.has(source);
 }
 
+function entryCheckboxDisabledTitle(source: string, entry: UpstreamPendingFeedEntry): string | undefined {
+  if (isSourceStagingUnsupported(source)) {
+    return '该来源暂未开放自动转存，请查看原帖下载后手工解包';
+  }
+  if (isEntryUnnumbered(entry)) {
+    return '无编号条目暂不支持自动转存匹配，请下载后在「转存与解包」手动绑定解包';
+  }
+  if (isEntryUnpackOccupied(entry)) {
+    return `该条目当前已在本地解包流程中（${unpackStatusText(entry.unpackStatus!)}）`;
+  }
+  return undefined;
+}
+
 function formatPeerMatchesBadge(
   peerMatches: readonly UpstreamPeerEntryMatch[],
   hasInFlight: boolean
 ): string {
   if (hasInFlight) {
-    const inFlightSources = [...new Set(peerMatches.filter((m) => m.stagingStatus).map((m) => m.source))];
-    return `已在 ${inFlightSources.join(' / ')} 排批`;
+    const stagingSources = [...new Set(peerMatches.filter((m) => Boolean(m.stagingStatus)).map((m) => m.source))];
+    const unpackOnlySources = [
+      ...new Set(peerMatches.filter((m) => !m.stagingStatus && isEntryUnpackOccupied(m)).map((m) => m.source))
+    ];
+    if (stagingSources.length > 0 && unpackOnlySources.length === 0) {
+      return `已在 ${stagingSources.join(' / ')} 排批`;
+    }
+    if (unpackOnlySources.length > 0 && stagingSources.length === 0) {
+      return `已在 ${unpackOnlySources.join(' / ')} 本地解包中`;
+    }
+    const combined = [...new Set([...stagingSources, ...unpackOnlySources])];
+    if (combined.length > 0) {
+      return `已在 ${combined.join(' / ')} 处理中`;
+    }
   }
   const peerSources = [...new Set(peerMatches.map((m) => m.source))];
   return `${peerSources.join(' / ')} 同有缺口`;
@@ -497,11 +571,19 @@ function formatPeerMatchesBadge(
 
 function formatPeerMatchesTooltip(peerMatches: readonly UpstreamPeerEntryMatch[]): string {
   return peerMatches
-    .map(
-      (m) =>
+    .map((m) => {
+      const stateParts: string[] = [];
+      if (m.stagingStatus) {
+        stateParts.push(`已在途：${stagingStatusText(m.stagingStatus)}${m.stagingBatchId ? ` · ${m.stagingBatchId}` : ''}`);
+      }
+      if (isEntryUnpackOccupied(m)) {
+        stateParts.push(`本地：${unpackStatusText(m.unpackStatus!)}`);
+      }
+      return (
         `${m.source} ${m.sourceOrderLabel ?? ''} ${m.cleanTitle}` +
-        (m.stagingStatus ? `（已在途：${stagingStatusText(m.stagingStatus)}${m.stagingBatchId ? ` · ${m.stagingBatchId}` : ''}）` : '（只读重叠线索，仅作防重提示）')
-    )
+        (stateParts.length > 0 ? `（${stateParts.join(' / ')}）` : '（只读重叠线索，仅作防重提示）')
+      );
+    })
     .join('\n');
 }
 
@@ -521,6 +603,7 @@ function toCartItem(group: UpstreamPendingFeedCreatorGroup, entry: UpstreamPendi
     creatorName: group.creatorName,
     source: group.source,
     subscriptionId: group.subscriptionId,
+    sourceOrder: entry.sourceOrder,
     sourceOrderLabel: entry.sourceOrderLabel,
     cleanTitle: entry.cleanTitle
   };
@@ -616,6 +699,8 @@ function displayedAutoSelectableEntries(group: UpstreamPendingFeedCreatorGroup):
   return displayedEntries(group).filter(
     (entry) =>
       !entry.stagingStatus &&
+      !isEntryUnpackOccupied(entry) &&
+      !isEntryUnnumbered(entry) &&
       !isEntryPlaceholder(entry) &&
       !entry.orderCollision &&
       !entry.hasInFlightPeerStaging
@@ -627,6 +712,8 @@ function creatorAutoSelectableEntries(group: UpstreamPendingFeedCreatorGroup): U
   return group.entries.filter(
     (entry) =>
       !entry.stagingStatus &&
+      !isEntryUnpackOccupied(entry) &&
+      !isEntryUnnumbered(entry) &&
       !isEntryPlaceholder(entry) &&
       !entry.orderCollision &&
       !entry.hasInFlightPeerStaging

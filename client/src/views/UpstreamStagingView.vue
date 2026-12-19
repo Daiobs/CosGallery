@@ -624,8 +624,13 @@ function formatRetryResultNotice(res: RetryUpstreamStagingTasksResult, releaseSt
   const skippedClaimed = res.skippedClaimedCount ?? 0;
   const skippedIntent = res.skippedUnresolvedIntentCount ?? 0;
   const skippedConflict = res.skippedConflictCount ?? 0;
+  const skippedPostStaging = res.skippedPostStagingCount ?? 0;
+  const cancelledStale = res.cancelledStaleCount ?? 0;
 
   const skippedParts: string[] = [];
+  if (cancelledStale > 0 && retriedCount > 0) {
+    skippedParts.push(`自动取消 ${cancelledStale} 条已失效/已满足任务`);
+  }
   if (skippedClaimed > 0) {
     skippedParts.push(
       releaseStuckClaims
@@ -635,6 +640,9 @@ function formatRetryResultNotice(res: RetryUpstreamStagingTasksResult, releaseSt
   }
   if (skippedIntent > 0) {
     skippedParts.push(`保留 ${skippedIntent} 条含未决云端转存意图任务（未清除租约与外部转存证据）`);
+  }
+  if (skippedPostStaging > 0) {
+    skippedParts.push(`保留 ${skippedPostStaging} 条已转存或待人工复核任务（受保护未重置）`);
   }
   if (skippedConflict > 0) {
     skippedParts.push(`跳过 ${skippedConflict} 条已有活跃任务的冲突项`);
@@ -648,11 +656,15 @@ function formatRetryResultNotice(res: RetryUpstreamStagingTasksResult, releaseSt
       head = `已释放 ${releasedCount} 条已过期卡住任务为待转存`;
     } else if (retriedCount > 0) {
       head = `已重置 ${retriedCount} 条可重试失败任务为待转存`;
+    } else if (cancelledStale > 0) {
+      head = `已自动取消 ${cancelledStale} 条已失效或已满足的过时任务`;
     } else {
       head = '未释放或重置任何任务（0 条符合条件）';
     }
   } else if (retriedCount > 0) {
     head = `已重置 ${retriedCount} 条可重试失败任务为待转存`;
+  } else if (cancelledStale > 0) {
+    head = `已自动取消 ${cancelledStale} 条已失效或已满足的过时任务`;
   } else {
     head = '未重置任何任务（0 条可安全重试）';
   }
