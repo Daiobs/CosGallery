@@ -305,7 +305,8 @@ function toggleReaderOriginal() {
   readerOriginalQuality.value = !readerOriginalQuality.value;
 }
 const gridElement = ref<HTMLElement | null>(null);
-const gridWidth = ref(0);
+const measuredGridWidth = ref<number | null>(null);
+const gridWidth = computed(() => measuredGridWidth.value ?? 0);
 const gridTop = ref(0);
 const windowWidth = ref(typeof window === 'undefined' ? 0 : window.innerWidth);
 const viewportHeight = ref(typeof window === 'undefined' ? 800 : window.innerHeight);
@@ -387,6 +388,8 @@ const virtualWindow = computed(() => {
 
 const visibleMediaEntries = computed(() => {
   const items = mediaItems.value;
+  // Measure the container before mounting a large album. Retain the full grid fallback for zero-width layouts.
+  if (items.length > VIRTUALIZE_ITEM_THRESHOLD && measuredGridWidth.value === null) return [];
   const { startIndex, endIndex } = virtualWindow.value;
   const entries: Array<{ item: (typeof items)[number]; index: number }> = [];
   for (let i = startIndex; i < endIndex; i += 1) {
@@ -408,7 +411,7 @@ let scrollFrame = 0;
 
 function measureGrid() {
   const element = gridElement.value;
-  gridWidth.value = element?.clientWidth ?? 0;
+  measuredGridWidth.value = element?.clientWidth ?? null;
   if (typeof window !== 'undefined') {
     windowWidth.value = window.innerWidth;
     viewportHeight.value = window.innerHeight;
@@ -423,7 +426,8 @@ function scheduleScrollMeasure() {
   if (scrollFrame !== 0) return;
   scrollFrame = window.requestAnimationFrame(() => {
     scrollFrame = 0;
-    scrollY.value = window.scrollY;
+    // App pins the body at the current offset while the Viewer is open. Window scrollY then reads zero.
+    if (document.body.style.position !== 'fixed') scrollY.value = window.scrollY;
   });
 }
 
@@ -431,7 +435,7 @@ watch(
   gridElement,
   (element, _previous, onCleanup) => {
     if (!element) {
-      gridWidth.value = 0;
+      measuredGridWidth.value = null;
       return;
     }
     measureGrid();
@@ -524,13 +528,10 @@ const creatorName = computed(() => canonicalCreatorName.value || work.value?.fol
 const backgroundPath = computed(() => route.name !== 'canonical-work-gallery' ? route.fullPath
   : router.resolve({ path: route.path, query: libraryReadingQuery(route.fullPath) }).fullPath);
 const showMedia = computed(() => route.name === 'canonical-work-gallery' && route.query.media !== undefined);
-const readerModalOpen = computed(
-  () =>
-    showMedia.value ||
-    removalOpen.value ||
-    authStore.unlockDialogOpen ||
-    (route.name === 'image' && Boolean(appStore.imageModalBackgroundPath))
+const viewerOpen = computed(() =>
+  showMedia.value || (route.name === 'image' && Boolean(appStore.imageModalBackgroundPath))
 );
+const readerModalOpen = computed(() => viewerOpen.value || removalOpen.value || authStore.unlockDialogOpen);
 let closingMedia = false;
 async function closeMedia() {
   if (closingMedia || !showMedia.value) return;
@@ -675,7 +676,8 @@ watch(
     });
   }
 );
-watch(showMedia, (open) => {
+// Both viewer routes can resize the grid while App pins the background at a negative offset.
+watch(viewerOpen, (open) => {
   if (!open) {
     void nextTick(() => measureGrid());
   }

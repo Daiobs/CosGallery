@@ -516,6 +516,85 @@ describe('WorkGalleryView', () => {
     vi.unstubAllGlobals();
   });
 
+  it('bounds card creation from the first mount of a measurable large grid', async ({ onTestFinished }) => {
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1280);
+    const created = vi.spyOn(document, 'createElement');
+    onTestFinished(() => {
+      created.mockRestore();
+      width.mockRestore();
+    });
+    fetchMock.mockResolvedValue(workDetail(mixedOrientationItems(500)));
+
+    const { wrapper } = await render();
+    const articles = created.mock.calls.filter(([tag]) => tag === 'article');
+    expect(articles.length).toBeGreaterThan(0);
+    expect(articles.length).toBeLessThan(100);
+    expect(wrapper.get('article.work-media-card').attributes('data-position')).toBe('1');
+  });
+
+  it('retains the deep grid window when the Viewer locks body scrolling during a queued frame', async ({ onTestFinished }) => {
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1280);
+    const { position, top } = document.body.style;
+    onTestFinished(() => {
+      width.mockRestore();
+      vi.unstubAllGlobals();
+      Object.assign(document.body.style, { position, top });
+    });
+    vi.stubGlobal('scrollY', 0);
+    fetchCanonicalWorkMock.mockResolvedValue(workDetail(mixedOrientationItems(500)));
+    const { wrapper } = await renderCanonical();
+    const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    const first = () => wrapper.get('article.work-media-card');
+    vi.stubGlobal('scrollY', 12000);
+    window.dispatchEvent(new Event('scroll'));
+    await frame();
+    const deep = first().element;
+    expect(Number(first().attributes('data-position'))).toBeGreaterThan(50);
+
+    window.dispatchEvent(new Event('scroll'));
+    Object.assign(document.body.style, { position: 'fixed', top: '-12000px' });
+    vi.stubGlobal('scrollY', 0);
+    await frame();
+    expect(first().element).toBe(deep);
+
+    Object.assign(document.body.style, { position, top });
+    window.dispatchEvent(new Event('scroll'));
+    await frame();
+    expect(first().attributes('data-position')).toBe('1');
+  });
+
+  it('remeasures the physical folder grid after a resize while its separate viewer route is open', async ({ onTestFinished }) => {
+    const y = 12000;
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1280);
+    const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -y, 1280, 36000));
+    onTestFinished(() => {
+      rect.mockRestore();
+      width.mockRestore();
+      vi.unstubAllGlobals();
+    });
+    vi.stubGlobal('scrollY', y);
+    fetchMock.mockResolvedValue(workDetail(mixedOrientationItems(500)));
+    const { wrapper, router } = await render();
+    const first = () => wrapper.get('article.work-media-card');
+    const original = first().attributes('data-position');
+    expect(Number(original)).toBeGreaterThan(50);
+    await first().get('a').trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.name).toBe('image');
+
+    // The pinned body keeps the same viewport rect even though the window reports zero.
+    vi.stubGlobal('scrollY', 0);
+    vi.stubGlobal('innerHeight', 700);
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    vi.stubGlobal('scrollY', y);
+    await router.replace('/f/creator/works/123');
+    await flushPromises();
+    window.dispatchEvent(new Event('scroll'));
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    expect(first().attributes('data-position')).toBe(original);
+  });
+
   it('virtualizes large measured grids in both fixed and justified modes and updates on scroll', async () => {
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1280);
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
