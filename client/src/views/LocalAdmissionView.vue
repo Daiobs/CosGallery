@@ -4,8 +4,8 @@
     <ol class="steps" aria-label="入库步骤"><li :class="{current:!batch}" :aria-current="!batch ? 'step' : undefined">1 选择图集</li><li :class="{current:batch?.state==='draft'}" :aria-current="batch?.state==='draft' ? 'step' : undefined">2 检查并确认</li><li :class="{current:batch&&batch.state!=='draft'}" :aria-current="batch&&batch.state!=='draft' ? 'step' : undefined">3 入库结果</li></ol>
     <AdmissionErrorNotice :error="error" /><p v-if="notice" role="status">{{ notice }}</p>
     <p v-if="pending" class="warning" role="status">执行回执尚未确认。原范围与选择已冻结，请查看并重试原提交，不要另建任务替代。</p>
-    <div v-if="!batch&&attentionBatches.length" class="status-strip"><strong>已有批次需要查看</strong><button v-for="entry in attentionBatches" :key="entry.id" :disabled="busy" @click="openBatch(entry.id)">{{ time(entry.createdAt) }} · {{ stateLabel(entry.state) }}</button></div>
-    <details class="recent task-tools"><summary>入库记录</summary><div class="section-heading"><h2>当前 / 最近导入批次</h2><button :disabled="busy||recentLoading" @click="loadRecent">刷新批次</button><button :disabled="busy || active" @click="startNew">选择新一批目录</button></div><p v-if="recentLoading">正在读取入库记录…</p><AdmissionErrorNotice v-else-if="recentError" :error="recentError" /><p v-else-if="recentRead&&!recent.length">还没有导入批次。</p><p v-else-if="!recentRead">入库记录尚未读取。</p><ul><li v-for="record in recent" :key="record.id"><button @click="openBatch(record.id)" :disabled="busy" :aria-pressed="batch?.id === record.id">{{ time(record.createdAt) }} · {{ record.totals.total }} 目录 · {{ stateLabel(record.state) }}</button></li></ul></details>
+    <div v-if="!batch&&attentionBatches.length" class="status-strip"><strong>已有批次需要查看</strong><button v-for="entry in attentionBatches" :key="entry.id" :disabled="busy" @click="openBatch(entry.id)">{{ time(entry.createdAt) }} · {{ stateLabel(entry) }}</button></div>
+    <details class="recent task-tools"><summary>入库记录</summary><div class="section-heading"><h2>当前 / 最近导入批次</h2><button :disabled="busy||recentLoading" @click="loadRecent">刷新批次</button><button :disabled="busy || active" @click="startNew">选择新一批目录</button></div><p v-if="recentLoading">正在读取入库记录…</p><AdmissionErrorNotice v-else-if="recentError" :error="recentError" /><p v-else-if="recentRead&&!recent.length">还没有导入批次。</p><p v-else-if="!recentRead">入库记录尚未读取。</p><ul><li v-for="record in recent" :key="record.id"><button @click="openBatch(record.id)" :disabled="busy" :aria-pressed="batch?.id === record.id">{{ time(record.createdAt) }} · {{ record.totals.total }} 目录 · {{ stateLabel(record) }}</button></li></ul></details>
     <section v-if="!batch" class="panel" aria-label="选择本地目录">
       <h2>选择这次要入库的图集</h2>
       <div v-if="availableVolumes.length" class="actions" data-test="admission-volume-selector">
@@ -66,7 +66,12 @@
       <div v-if="!directoryLoading&&directories?.items.length" class="stage-actions" :class="{'is-modal-open':anyModalOpen}"><div><span>将检查 {{ selectedNames.length }} 个目录</span><p v-if="previewing" class="hint stage-status-loading" role="status" data-test="single-previewing-hint"><span class="spinner" aria-hidden="true" />正在盘点所选图集并生成预览草稿（不执行入库）…</p><p v-if="previewBlockReason" id="single-preview-reason" class="action-reason">{{ previewBlockReason }}</p></div><button class="primary" data-test="admission-preview" aria-describedby="single-preview-reason" :disabled="busy || directoryLoading || !!directoryError || !!volumeDirectIngestDisabledReason || !!tooManyDirectoriesReason || !parent || !selectedNames.length" @click="preview"><span v-if="previewing" class="spinner spinner-on-primary" aria-hidden="true" />{{ busy ? '正在检查所选图集…' : '下一步：检查所选图集' }}</button></div>
     </section>
     <template v-if="batch">
-      <section class="panel" aria-label="批次状态"><div class="section-heading"><h2>{{ stateLabel(batch.state) }}</h2><button :disabled="busy" @click="refreshBatch()">读取最新状态</button></div><p v-if="batch.state!=='draft'" data-test="admission-execution-totals">{{ admissionExecutionSummary(batch.totals, items) }}</p><p v-else>{{ batch.totals.selected }} 确认接纳 · {{ batch.totals.skipped }} 跳过 · {{ batch.totals.deferred }} 暂缓</p><AdmissionCurrentTotals :totals="batch.currentTotals" /><p v-if="active" role="status">服务端正在执行。关闭页面不会取消；稍后通过“最近导入批次”继续查看。{{ pollFailures ? '暂时无法刷新，可手动读取最新状态。' : '' }}</p><p v-if="queueNotice" role="status" data-test="admission-queue-notice">{{ queueNotice }}</p><AdmissionErrorNotice :error="batch.error" :message="batch.errorMessage"><AdmissionBlockingBatchLink :batch="batch" /></AdmissionErrorNotice><details><summary>技术详情</summary><dl><dt>批次</dt><dd>{{ batch.id }}</dd><dt>原计划</dt><dd>{{ batch.planId || '尚未确认' }}</dd><dt>更新时间</dt><dd>{{ batch.updatedAt }}</dd><dt>输入根目录</dt><dd>{{ batch.inputRoot }}</dd></dl></details></section>
+      <section class="panel" aria-label="批次状态"><div class="section-heading"><h2>{{ stateLabel(batch) }}</h2><button :disabled="busy||refreshing||itemsLoading" @click="refreshBatch()">读取最新状态</button></div><p v-if="batch.state!=='draft'" data-test="admission-execution-totals">{{ admissionExecutionSummary(batch.totals, items) }}</p><p v-else>{{ batch.totals.selected }} 确认接纳 · {{ batch.totals.skipped }} 跳过 · {{ batch.totals.deferred }} 暂缓</p><AdmissionCurrentTotals :totals="batch.currentTotals" /><p v-if="batch.finalizing" role="status" data-test="batch-finalizing">图集已入库，正在核对原包与空目录的处理结果。</p><p v-else-if="active" role="status">服务端正在执行。关闭页面不会取消；稍后通过“最近导入批次”继续查看。{{ pollFailures ? '暂时无法刷新，可手动读取最新状态。' : '' }}</p><p v-if="queueNotice" role="status" data-test="admission-queue-notice">{{ queueNotice }}</p><AdmissionErrorNotice :error="batch.error" :message="batch.errorMessage"><AdmissionBlockingBatchLink :batch="batch" /></AdmissionErrorNotice><details><summary>技术详情</summary><dl><dt>批次</dt><dd>{{ batch.id }}</dd><dt>原计划</dt><dd>{{ batch.planId || '尚未确认' }}</dd><dt>更新时间</dt><dd>{{ batch.updatedAt }}</dd><dt>输入根目录</dt><dd>{{ batch.inputRoot }}</dd></dl></details></section>
+      <div v-if="detailsError||progressError" class="status-strip" role="alert" data-test="batch-sync-error">
+        <span>{{ detailsError||progressError }}{{ pollFailures>=3?'自动更新已暂停。':active||detailsError?'稍后自动重试。':'' }}</span>
+        <button type="button" :disabled="busy||itemsLoading||refreshing" @click="refreshBatch()">重新读取进度</button>
+      </div>
+      <p v-if="!active&&batch.parentCleanup" :class="batch.parentCleanup.status==='failed'?'error':'hint'" data-test="batch-parent-cleanup">{{ batch.parentCleanup.message }}</p>
       <section v-if="batch.state === 'draft'" class="panel" aria-label="预览与确认">
         <h2>先处理需要判断的图集，再查看入库确认</h2><p class="selection-summary">{{ selectedCount }} 个选择入库 · {{ deferredCount }} 个本次暂缓 · {{ skippedCount }} 个本次跳过</p><details class="hint"><summary>如何核对作品边界和对应关系</summary><p>候选不是已批准关系。单博主旧入口默认暂缓，可集中选择未发现候选的作品。复杂目录只按选中目录作为一套，不自动拆合；已有人工选择不会被自动更改。</p></details>
         <p v-if="items.some(item => item.suggestedAction)" class="hint">已保留未变化项目的上次选择，仍需本次确认。发生变化或无法复用的项目暂缓，不会自动执行。</p>
@@ -89,11 +94,11 @@
 
         <div class="stage-actions" :class="{'is-modal-open':anyModalOpen}"><div><span>{{ selectedCount }} 接纳 · {{ skippedCount }} 跳过 · {{ deferredCount }} 暂缓</span><p v-if="confirmationBlockReason" class="action-reason">{{ confirmationBlockReason }}</p></div><button class="primary" :disabled="busy || itemsLoading || !items.length || hasLaterCompletion" @click="showConfirmation = true">{{ pending ? '查看并重试原提交' : '查看入库确认' }}</button></div>
       </section>
-      <section v-else class="panel" aria-label="执行结果"><div class="section-heading"><h2>{{ active ? '正在处理本批图集' : '本批入库结果' }}</h2><RouterLink v-if="batch.totals.completed" class="primary gallery-link" :to="{name:'canonical-creator',params:{creatorId}}">查看本博主图库</RouterLink></div><button v-if="items.some(item=>['completed','skipped','skip'].includes(item.state))" @click="showCompletedResults=!showCompletedResults">{{ showCompletedResults ? '收起已完成项目' : '查看已完成与跳过项目' }}</button><p class="hint">优先显示待处理与当前去向；完成项目可按需展开，无需再次核对。</p><table v-if="resultItems.length"><thead><tr><th>目录</th><th>实际阶段</th><th>结果 / 后续</th></tr></thead><tbody><tr v-for="item in resultItems" :key="item.key"><td><label v-if="isUnstarted(item)" class="check"><input v-model="repreviewKeys" type="checkbox" :value="item.key" />{{ item.sourceRelativePath }}</label><span v-else>{{ item.sourceRelativePath }}</span></td><td>{{ isAdmissionCompletedLater(item)?'原状态：':'' }}{{ admissionItemPhase(item) }}</td><td><AdmissionCurrentDisposition :disposition="item.currentDisposition" :creator-id="creatorId" /><AdmissionErrorNotice :error="item.lastError" :message="item.errorMessage" :issue="item.executionIssue" /><RouterLink v-if="!isAdmissionCompletedLater(item)&&!active && batch.planId && item.nextAction==='review_files'" :to="{name:'local-review',query:{kind:'admission',planId:batch.planId,itemKey:item.key,creatorId}}">核对文件处置</RouterLink><p v-if="!isAdmissionCompletedLater(item)&&!active&&item.nextActionReason" class="hint">{{ item.nextActionReason }}</p><RouterLink v-if="!isAdmissionCompletedLater(item)&&item.postId" :to="{name:'canonical-work-gallery',params:{creatorId,postId:item.postId}}">查看已入库图集</RouterLink><span v-if="!isAdmissionCompletedLater(item)&&['skipped','deferred','skip','defer'].includes(item.state)">等待区文件保留</span></td></tr></tbody></table><div class="actions"><button v-if="!hasLaterCompletion&&['interrupted','failed','needs_review'].includes(batch.state)" :disabled="busy" class="primary" @click="showResume = true">核对后重试原计划</button><button v-if="!active" :disabled="busy || !repreviewKeys.length" @click="repreview">对选中的 {{ repreviewKeys.length }} 个未开始目录重新预览</button></div><p class="hint">可勾选未开始的具体目录单独重新预览，其他项保留。已有移动 / 索引检查点的目录只能继续原计划；不能忽略文件差异。仅当当前阶段允许时显示“核对文件处置”入口。</p></section>
+      <section v-else-if="!detailsError" class="panel" aria-label="执行结果"><div class="section-heading"><h2>{{ active ? '正在处理本批图集' : '本批入库结果' }}</h2><RouterLink v-if="batch.totals.completed" class="primary gallery-link" :to="{name:'canonical-creator',params:{creatorId}}">查看本博主图库</RouterLink></div><button v-if="items.some(item=>['completed','skipped','skip'].includes(item.state))" @click="showCompletedResults=!showCompletedResults">{{ showCompletedResults ? '收起已完成项目' : '查看已完成与跳过项目' }}</button><p class="hint">优先显示待处理与当前去向；完成项目可按需展开，无需再次核对。</p><table v-if="resultItems.length"><thead><tr><th>目录</th><th>实际阶段</th><th>结果 / 后续</th></tr></thead><tbody><tr v-for="item in resultItems" :key="item.key"><td><label v-if="isUnstarted(item)" class="check"><input v-model="repreviewKeys" type="checkbox" :value="item.key" />{{ item.sourceRelativePath }}</label><span v-else>{{ item.sourceRelativePath }}</span></td><td>{{ isAdmissionCompletedLater(item)?'原状态：':'' }}{{ admissionItemPhase(item) }}</td><td><AdmissionCurrentDisposition :disposition="item.currentDisposition" :creator-id="creatorId" /><AdmissionErrorNotice :error="item.lastError" :message="item.errorMessage" :issue="item.executionIssue" /><RouterLink v-if="!isAdmissionCompletedLater(item)&&!active&&!itemsLoading && batch.planId && item.nextAction==='review_files'" :to="{name:'local-review',query:{kind:'admission',planId:batch.planId,itemKey:item.key,creatorId}}">核对文件处置</RouterLink><p v-if="!isAdmissionCompletedLater(item)&&!active&&item.nextActionReason" class="hint">{{ item.nextActionReason }}</p><RouterLink v-if="!isAdmissionCompletedLater(item)&&item.postId" :to="{name:'canonical-work-gallery',params:{creatorId,postId:item.postId}}">查看已入库图集</RouterLink><span v-if="!isAdmissionCompletedLater(item)&&['skipped','deferred','skip','defer'].includes(item.state)">等待区文件保留</span></td></tr></tbody></table><div class="actions"><button v-if="!hasLaterCompletion&&['interrupted','failed','needs_review'].includes(batch.state)" :disabled="busy||itemsLoading||refreshing" class="primary" @click="showResume = true">核对后重试原计划</button><button v-if="!active" :disabled="busy || itemsLoading || refreshing || !repreviewKeys.length" @click="repreview">对选中的 {{ repreviewKeys.length }} 个未开始目录重新预览</button></div><p class="hint">可勾选未开始的具体目录单独重新预览，其他项保留。已有移动 / 索引检查点的目录只能继续原计划；不能忽略文件差异。仅当当前阶段允许时显示“核对文件处置”入口。</p></section>
     </template>
     <div v-if="duplicateBatchConfirmVisible" class="overlay"><section class="confirmation" role="dialog" v-admission-dialog="{ close: () => showDuplicateBatchConfirm = false, locked: false }" aria-modal="true" aria-label="确认批量处理同清单重复组" data-test="duplicate-batch-confirm-dialog"><h2>确认批量处理同清单重复组</h2><p>以下 {{ duplicateBatchPlans.length }} 组均满足<strong>净图/视频数、净体积与非广告文件清单签名完全一致</strong>、直接精确/强候选匹配，且无分篇/版本/日期差异或路径冲突。确认后仅更新当前未提交草稿，不删除等待区文件，可随时撤销。</p><div class="confirmation-list"><article v-for="plan in duplicateBatchPlans" :key="`${plan.batchId}:${plan.clusterId}`"><strong>保留：{{ plan.keeper.item.sourceRelativePath }}</strong><small>正片 {{ plan.netImages }}P / {{ plan.videos }}V · {{ size(plan.netBytes) }} · 文件清单与净体积完全一致</small><small v-for="peer in plan.toSkip" :key="peer.item.key">跳过：{{ peer.item.sourceRelativePath }}</small></article></div><div class="actions"><button type="button" data-test="duplicate-batch-cancel" @click="showDuplicateBatchConfirm=false">取消</button><button type="button" class="primary" data-test="duplicate-batch-confirm" :disabled="draftLocked" @click="confirmBatchResolveDuplicates">确认更新 {{ duplicateBatchPlans.length }} 组草稿</button></div></section></div>
-    <div v-if="showConfirmation && batch" class="overlay"><section class="confirmation" role="dialog" v-admission-dialog="{ close: () => showConfirmation = false, locked: busy }" aria-modal="true" aria-label="确认本批接纳"><h2>确认本批实际操作</h2><AdmissionErrorNotice :error="error" /><p>{{ selectedCount }} 个目录接纳 · {{ skippedCount }} 跳过 · {{ deferredCount }} 暂缓。跳过 / 暂缓不删除文件。</p><div class="confirmation-list"><article v-for="item in items" :key="item.key"><strong>{{ item.sourceRelativePath }}</strong><span>{{ actionLabels[actionFor(item).action] }}<template v-if="selectedWorks[item.key]"> → {{ selectedWorks[item.key].title }}</template><template v-if="actionFor(item).sameAsKey"> → {{ items.find(other => other.key === actionFor(item).sameAsKey)?.sourceRelativePath }}</template></span><small v-if="isSelected(item)">{{ item.targetPath }}</small><small v-if="actionFor(item).primary">将此副本设为主副本</small><small v-for="ad in actionFor(item).approvedAds" :key="ad">{{ recycleAds?'广告送入Windows回收站：':'按原请求移至可恢复附件区：' }}{{ ad }}</small></article></div><AdmissionAcquisitionPolicy :retry="!!pending" /><p>按列出的目标移动接纳目录，原目录名与内部结构保持；具体广告按上方方式处理，其余文件保留。</p><label class="check"><input v-model="confirmChecked" type="checkbox" />确认上述目录范围、作品选择及跳过 / 暂缓项；当前文件没有继续写入</label><label v-if="adsCount" class="check warning"><input v-model="adsChecked" type="checkbox" />另行确认上面列出的 {{ adsCount }} 个附件是广告，{{ recycleAds?'允许送入Windows回收站':'沿用原请求移至可恢复附件区' }}，其余保留</label><p v-if="selectionError" class="error">{{ selectionError }}</p><p v-if="executeBlockReason" class="action-reason">{{ executeBlockReason }}</p><div class="actions"><button :disabled="busy" @click="showConfirmation=false">返回修改</button><button class="primary" data-test="admission-execute" :disabled="busy || !confirmChecked || (adsCount > 0 && !adsChecked) || !!selectionError" @click="execute">{{ busy ? '正在提交…' : pending ? '重试原请求' : `确认入库 ${selectedCount} 个目录` }}</button></div></section></div>
-    <div v-if="showResume" class="overlay"><section class="confirmation" role="dialog" v-admission-dialog="{ close: () => showResume = false, locked: busy }" aria-modal="true" aria-label="继续原计划"><h2>重试原计划待审核与未完成项</h2><p>本次会重试原计划中待审核、等待依赖及尚未完成的接纳项，重新验证检查点、实际文件与活动任务。人工暂缓保持，已完成项不再移动；异常未解决时仍保留结果供核对。</p><div class="actions"><button :disabled="busy" @click="showResume=false">取消</button><button :disabled="busy||hasLaterCompletion" @click="resume">确认重试原计划</button></div></section></div>
+    <div v-if="showConfirmation && batch" class="overlay"><section class="confirmation" role="dialog" v-admission-dialog="{ close: () => showConfirmation = false, locked: busy }" aria-modal="true" aria-label="确认本批接纳"><h2>确认本批实际操作</h2><AdmissionErrorNotice :error="error" /><p>{{ selectedCount }} 个目录接纳 · {{ skippedCount }} 跳过 · {{ deferredCount }} 暂缓。跳过 / 暂缓不删除文件。</p><div class="confirmation-list"><article v-for="item in items" :key="item.key"><strong>{{ item.sourceRelativePath }}</strong><span>{{ actionLabels[actionFor(item).action] }}<template v-if="selectedWorks[item.key]"> → {{ selectedWorks[item.key].title }}</template><template v-if="actionFor(item).sameAsKey"> → {{ items.find(other => other.key === actionFor(item).sameAsKey)?.sourceRelativePath }}</template></span><small v-if="isSelected(item)">{{ item.targetPath }}</small><small v-if="actionFor(item).primary">将此副本设为主副本</small><small v-for="ad in actionFor(item).approvedAds" :key="ad">{{ recycleAds?'广告送入Windows回收站：':'按原请求移至可恢复附件区：' }}{{ ad }}</small></article></div><AdmissionAcquisitionPolicy :retry="!!pending" /><p>按列出的目标移动接纳目录，原目录名与内部结构保持；具体广告按上方方式处理，其余文件保留。</p><label class="check"><input v-model="confirmChecked" type="checkbox" />确认上述目录范围、作品选择及跳过 / 暂缓项；当前文件没有继续写入</label><label v-if="adsCount" class="check warning"><input v-model="adsChecked" type="checkbox" />另行确认上面列出的 {{ adsCount }} 个附件是广告，{{ recycleAds?'允许送入Windows回收站':'沿用原请求移至可恢复附件区' }}，其余保留</label><p v-if="selectionError" class="error">{{ selectionError }}</p><p v-if="executeBlockReason" class="action-reason">{{ executeBlockReason }}</p><div class="actions"><button :disabled="busy" @click="showConfirmation=false">返回修改</button><button class="primary" data-test="admission-execute" :disabled="busy || refreshing || itemsLoading || !confirmChecked || (adsCount > 0 && !adsChecked) || !!selectionError" @click="execute">{{ busy ? '正在提交…' : pending ? '重试原请求' : `确认入库 ${selectedCount} 个目录` }}</button></div></section></div>
+    <div v-if="showResume" class="overlay"><section class="confirmation" role="dialog" v-admission-dialog="{ close: () => showResume = false, locked: busy }" aria-modal="true" aria-label="继续原计划"><h2>重试原计划待审核与未完成项</h2><p>本次会重试原计划中待审核、等待依赖及尚未完成的接纳项，重新验证检查点、实际文件与活动任务。人工暂缓保持，已完成项不再移动；异常未解决时仍保留结果供核对。</p><div class="actions"><button :disabled="busy" @click="showResume=false">取消</button><button :disabled="busy||refreshing||itemsLoading||!!detailsError||hasLaterCompletion" @click="resume">确认重试原计划</button></div></section></div>
   </section>
 </template>
 
@@ -239,7 +244,7 @@ const filteredDirectories = computed(() => {
 });
 const repreviewKeys = ref<string[]>([]), showCompletedResults=ref(false), recentLoading=ref(false),recentRead=ref(false),recentError=ref(''),directoryError=ref('');
 let recentRequest=0;
-const attentionBatches=computed(()=>recent.value.filter(entry=>['queued','running','interrupted'].includes(entry.state)).slice(0,3));
+const attentionBatches=computed(()=>recent.value.filter(entry=>entry.finalizing||['queued','running','interrupted'].includes(entry.state)).slice(0,3));
 const previewBlockReason=computed(()=>volumeDirectIngestDisabledReason.value||tooManyDirectoriesReason.value||(busy.value?'正在处理当前请求，请稍候。':directoryLoading.value?'正在读取目录，请稍候。':directoryError.value?'目录读取失败，请刷新当前目录后继续。':!parent.value?'先选择本博主的等待区文件夹。':!selectedNames.value.length?'尚未选择作品目录。':''));
 const confirmationBlockReason=computed(()=>busy.value?'正在处理当前请求。':itemsLoading.value?'正在读取预览摘要。':hasLaterCompletion.value?'旧范围有后续完成项，请查看后续结果。':!items.value.length?'当前没有已读取的预览目录。':'');
 const executeBlockReason=computed(()=>busy.value?'正在提交，请勿重复操作。':selectionError.value||(!confirmChecked.value?'请核对并确认目录范围及作品选择。':adsCount.value&&!adsChecked.value?'请另行确认列出的具体广告处置。':''));
@@ -249,12 +254,22 @@ const isUnstarted = (item: AdmissionItem) => !isAdmissionCompletedLater(item)&&i
 const pending = ref<AdmissionExecuteInput | null>(null), pollFailures = ref(0); let mutationToken = 0, directoryRequest = 0, generation = 0, timer: ReturnType<typeof setTimeout> | undefined, disposed = false, pageActive = true, wasDeactivated = false, adRulesStampAtLoad = getAdvertisementRulesMutationStamp(); const pageSize = 20;
 const groups = { A: '新独立作品候选', B: '已有作品候选，待本次确认', C: '已有同套 / 额外副本待选', D: '冲突 / 需要确认' };
 const actionLabels: Record<AdmissionActionKind,string> = { new: '新独立作品', existing:'复用已有作品', 'same-as':'与本批另一目录同套', skip:'跳过', defer:'暂缓' };
-const stateLabel = (state: AdmissionState) => ({draft:'预览草稿 · 未执行',queued:'已提交',running:'运行中',completed:'已完成',needs_review:'待审核',interrupted:'已中断 · 可核对后继续',failed:'执行失败'}[state]);
+const stateLabel = ({state, finalizing}: AdmissionBatch) => finalizing ? '已入库 · 正在收尾' : ({draft:'预览草稿 · 未执行',queued:'已提交',running:'运行中',completed:'已完成',needs_review:'待审核',interrupted:'已中断 · 可核对后继续',failed:'执行失败'}[state]);
 
 const size = (bytes: number) => bytes >= 1024**3 ? `${(bytes/1024**3).toFixed(2)} GiB` : bytes >= 1024**2 ? `${(bytes/1024**2).toFixed(1)} MiB` : `${bytes} B`;
 const time = (value: string) => new Date(value).toLocaleString('zh-CN', { hour12:false });
-const active = computed(() => batch.value ? ['queued','running'].includes(batch.value.state) : false);
-const queueNotice = computed(() => batch.value?.state!=='draft'&&batch.value ? admissionQueueNotice(active.value, items.value, [{...batch.value,items:items.value}]) : '');
+const active = computed(() => !!batch.value && (!!batch.value.finalizing || ['queued','running'].includes(batch.value.state)));
+const refreshing = ref(false);
+const detailsError = ref('');
+const progressError = ref('');
+function resetProgress() {
+  refreshing.value=false;
+  itemsLoading.value=false;
+  detailsError.value='';
+  progressError.value='';
+  pollFailures.value=0;
+}
+const queueNotice = computed(() => !detailsError.value&&!itemsLoading.value&&batch.value?.state!=='draft'&&batch.value ? admissionQueueNotice(active.value, items.value, [{...batch.value,items:items.value}]) : '');
 const draftLocked = computed(() => busy.value || itemsLoading.value || !!pending.value || batch.value?.state !== 'draft');
 const filteredItems = computed(() => {
   const matched = items.value.filter(item => (group.value === 'all' || item.group === group.value) && matchesIssueFilter(item, issueFilter.value));
@@ -378,7 +393,23 @@ function rememberPending(value: AdmissionExecuteInput | null) { pending.value=va
 function restorePending() { pending.value=null; if(!batch.value) return; try { const raw=localStorage.getItem(storageKey(batch.value.id)); if(!raw) return; const parsed: unknown=JSON.parse(raw); if(!parsed||typeof parsed!=='object'||!('requestKey' in parsed)||typeof parsed.requestKey!=='string'||!('confirmed' in parsed)||parsed.confirmed!==true||!('actions' in parsed)||!Array.isArray(parsed.actions)||!('acceptExistingVersion' in parsed)||typeof parsed.acceptExistingVersion!=='boolean') return; const safeActions: AdmissionAction[]=[]; for(const value of parsed.actions) { if(!value||typeof value!=='object'||typeof value.key!=='string'||!['new','existing','same-as','skip','defer'].includes(value.action)) return; safeActions.push(value as AdmissionAction); } pending.value={requestKey:parsed.requestKey,confirmed:true,actions:safeActions,acceptExistingVersion:parsed.acceptExistingVersion,...('adsConfirmed' in parsed&&parsed.adsConfirmed===true?{adsConfirmed:true}:{}),...('advertisementDisposition' in parsed&&parsed.advertisementDisposition==='recycle_bin'?{advertisementDisposition:'recycle_bin'}:{})}; for(const action of safeActions) actions[action.key]=action; } catch { /* A malformed local retry copy cannot authorize execution. */ } }
 function confirmNewGroup() { if(draftLocked.value)return; for(const item of items.value.filter(item=>isAdmissionSafeCandidate(item)&&actions[item.key]?.action==='defer')) actions[item.key]={...admissionAction(item,'new',actions[item.key]),reason:'用户在确认页选择新独立作品'}; adsChecked.value=false; }
 function stopPoll() { if(timer)clearTimeout(timer); timer=undefined; }
-function schedulePoll() { stopPoll(); if(!active.value||disposed||!pageActive||!routeCurrent.value||pollFailures.value>=3)return; timer=setTimeout(()=>void refreshBatch(true),2500); }
+function schedulePoll() {
+  stopPoll();
+  if((active.value||detailsError.value)&&!disposed&&pageActive&&routeCurrent.value&&pollFailures.value<3&&!document.hidden)
+    timer=setTimeout(()=>void refreshBatch(true),2500);
+}
+async function syncItems(id:string,current:number) {
+  try {
+    await loadItems(id,current);
+    if(current===generation&&!disposed)detailsError.value='';
+  } catch(cause) {
+    if(current!==generation||disposed)return;
+    if(batch.value?.state==='draft')throw cause;
+    items.value=[];
+    repreviewKeys.value=[];
+    detailsError.value='目录明细未同步。';
+  }
+}
 async function loadItems(id: string, current = generation) {
   const scopeCreatorId = batch.value?.creatorId ?? creatorId.value;
   const previousEntries: DraftEntry[] = items.value
@@ -391,7 +422,8 @@ async function loadItems(id: string, current = generation) {
     while(all.length<total) {
       const result=await api.fetchAdmissionItems(id,next++,100);
       if(current!==generation||disposed)return;
-      all.push(...result.items);total=result.total;if(!result.items.length)break;
+      all.push(...result.items);total=result.total;
+      if(!result.items.length&&all.length<total)throw new Error('目录明细不完整，请重新读取。');
     }
     if(current!==generation||disposed)return;
     items.value=all;
@@ -452,17 +484,43 @@ async function saveRoot() {
   if(current===generation&&!disposed&&!error.value)await browse();
 }
 async function loadSources(next=1) { const current=generation,id=creatorId.value;try { const result=await fetchSourceEvidence(id,next);if(current!==generation||disposed)return; const confirmed=result.items.filter(source=>source.identityState==='confirmed'&&source.creatorId===creatorId.value); sources.value=next===1?confirmed:[...sources.value,...confirmed]; sourcePage.value=next; sourceHasMore.value=next*result.limit<result.total; } catch(cause) { if(current!==generation||disposed)return;notice.value=`可选来源资料暂时无法读取，可先本地接纳：${cause instanceof Error?cause.message:'网络错误'}`; } }
-async function openBatch(id: string) { showCompletedResults.value=false;showDuplicateBatchConfirm.value=false;previewing.value=false;error.value=''; stopPoll(); const current=++generation;batch.value=null;items.value=[];directories.value=null;pending.value=null;undoStack.value=[];focusedItemKey.value='';page.value=1;group.value='all';issueFilter.value='all';sortMode.value='triage';confirmChecked.value=false;adsChecked.value=false; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; if(result.creatorId!==creatorId.value)throw new Error('批次不属于当前博主'); if(result.collectionId){await router.replace({name:'local-admission-workspace',query:admissionScopeQuery(route.query,{collection:result.collectionId}),hash:route.hash});return;}batch.value=result;repreviewKeys.value=[]; creatorName.value=result.creatorName; for(const key of Object.keys(actions))delete actions[key]; for(const key of Object.keys(selectedWorks))delete selectedWorks[key]; await loadItems(id,current); if(current!==generation||disposed)return;restorePending(); if(result.state!=='draft')rememberPending(null); await router.replace({query:admissionScopeQuery(route.query,{batch:id}),hash:typeof route.query.batch==='string'&&route.query.batch!==id?'':route.hash}); pollFailures.value=0;schedulePoll(); } catch(cause) { if(current===generation)error.value=cause instanceof Error?cause.message:'批次读取失败'; } }
-function notifyIfBatchCompleted(prevState: AdmissionState, prevCompleted: number, result: AdmissionBatch) {
+async function openBatch(id: string) { resetProgress();showCompletedResults.value=false;showDuplicateBatchConfirm.value=false;previewing.value=false;error.value=''; stopPoll(); const current=++generation;batch.value=null;items.value=[];directories.value=null;pending.value=null;undoStack.value=[];focusedItemKey.value='';page.value=1;group.value='all';issueFilter.value='all';sortMode.value='triage';confirmChecked.value=false;adsChecked.value=false; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; if(result.creatorId!==creatorId.value)throw new Error('批次不属于当前博主'); if(result.collectionId){await router.replace({name:'local-admission-workspace',query:admissionScopeQuery(route.query,{collection:result.collectionId}),hash:route.hash});return;}batch.value=result;repreviewKeys.value=[]; creatorName.value=result.creatorName; for(const key of Object.keys(actions))delete actions[key]; for(const key of Object.keys(selectedWorks))delete selectedWorks[key]; await syncItems(id,current); if(current!==generation||disposed)return;restorePending(); if(result.state!=='draft')rememberPending(null); await router.replace({query:admissionScopeQuery(route.query,{batch:id}),hash:typeof route.query.batch==='string'&&route.query.batch!==id?'':route.hash}); if(current===generation&&!disposed){pollFailures.value=detailsError.value?1:0;schedulePoll();} } catch(cause) { if(current===generation)error.value=cause instanceof Error?cause.message:'批次读取失败'; } }
+function notifyIfBatchCompleted(prevState: AdmissionState, prevCompleted: number, result: AdmissionBatch, finishedFinalizing=false) {
   const newlyCompleted =
     result.totals.completed > prevCompleted
     || (prevState !== 'completed' && result.state === 'completed')
     || (prevState !== result.state && ['needs_review', 'interrupted', 'failed'].includes(result.state) && result.totals.completed > 0);
-  if (newlyCompleted) {
+  if (newlyCompleted || finishedFinalizing) {
     notifyAdmissionPipelineUpdated({ sourceTab: 'local', reason: 'local_batch_completed' });
   }
 }
-async function refreshBatch(poll=false) { if(!batch.value)return; const id=batch.value.id,current=generation,prevState=batch.value.state,prevCompleted=batch.value.totals.completed; try { const result=await api.fetchAdmissionBatch(id); if(current!==generation||disposed)return; const changed=batch.value.updatedAt!==result.updatedAt||batch.value.state!==result.state||JSON.stringify(batch.value.totals)!==JSON.stringify(result.totals)||JSON.stringify(batch.value.currentTotals)!==JSON.stringify(result.currentTotals);batch.value=result; pollFailures.value=0; if(result.state!=='draft')rememberPending(null); notifyIfBatchCompleted(prevState,prevCompleted,result); if(!poll||changed)await loadItems(id,current); schedulePoll(); } catch(cause) { if(current!==generation)return; pollFailures.value++; if(!poll||pollFailures.value>=3)error.value=cause instanceof Error?cause.message:'状态读取失败'; schedulePoll(); } }
+async function refreshBatch(poll=false) {
+  if(!batch.value||refreshing.value||itemsLoading.value||busy.value)return;
+  const previous=batch.value,current=generation;
+  stopPoll();
+  refreshing.value=true;
+  try {
+    const result=await api.fetchAdmissionBatch(previous.id);
+    if(current!==generation||disposed)return;
+    const changed=previous.updatedAt!==result.updatedAt||previous.state!==result.state
+      ||!!previous.finalizing!==!!result.finalizing
+      ||JSON.stringify(previous.totals)!==JSON.stringify(result.totals)
+      ||JSON.stringify(previous.currentTotals)!==JSON.stringify(result.currentTotals);
+    batch.value=result;
+    if(result.state!=='draft')rememberPending(null);
+    notifyIfBatchCompleted(previous.state,previous.totals.completed,result,!!previous.finalizing&&!result.finalizing);
+    if(!poll||changed||detailsError.value)await syncItems(result.id,current);
+    if(current!==generation||disposed)return;
+    progressError.value='';
+    pollFailures.value=detailsError.value?pollFailures.value+1:0;
+  } catch(cause) {
+    if(current!==generation||disposed)return;
+    pollFailures.value++;
+    if(!poll||pollFailures.value>=3)progressError.value=cause instanceof Error?cause.message:'状态读取失败';
+  } finally {
+    if(current===generation&&!disposed){refreshing.value=false;schedulePoll();}
+  }
+}
 async function handleAdRulesChanged(msg:string) { showDuplicateBatchConfirm.value=false; undoStack.value=[]; adsChecked.value=false; confirmChecked.value=false; await refreshBatch(false); notice.value=msg; }
 async function preview() {
   if(busy.value||tooManyDirectoriesReason.value)return; const token=++mutationToken; busy.value=true;previewing.value=true;error.value='';
@@ -475,12 +533,12 @@ async function preview() {
   finally{if(!disposed&&token===mutationToken){busy.value=false;previewing.value=false;}}
 }
 async function execute() {
-  if(!batch.value||busy.value||hasLaterCompletion.value)return; const token=++mutationToken,id=batch.value.id,prevState=batch.value.state,prevCompleted=batch.value.totals.completed;busy.value=true;error.value='';
+  if(!batch.value||busy.value||refreshing.value||itemsLoading.value||detailsError.value||hasLaterCompletion.value)return; const token=++mutationToken,id=batch.value.id,prevState=batch.value.state,prevCompleted=batch.value.totals.completed;busy.value=true;error.value='';
   try {
     const input=pending.value??{requestKey:crypto.randomUUID(),confirmed:true as const,advertisementDisposition:'recycle_bin' as const,acceptExistingVersion:acceptExistingVersion.value,actions:admissionPayload(items.value.map(item=>({item,action:actionFor(item)})),acceptExistingVersion.value),...(adsCount.value?{adsConfirmed:true as const}:{})};
     rememberPending(input);const result=await api.executeAdmission(id,input);
     if(disposed||token!==mutationToken)return;
-    batch.value=result;rememberPending(null);showConfirmation.value=false;notifyIfBatchCompleted(prevState,prevCompleted,result);await loadItems(id);schedulePoll();await loadRecent();
+    batch.value=result;rememberPending(null);showConfirmation.value=false;notifyIfBatchCompleted(prevState,prevCompleted,result);await syncItems(id,generation);if(disposed||token!==mutationToken)return;pollFailures.value=detailsError.value?1:0;schedulePoll();void loadRecent();
   }catch(cause){
     if(disposed||token!==mutationToken)return;
     error.value=cause instanceof RequestError&&cause.status===413?'本批确认内容超过上限，请分小批；服务端未接受本次执行。':cause instanceof Error?cause.message:'执行回执未确认';
@@ -488,18 +546,31 @@ async function execute() {
   }finally{if(!disposed&&token===mutationToken)busy.value=false;}
 }
 async function resume() {
-  if(!batch.value||busy.value||hasLaterCompletion.value)return;const token=++mutationToken,id=batch.value.id,prevState=batch.value.state,prevCompleted=batch.value.totals.completed,key=`${storageKey(id)}:resume`;busy.value=true;error.value='';
+  if(!batch.value||busy.value||refreshing.value||itemsLoading.value||detailsError.value||hasLaterCompletion.value)return;const token=++mutationToken,current=generation,id=batch.value.id,prevState=batch.value.state,prevCompleted=batch.value.totals.completed,key=`${storageKey(id)}:resume`;busy.value=true;error.value='';
   let requestKey:string;
   try {requestKey=localStorage.getItem(key)||crypto.randomUUID();localStorage.setItem(key,requestKey);}catch{requestKey=crypto.randomUUID();}
+  const clearReceipt=()=>{
+    try{if(localStorage.getItem(key)===requestKey)localStorage.removeItem(key);}catch{/* Server receipt persists. */}
+  };
   try {
     const result=await api.resumeAdmission(id,{requestKey,confirmed:true});
-    try{localStorage.removeItem(key);}catch{/* The acknowledged receipt is also persisted server-side. */}
-    if(disposed||token!==mutationToken)return;
-    batch.value=result;showResume.value=false;notifyIfBatchCompleted(prevState,prevCompleted,result);pollFailures.value=0;schedulePoll();
+    clearReceipt();
+    if(disposed||token!==mutationToken||current!==generation)return;
+    batch.value=result;
+    showResume.value=false;
+    notifyIfBatchCompleted(prevState,prevCompleted,result);
+    if(result.state!=='queued'&&result.state!=='running'){
+      await syncItems(id,current);
+      if(disposed||token!==mutationToken||current!==generation)return;
+      repreviewKeys.value=repreviewKeys.value.filter(key=>items.value.some(item=>item.key===key&&isUnstarted(item)));
+    }
+    progressError.value='';
+    pollFailures.value=detailsError.value?1:0;
+    schedulePoll();
   }catch(cause){
-    if(cause instanceof RequestError&&[400,403,404,409,413,422].includes(cause.status)){try{localStorage.removeItem(key);}catch{/* No business write was accepted. */}}
-    if(!disposed&&token===mutationToken)error.value=cause instanceof Error?cause.message:'继续失败';
-  }finally{if(!disposed&&token===mutationToken)busy.value=false;}
+    if(cause instanceof RequestError&&[400,403,404,409,413,422].includes(cause.status))clearReceipt();
+    if(!disposed&&token===mutationToken&&current===generation)error.value=cause instanceof Error?cause.message:'继续失败';
+  }finally{if(!disposed&&token===mutationToken&&current===generation)busy.value=false;}
 }
 async function repreview() {
   if(!batch.value||busy.value)return;const token=++mutationToken,id=batch.value.id;busy.value=true;error.value='';
@@ -512,7 +583,7 @@ async function repreview() {
   }catch(cause){if(!disposed&&token===mutationToken)error.value=cause instanceof Error?cause.message:'重新预览失败';}
   finally{if(!disposed&&token===mutationToken)busy.value=false;}
 }
-async function startNew() { stopPoll();generation++;busy.value=false;previewing.value=false;batch.value=null;items.value=[];pending.value=null;undoStack.value=[];focusedItemKey.value='';confirmChecked.value=false;adsChecked.value=false;showConfirmation.value=false;showDuplicateBatchConfirm.value=false;await router.replace({query:admissionScopeQuery(route.query),hash:''});await browse(); }
+async function startNew() { stopPoll();resetProgress();generation++;busy.value=false;previewing.value=false;batch.value=null;items.value=[];pending.value=null;undoStack.value=[];focusedItemKey.value='';confirmChecked.value=false;adsChecked.value=false;showConfirmation.value=false;showDuplicateBatchConfirm.value=false;await router.replace({query:admissionScopeQuery(route.query),hash:''});await browse(); }
 function refreshDraftIfAdRulesMutated() {
   if (disposed || !pageActive || !routeCurrent.value || (typeof document !== 'undefined' && document.hidden)) return;
   if (!batch.value || batch.value.state !== 'draft' || busy.value || itemsLoading.value || pending.value) return;
@@ -524,7 +595,9 @@ function refreshDraftIfAdRulesMutated() {
   void refreshBatch(false);
 }
 function handleVisibilityChange() {
-  if (typeof document !== 'undefined' && !document.hidden) {
+  if (document.hidden)stopPoll();
+  else {
+    schedulePoll();
     refreshDraftIfAdRulesMutated();
   }
 }
@@ -539,7 +612,7 @@ onDeactivated(()=>{showDuplicateBatchConfirm.value=false;pageActive=false;wasDea
 onActivated(()=>{pageActive=true;if(!wasDeactivated||!routeCurrent.value||!batch.value||busy.value)return;if(batch.value.state!=='draft')void refreshBatch(true);else refreshDraftIfAdRulesMutated();});
 watch(()=>route.query.batch,id=>{if(typeof id==='string'&&id!==batch.value?.id){mutationToken++;busy.value=false;previewing.value=false;void openBatch(id);}else if(id===undefined&&batch.value){mutationToken++;busy.value=false;previewing.value=false;void startNew();}});
 watch(()=>route.params.creatorId,async()=>{
-  const current=++generation;mutationToken++;stopPoll();busy.value=false;previewing.value=false;showConfirmation.value=false;showResume.value=false;showDuplicateBatchConfirm.value=false;userSelectedVolume.value=false;
+  const current=++generation;mutationToken++;stopPoll();resetProgress();busy.value=false;previewing.value=false;showConfirmation.value=false;showResume.value=false;showDuplicateBatchConfirm.value=false;userSelectedVolume.value=false;
   batch.value=null;items.value=[];creatorName.value='';directories.value=null;parent.value='';selectedNames.value=[];
   recent.value=[];recentRead.value=false;recentError.value='';directoryError.value='';sources.value=[];sourcePage.value=1;sourceHasMore.value=false;pending.value=null;pickerKey.value=null;
   confirmChecked.value=false;adsChecked.value=false;error.value='';notice.value='';

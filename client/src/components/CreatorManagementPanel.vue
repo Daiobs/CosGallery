@@ -22,7 +22,17 @@
       </section>
       <section><h3>已知待收录 · {{ detail.missingWorks }}</h3><p v-if="!detail.missing.length" class="hint">{{ detail.remoteWorks ? '当前账本没有已知缺失作品。' : '尚无来源作品可供比较。' }}</p><ul class="records"><li v-for="work in detail.missing" :key="work.workId">{{ work.sourceOrderLabel ?? (work.sourceOrder === null ? '未编号' : `NO.${work.sourceOrder}`) }} · {{ work.title }}<small>{{ sourceLabel(work.source) }}</small></li></ul></section>
       <section><h3>待核查 · {{ detail.unresolvedLocalWorks }}</h3><p v-if="!detail.unresolved.length" class="hint">当前没有待核查本地作品。</p><ul class="records"><li v-for="(folder,index) in detail.unresolved" :key="`${folder.relativePath}:${index}`"><strong>{{ folder.folderName }}</strong><small>{{ folder.relativePath }} · {{ folder.status === 'ambiguous' ? '对应存在歧义' : '尚未确认对应' }}</small></li></ul></section>
-      <section><h3>本地入库记录</h3><p v-if="historyError" class="error">{{ historyError }}</p><p v-else-if="historyLoading" class="hint">正在读取…</p><p v-else-if="!history.length" class="hint">暂无网页本地接纳记录；此处不是跨来源统一执行历史。</p><ul class="records"><li v-for="batch in history" :key="batch.id"><a :href="batch.collectionId ? `/creator-admission/local?collection=${encodeURIComponent(batch.collectionId)}` : `/creator-admission/local/${detail.id}?batch=${encodeURIComponent(batch.id)}`">{{ formatTime(batch.createdAt) }} · {{ batchLabel(batch.state) }}</a><small>{{ batch.totals.completed }} 已完成 / {{ batch.totals.total }} 个目录</small></li></ul><p v-if="historyTotal > history.length" class="hint">展示最近 {{ history.length }} 项，共 {{ historyTotal }} 项；进入入库记录可继续查看。</p></section>
+      <section><h3>本地入库记录</h3><p v-if="historyError" class="error">{{ historyError }}</p><p v-else-if="historyLoading" class="hint">正在读取…</p><p v-else-if="!history.length" class="hint">暂无网页本地接纳记录；此处不是跨来源统一执行历史。</p>
+        <ul class="records">
+          <li v-for="batch in history" :key="batch.id">
+            <a :href="batch.collectionId ? `/creator-admission/local?collection=${encodeURIComponent(batch.collectionId)}` : `/creator-admission/local/${detail.id}?batch=${encodeURIComponent(batch.id)}`">
+              {{ formatTime(batch.createdAt) }} · {{ batch.finalizing ? '已入库 · 正在收尾' : batchLabel(batch.state) }}
+            </a>
+            <small>{{ batch.totals.completed }} 已完成 / {{ batch.totals.total }} 个目录</small>
+          </li>
+        </ul>
+        <p v-if="historyTotal > history.length" class="hint">展示最近 {{ history.length }} 项，共 {{ historyTotal }} 项；进入入库记录可继续查看。</p>
+      </section>
     </div>
     <form v-if="creatorId === null || (detail && tab === 'profile')" id="creator-content-profile" role="tabpanel" aria-labelledby="creator-tab-profile" class="tab-body profile-form" @submit.prevent="saveProfile">
       <p v-if="editingLoading" role="status">正在读取可编辑资料…</p>
@@ -57,7 +67,11 @@
       </section>
     </form>
     <form v-if="detail && tab === 'directories'" id="creator-content-directories" role="tabpanel" aria-labelledby="creator-tab-directories" class="tab-body" @submit.prevent="saveDirectories">
-      <div class="quick-links"><a :href="`/creator-admission/local/${detail.id}`">为该博主入库</a></div><p class="hint">仅进入既有入库页面，并带入该博主身份。</p><p v-if="editingLoading" role="status">正在读取目录设置…</p>
+      <div v-if="canEdit && detail.isActive" class="quick-links">
+        <a :href="`/creator-admission/local/${detail.id}`">为该博主入库</a>
+        <p class="hint">带入当前博主，前往本地入库页选择图集。</p>
+      </div>
+      <p v-if="editingLoading" role="status">正在读取目录设置…</p>
       <fieldset :disabled="busy || !canEdit || !editing"><h3>已关联目录</h3><p v-if="!selectedFolders.length" class="hint">尚未选择本地目录。</p><ul class="editable-list"><li v-for="folder in selectedFolders" :key="folder.id"><span>{{ folder.folderPath }}<small>{{ folder.workCount }} 套 · {{ linkedLabel(folder.matchStatus) }}</small></span><button type="button" @click="linkedFolderIds=linkedFolderIds.filter(id=>id!==folder.id)">拟解除</button></li></ul><div class="inline-input"><label>可关联目录<select v-model="folderInput"><option :value="null">选择未关联目录</option><option v-for="folder in availableFolders" :key="folder.id" :value="folder.id">{{ folder.folderPath }} · {{ folder.workCount }} 套</option></select></label><button type="button" :disabled="folderInput===null" @click="stageFolder">拟关联</button></div>
         <h3>首选入库目录</h3><p v-if="editing?.destination" :class="['hint',{'error': destinationUnavailable}]">{{ editing.destination.message }}<template v-if="editing.destination.resolvedCreatorDirectory">：{{ editing.destination.resolvedCreatorDirectory }}</template></p><label>首选目录<select v-model="preferredFolderId"><option :value="null">不显式选择（沿用有效回退规则）</option><option v-for="folder in destinationOptions" :key="folder.id" :value="folder.id" :disabled="!folder.valid">{{ folder.path }}{{ folder.valid ? '' : ` · ${folder.reason}` }}</option></select></label><p v-if="invalidPreferred" class="error">首选目录不在保存后的有效关联范围内，请重新选择或取消首选。</p>
         <aside v-if="directoriesDirty" class="warning"><h3>本次目录变化</h3><p v-for="folder in removedFolders" :key="`remove-${folder.id}`">解除关联：{{ folder.folderPath }}</p><p v-for="folder in addedFolders" :key="`add-${folder.id}`">新增关联：{{ folder.folderPath }}</p><p v-if="preferredFolderId !== savedPreferredGalleryId">首选目录将变更为：{{ destinationOptions.find(item=>item.id===preferredFolderId)?.path ?? '不显式选择' }}</p></aside>
@@ -100,6 +114,14 @@ const manualAliases=ref<string[]>([]), aliasInput=ref(''), aliasNotice=ref(''), 
 const profileBaseline=ref(''), directoryBaseline=ref(''), profileReady=ref(false), directoriesReady=ref(false);
 const profileRevision=ref(''), directoriesRevision=ref('');
 const collisions=ref<Array<{id:number;name:string}>>([]), stateConfirm=ref(false), deletion=ref<api.ManagedCreatorDeletionPreview|null>(null);
+// A distinct-person confirmation applies only to the name and aliases reviewed.
+watch(() => [draft.name, aliasInput.value, ...manualAliases.value], () => {
+  draft.confirmDistinct = false;
+  if (collisions.value.length) {
+    collisions.value = [];
+    error.value = '';
+  }
+}, { flush: 'sync' });
 const history=ref<AdmissionBatch[]>([]), historyTotal=ref(0), historyLoading=ref(false), historyError=ref('');
 let generation=0, disposed=false, editingPromise:Promise<void>|null=null, leaveResolve:((value:boolean)=>void)|null=null;
 const profileValue=()=>JSON.stringify({name:draft.name,preference:draft.preference,rating:draft.rating,manualAliases:[...manualAliases.value].sort()});
@@ -120,7 +142,7 @@ const invalidPreferred=computed(()=>preferredFolderId.value!==null&&!destination
 const preferredGallery=(value:api.ManagedCreatorSavedState)=>value.preferredLocalCreatorFolderId===null?null:value.creator.localFolders.find(folder=>folder.catalogFolderId===value.preferredLocalCreatorFolderId)?.id??-value.preferredLocalCreatorFolderId;
 const savedPreferredGalleryId=computed(()=>editing.value?preferredGallery(editing.value):null);
 const destinationUnavailable=computed(()=>['selection-required','preferred-unavailable','linked-folders-unavailable'].includes(editing.value?.destination.mode??''));
-const metrics=computed(()=>detail.value?[{label:'来源已记录',value:detail.value.remoteWorks},{label:'本地作品',value:detail.value.localWorks},{label:'已确认对应',value:detail.value.matchedWorks},{label:'已知待收录',value:detail.value.missingWorks},{label:'待核查',value:detail.value.unresolvedLocalWorks}]:[]);
+const metrics=computed(()=>detail.value?[{label:'来源已记录',value:detail.value.remoteWorks},{label:'本地副本',value:detail.value.localWorks},{label:'已确认对应',value:detail.value.matchedWorks},{label:'已知待收录',value:detail.value.missingWorks},{label:'待核查',value:detail.value.unresolvedLocalWorks}]:[]);
 const preferenceLabel=(value:string|null)=>value==='liked'?'喜欢':value==='kept'?'保留':'未设置';
 const sourceLabel=(value:string)=>({costuan:'Costuan',manual:'手工',hentaiclub:'历史名称','manual-history':'历史名称'}[value]??value);
 const linkedLabel=(value:string)=>value==='matched'?'已确认关联':value==='ambiguous'?'对应存在歧义':'拟关联';

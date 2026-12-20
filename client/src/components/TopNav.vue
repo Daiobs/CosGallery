@@ -152,23 +152,7 @@
               <span>{{ t('nav.trash') }}</span>
             </RouterLink>
 
-            <RouterLink v-if="authStore.canAccessSettings" custom :to="{ name: 'archive-catalog' }" v-slot="{ href, navigate, isActive }">
-              <a
-                :href="href"
-                class="mobile-nav__menu-item"
-                :class="isActive ? menuItemActiveClass : ''"
-                @click="handleSettingsNavigate($event, navigate)"
-              >
-                <span
-                  class="mobile-nav__menu-icon"
-                  :class="isActive ? 'i-fluent-database-20-filled' : 'i-fluent-database-20-regular'"
-                  aria-hidden="true"
-                />
-                <span>{{ t('nav.archiveCatalog') }}</span>
-              </a>
-            </RouterLink>
-
-            <RouterLink v-if="authStore.canAccessSettings" class="mobile-nav__menu-item" :class="route.meta.admission ? menuItemActiveClass : ''" :aria-current="route.meta.admission ? 'page' : undefined" :to="{name:'creator-admission'}" @click="closeMoreMenu"><span class="mobile-nav__menu-icon i-fluent-folder-add-20-regular" aria-hidden="true" /><span>{{ t('nav.creatorAdmission') }}</span></RouterLink>
+            <MoreWorkflowLinks v-if="authStore.canAccessSettings" @close="closeMoreMenu" />
 
             <RouterLink
               v-if="authStore.canAccessSettings"
@@ -263,6 +247,7 @@ import { useCollectionsStore } from '../stores/collections';
 import { useLikesStore } from '../stores/likes';
 import { usePlacesStore } from '../stores/places';
 import BrandMark from './BrandMark.vue';
+import MoreWorkflowLinks from './MoreWorkflowLinks.vue';
 
 const props = defineProps<{ panelOpen?: boolean; hasActivity?: boolean }>();
 const emit = defineEmits<{ openDisplayPreferences: [anchor: HTMLButtonElement]; openMore: [] }>();
@@ -472,7 +457,6 @@ onUnmounted(() => {
   }
 
   .mobile-nav__more {
-    position: relative;
     flex: 0 0 auto;
   }
 
@@ -486,8 +470,9 @@ onUnmounted(() => {
     right: 0;
     bottom: calc(100% + 0.72rem);
     z-index: 3;
-    width: min(18rem, calc(100vw - 1.4rem));
-    max-height: min(31rem, calc(100dvh - 7rem));
+    width: min(18rem, 100%);
+    max-height: calc(100dvh - 5rem - var(--mobile-safe-area-bottom, 0px) - env(safe-area-inset-top));
+    overscroll-behavior: contain;
     overflow-y: auto;
     border: 1px solid var(--border);
     border-radius: 1.35rem;

@@ -13,7 +13,7 @@
           <button
             type="button"
             class="btn-ghost text-xs"
-            :disabled="loading"
+            :disabled="loading || working"
             data-test="staging-refresh-btn"
             @click="() => refreshAll()"
           >
@@ -131,6 +131,10 @@
         </button>
       </div>
 
+      <p v-if="refreshWarning || scanWarning || receiptWarning" role="status" class="m-0 text-xs text-amber-700 dark:text-amber-300" data-test="staging-refresh-warning">
+        {{ refreshWarning || scanWarning || receiptWarning }}
+      </p>
+
       <!-- Notice / Serial Progress / Error -->
       <div
         v-if="notice"
@@ -162,7 +166,11 @@
 
     <!-- Section 1: Active Batches with 4-Step Progress -->
     <div class="card p-4 sm:p-5">
+      <p v-if="!initialLoaded" role="status" class="m-0 text-sm text-muted">
+        {{ loading ? '正在读取转存批次…' : '批次状态尚未取得，请刷新状态。' }}
+      </p>
       <StagingBatchCardList
+        v-else
         :batches="batches"
         :live-staging-items="liveStagingItems"
         :working="working"
@@ -238,7 +246,7 @@
 
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
-import { onBeforeRouteLeave, RouterLink } from 'vue-router';
+import { RouterLink, useRouter } from 'vue-router';
 
 import {
   acknowledgeUpstreamCleanupFailure,
@@ -286,6 +294,7 @@ import {
 } from '../utils/admission-pipeline-events';
 import {
   formatJobFailureReason,
+  transferredCancellationCount,
   normalizeArchivePathKey,
   type BatchUnpackProgressState,
   type LiveManualArchiveItem,
@@ -298,6 +307,11 @@ let seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('staging');
 
 const loading = ref(false);
 const initialLoaded = ref(false);
+const refreshWarning = ref('');
+const scanWarning = ref('');
+const receiptWarning = ref('');
+let refreshSeq = 0;
+let checkingReceipts = false;
 const working = ref(false);
 const scanning = ref(false);
 const notice = ref('');
@@ -549,11 +563,12 @@ async function handleScanInboxQuiet(options: { skipManualCandidateReset?: boolea
     const scanned = await scanUpstreamUnpackInbox();
     if (unmounted || seq !== scanRequestSeq) return;
     scanResult.value = scanned;
+    scanWarning.value = '';
     if (!options.skipManualCandidateReset) {
       manualCacheResetToken.value += 1;
     }
   } catch {
-    // Ignore secondary scan failure after unpack/refresh.
+    if (!unmounted && seq === scanRequestSeq) scanWarning.value = '原始包区扫描未更新，请重新扫描后核对。';
   }
 }
 
@@ -564,6 +579,7 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
   const skipManualCandidateReset = Boolean(
     options && typeof options === 'object' && 'skipManualCandidateReset' in options && options.skipManualCandidateReset
   );
+  const seq = ++refreshSeq;
   const shouldRefreshScan = scanResult.value !== null;
   loading.value = true;
   if (!preserveMessages) {
@@ -581,7 +597,9 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
         : Promise.resolve({ sources: [] }),
       ...(shouldRefreshScan ? [handleScanInboxQuiet({ skipManualCandidateReset })] : [])
     ]);
-    if (unmounted) return;
+    if (unmounted || seq !== refreshSeq) return;
+    refreshWarning.value = '';
+    receiptWarning.value = '';
     batches.value = batchRes.batches;
     deliveries.value = deliveryRes.deliveries;
     settings.value = settingsRes;
@@ -607,13 +625,40 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
       }
     }
   } catch (err) {
-    if (!preserveMessages && !unmounted) {
-      error.value = formatError(err);
+    if (!unmounted && seq === refreshSeq) {
+      if (preserveMessages) refreshWarning.value = '操作后的状态未更新，请刷新状态后再继续。';
+      else error.value = formatError(err);
     }
   } finally {
-    if (!unmounted) {
-      loading.value = false;
+    if (!unmounted && seq === refreshSeq) loading.value = false;
+  }
+}
+
+// The extension reports to the server, outside this page. On return read just
+// the batch receipts, leaving scans, manual bindings and open dialogs alone.
+async function checkPluginReceipts() {
+  if (checkingReceipts || unmounted || !routeCurrent.value || document.hidden ||
+      loading.value || working.value || showEnvModal.value || showDeliveryCacheModal.value ||
+      !batches.value.some(batch => batch.counts.pending || batch.counts.claimed)) return;
+  const seq = refreshSeq;
+  checkingReceipts = true;
+  try {
+    const { batches: next } = await fetchUpstreamStagingBatches();
+    if (unmounted || !routeCurrent.value || seq !== refreshSeq || working.value) return;
+    receiptWarning.value = '';
+    const changed = next.length !== batches.value.length || next.some((b, i) => {
+      const old = batches.value[i];
+      return !old || old.id !== b.id || old.status !== b.status || old.updatedAt !== b.updatedAt ||
+        JSON.stringify(old.counts) !== JSON.stringify(b.counts);
+    });
+    if (changed) {
+      batches.value = next;
+      emitRadarChanged('plugin_receipts');
     }
+  } catch {
+    if (!unmounted && seq === refreshSeq) receiptWarning.value = '转存助手回执未更新，请刷新状态。';
+  } finally {
+    checkingReceipts = false;
   }
 }
 
@@ -764,10 +809,11 @@ async function handleReleaseStuckBatch(batchId: string) {
 async function handleCancelBatch(batchId: string) {
   if (working.value) return;
   const targetBatch = batches.value.find((b) => b.id === batchId);
-  const stagedOrDownloaded = (targetBatch?.counts.staged ?? 0) + (targetBatch?.counts.downloaded ?? 0);
+  if (!targetBatch) return;
+  const stagedOrDownloaded = transferredCancellationCount(targetBatch);
   if (stagedOrDownloaded > 0 && typeof window !== 'undefined' && typeof window.confirm === 'function') {
     const confirmed = window.confirm(
-      `批次 ${batchId} 包含 ${stagedOrDownloaded} 条已暂存/已下载任务。取消后不会删除百度网盘已转存文件或本地已下载压缩包，对应条目将重新回到追更雷达；插件领取中、含未决转存意图及已解包/已入库任务将被保留。确认继续取消吗？`
+      `批次 ${batchId} 包含 ${stagedOrDownloaded} 条已暂存/已下载任务（含转存后失败项）。取消后不会删除百度网盘已转存文件或本地已下载压缩包，对应条目将重新回到追更雷达。插件领取中、转存意图未决、等待区待复核及已解包/已入库任务将保留。确认继续取消吗？`
     );
     if (!confirmed) return;
   }
@@ -793,13 +839,17 @@ async function handleCancelBatch(batchId: string) {
 
 async function handleCancelTask(taskId: number) {
   if (working.value) return;
+  const task = batches.value.flatMap(batch => batch.attentionTasks ?? []).find(t => t.taskId === taskId);
+  if (task?.failureStage === 'publish_review') return;
+  if (task?.failureStage === 'after_transfer' &&
+      !window.confirm('此项已转存。移出批次不会删除网盘或本地文件，对应条目将回到追更雷达。确认移出吗？')) return;
   working.value = true;
   error.value = '';
   notice.value = '';
   try {
     const res = await cancelUpstreamStagingTasks({ taskIds: [taskId] });
     if (unmounted) return;
-    notice.value = `已移出 ${res.cancelledCount} 条任务，批次状态与追更红点已同步更新。`;
+    notice.value = `已移出 ${res.cancelledCount} 条任务。`;
     await refreshAll({ preserveMessages: true });
     emitRadarChanged('staging-task-cancelled');
   } catch (err) {
@@ -888,6 +938,7 @@ async function handleScanInbox() {
     ]);
     if (unmounted || seq !== scanRequestSeq) return;
     scanResult.value = scanned;
+    scanWarning.value = '';
     if (jobsRes) {
       jobs.value = jobsRes.jobs;
     }
@@ -909,6 +960,26 @@ async function handleScanInbox() {
   }
 }
 
+function acceptUnpackReceipt(job: UpstreamUnpackJobView) {
+  // The job is the authoritative per-item receipt. Reconcile the full list only once at the end.
+  if (job?.sourceArchivePath) jobs.value = [job, ...jobs.value.filter(previous => previous.id !== job.id)].slice(0, 200);
+  if (job?.status === 'failed') throw new Error(formatJobFailureReason(job.errorCode, job.errorDetail));
+  if (job?.status !== 'unpacked' && job?.status !== 'ingested') {
+    throw new Error('未收到解包完成回执，请刷新状态并核对解包记录。');
+  }
+  // A batch may outlive the 200-row job history. Keep confirmed successes on the
+  // current scan as well, in case the final disk refresh fails.
+  if (job.stagingTaskId != null) {
+    const scanned = scanResult.value?.stagingItems.find(item => item.stagingTaskId === job.stagingTaskId &&
+      normalizeArchivePathKey(item.archivePath) === normalizeArchivePathKey(job.sourceArchivePath));
+    if (scanned) {
+      scanned.alreadyProcessed = true;
+      scanned.existingJobId = job.id;
+      scanned.existingJobStatus = job.status;
+    }
+  }
+}
+
 async function handleUnpackSingleStaging(item: LiveStagingArchiveItem) {
   if (working.value || item.isUnpacking || item.isProcessed) return;
   working.value = true;
@@ -923,15 +994,13 @@ async function handleUnpackSingleStaging(item: LiveStagingArchiveItem) {
       archivePath: item.archivePath
     });
     if (unmounted) return;
+    acceptUnpackReceipt(res.job);
     notice.value = `解包完成：已安全移入等待区 ${res.job.waitingParentName}/${res.job.waitingWorkDirName}`;
-    await refreshAll({ preserveMessages: true });
-    emitRadarChanged();
   } catch (err) {
-    if (!unmounted) {
-      error.value = formatError(err);
-      await refreshAll({ preserveMessages: true });
-    }
+    if (!unmounted) error.value = formatError(err);
   } finally {
+    if (!unmounted) await refreshAll({ preserveMessages: true });
+    if (!unmounted) emitRadarChanged('unpack_receipt');
     activeUnpackingTaskId.value = null;
     activeUnpackingArchivePath.value = null;
     working.value = false;
@@ -994,14 +1063,9 @@ async function handleUnpackAllStaging(batchId?: string) {
           stagingTaskId: item.stagingTaskId,
           archivePath: item.archivePath
         });
-        if (res.job?.status === 'failed') {
-          failedCount += 1;
-          failedDetails.push(
-            `${item.creatorName} ${item.archiveName}: ${formatJobFailureReason(res.job.errorCode, res.job.errorDetail)}`
-          );
-        } else {
-          succeededCount += 1;
-        }
+        if (unmounted) break;
+        acceptUnpackReceipt(res.job);
+        succeededCount += 1;
       } catch (err) {
         failedCount += 1;
         failedDetails.push(`${item.creatorName} ${item.archiveName}: ${formatError(err)}`);
@@ -1021,9 +1085,6 @@ async function handleUnpackAllStaging(batchId?: string) {
         notice.value = formatBatchProgressMessage(batchUnpackProgress.value);
       }
 
-      await refreshAll({ preserveMessages: true, skipManualCandidateReset: true });
-      emitRadarChanged();
-
       if (batchUnpackProgress.value?.stopRequested) {
         stoppedEarly = true;
         break;
@@ -1032,12 +1093,17 @@ async function handleUnpackAllStaging(batchId?: string) {
 
     if (!unmounted) {
       const processed = succeededCount + failedCount;
+      batchUnpackProgress.value = null;
       notice.value = stoppedEarly
         ? `已停止后续解包：已处理 ${processed} / ${targets.length} 个（成功 ${succeededCount} · 失败 ${failedCount}）。`
         : `批量解包结束：共处理 ${targets.length} 个（成功 ${succeededCount} · 失败 ${failedCount}）。`;
       if (failedDetails.length > 0) {
         const preview = failedDetails.slice(0, 3).join('；');
         error.value = `部分解包失败（${failedDetails.length} 个）：${preview}${failedDetails.length > 3 ? '…' : ''}`;
+      }
+      if (processed > 0) {
+        await refreshAll({ preserveMessages: true, skipManualCandidateReset: true });
+        if (!unmounted) emitRadarChanged('batch_unpack_finished');
       }
     }
   } finally {
@@ -1069,15 +1135,13 @@ async function handleUnpackManual(payload: {
       ...(entryId && Number.isFinite(entryId) && entryId > 0 ? { entryId } : {})
     });
     if (unmounted) return;
+    acceptUnpackReceipt(res.job);
     notice.value = `手工绑定解包完成：已移入等待区 ${res.job.waitingParentName}/${res.job.waitingWorkDirName}`;
-    await refreshAll({ preserveMessages: true });
-    emitRadarChanged();
   } catch (err) {
-    if (!unmounted) {
-      error.value = formatError(err);
-      await refreshAll({ preserveMessages: true });
-    }
+    if (!unmounted) error.value = formatError(err);
   } finally {
+    if (!unmounted) await refreshAll({ preserveMessages: true });
+    if (!unmounted) emitRadarChanged('unpack_receipt');
     activeUnpackingArchivePath.value = null;
     working.value = false;
   }
@@ -1228,19 +1292,22 @@ async function handleRemovePassword(id: string) {
 
 // Guardrail 3: KeepAlive keeps serial unpack alive across /creator-admission/* tabs;
 // only warn when leaving the /creator-admission shell completely while batch unpacking is active.
-onBeforeRouteLeave((to) => {
-  showMoreMenu.value = false;
-  if (!routeCurrent.value) return true;
+// Component-level leave guards are suspended when KeepAlive switches to a sibling tab.
+const removeQueueGuard = useRouter().beforeEach((to) => {
   if (!batchUnpackProgress.value?.active) return true;
   if (to.matched.some((record) => record.name === 'creator-admission')) return true;
   if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-    return window.confirm('批量解包正在进行中，离开「博主入库」页面将在当前文件完成后停止后续解包。确认离开吗？');
+    if (!window.confirm('批量解包正在进行中，离开「博主入库」页面将在当前文件完成后停止后续解包。确认离开吗？')) return false;
+    // A lazy target can take longer to load than the current archive takes to finish.
+    requestStopBatchUnpack();
   }
   return true;
 });
 
 onMounted(() => {
   if (typeof document !== 'undefined') {
+    window.addEventListener('focus', checkPluginReceipts);
+    document.addEventListener('visibilitychange', checkPluginReceipts);
     document.addEventListener('click', handleDocumentClick);
     document.addEventListener('keydown', handleDocumentKeydown);
   }
@@ -1252,6 +1319,8 @@ onActivated(() => {
   if (nextDirty !== seenPipelineDirtyVersion && !working.value && !loading.value) {
     seenPipelineDirtyVersion = nextDirty;
     void refreshAll({ preserveMessages: true });
+  } else if (initialLoaded.value) {
+    void checkPluginReceipts();
   }
 });
 
@@ -1260,8 +1329,11 @@ onDeactivated(() => {
 });
 
 onBeforeUnmount(() => {
+  removeQueueGuard();
   unmounted = true;
   if (typeof document !== 'undefined') {
+    window.removeEventListener('focus', checkPluginReceipts);
+    document.removeEventListener('visibilitychange', checkPluginReceipts);
     document.removeEventListener('click', handleDocumentClick);
     document.removeEventListener('keydown', handleDocumentKeydown);
   }

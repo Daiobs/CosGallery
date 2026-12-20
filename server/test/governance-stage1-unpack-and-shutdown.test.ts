@@ -1274,6 +1274,19 @@ describe('Governance Stage 1 Track 1: G01/G03/G04/G05, Manual Retry-Cleanup Gate
       expect(batchRes.body.results[0].code).toBe('UNPACK_INTERRUPTED');
     });
 
+    it('prioritizes older active batches for the workspace before applying the history limit', () => {
+      const insert = db.prepare(`INSERT INTO upstream_staging_batches (
+        id, cloud_root_path, topology_mode, local_unpack_inbox_root, status, created_at, updated_at
+      ) VALUES (?, '/test', 'batch_flat_source', ?, ?, ?, ?)`);
+      for (const [id, status, created] of [['old', 'open', '2026-01-01'], ['recent', 'completed', '2026-01-02']] as const) {
+        insert.run(id, unpackInboxRoot, status, created, created);
+      }
+      const staging = new UpstreamStagingService(db);
+      expect(staging.listBatches({ limit: 1 }).map(b => b.id)).toEqual(['recent']);
+      expect(staging.listBatches({ limit: 1, activeFirst: true }).map(b => b.id)).toEqual(['old']);
+      expect(staging.listBatches({ limit: 1, activeFirst: true, status: 'completed' }).map(b => b.id)).toEqual(['recent']);
+    });
+
     it('G03 residual: listBatches() and retryTasks() protect staged_at IS NOT NULL and UNPACK_PUBLISH_NEEDS_REVIEW failed tasks from reset', () => {
       const now = new Date().toISOString();
       const batchId = 'batch-g03-retry-guard';
@@ -1316,6 +1329,12 @@ describe('Governance Stage 1 Track 1: G01/G03/G04/G05, Manual Retry-Cleanup Gate
       const batchView = staging.getBatch(batchId)!;
       expect(batchView.counts.failed).toBe(3);
       expect(batchView.counts.retryableFailed).toBe(1);
+      expect(batchView.counts.postTransferFailed).toBe(1);
+      expect(batchView.counts.publishReviewFailed).toBe(1);
+      expect(batchView.attentionTasks).toEqual(expect.arrayContaining([
+        expect.objectContaining({ taskId: stagedFailTaskId, failureStage: 'after_transfer' }),
+        expect.objectContaining({ taskId: needsReviewTaskId, failureStage: 'publish_review' })
+      ]));
 
       const retried = staging.retryTasks({ batchId });
       expect(retried.retriedCount).toBe(1);

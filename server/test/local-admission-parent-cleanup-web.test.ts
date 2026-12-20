@@ -74,6 +74,32 @@ describe.sequential('web admission empty-parent finalization', () => {
     const source = Number(db.prepare("INSERT INTO archive_catalog_source_works(work_id,collection_id,source,source_work_id,source_title,first_seen_at,last_seen_at) VALUES(?,?,'synthetic','one','synthetic','now','now')").run(work, collection).lastInsertRowid);
     return Number(db.prepare("INSERT INTO archive_catalog_download_tasks(source_work_id,provider,target_root,target_relative_directory,target_filename,status,claimed_by,attempt_count) VALUES(?,'synthetic','synthetic','synthetic','one.7z','claimed','test-owner',1)").run(source).lastInsertRowid);
   }
+  it('keeps completed admission visible as finalizing until the last cleanup receipt arrives', async () => {
+    const f = await preview();
+    let release!: () => void;
+    const paused = new Promise<void>(resolve => { release = resolve; });
+    recycle.mockImplementationOnce(async () => {
+      await paused;
+      throw new Error('synthetic recycle failure');
+    });
+    try {
+      await service.executeCollection(f.collection.id, f.request);
+      await vi.waitFor(() => expect(recycle).toHaveBeenCalledTimes(1));
+      expect(service.collection(f.collection.id)).toMatchObject({
+        state: 'completed', finalizing: true,
+        batches: [{ state: 'completed', finalizing: true, totals: { completed: 1 } }]
+      });
+    } finally {
+      release();
+      await service.waitForIdle();
+    }
+    const settled = service.collection(f.collection.id);
+    expect(settled.finalizing).toBeFalsy();
+    expect(settled.batches[0].finalizing).toBeFalsy();
+    expect(settled.batches[0]).toMatchObject({ state: 'completed', parentCleanup: { status: 'failed' } });
+    expect(recycle).toHaveBeenCalledTimes(1);
+  });
+
   it('finishes real synthetic admission then recycles only its empty parent, never another parent', async () => {
     const f = await preview(); await fs.mkdir(path.join(waiting, '无关空目录'));
     expect(await execute(f)).toMatchObject({ state: 'completed', totals: { completed: 1 } });

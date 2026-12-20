@@ -6,6 +6,9 @@ import ResourceCatalog from './ResourceCatalog.vue';
 import * as api from '../api/resource-catalog';
 import { RequestError } from '../api/http';
 import { useCreatorReadingStore } from '../stores/creator-reading';
+import { refreshLibraryAfterRemoval } from '../utils/refresh-library';
+
+vi.mock('../utils/refresh-library', () => ({ refreshLibraryAfterRemoval: vi.fn(async () => {}) }));
 
 function createCatalogRouter() {
   return createRouter({
@@ -163,6 +166,111 @@ describe('resource catalog', () => {
     expect(w.emitted('select')).toEqual([[2]]);
     expect(w.find('.choices').exists()).toBe(false);
     expect((w.get('.creator-search input').element as HTMLInputElement).value).toBe('');
+  });
+  it('keeps single-copy and bulk exports mutually exclusive until each settles', async () => {
+    const bulk = deferred<Awaited<ReturnType<typeof api.exportResourceCatalog>>>();
+    const single = deferred<api.ResourceDetail>();
+    vi.mocked(api.exportResourceCatalog).mockReturnValueOnce(bulk.promise);
+    vi.mocked(api.fetchResourceDetail).mockReturnValueOnce(single.promise);
+    const w = mount(ResourceCatalog, { props: { creatorId: 1 } });
+    await flushPromises();
+    await button(w, '复制目录').trigger('click');
+    expect(button(w, '复制单条').attributes('disabled')).toBeDefined();
+    await button(w, '复制单条').trigger('click');
+    expect(api.fetchResourceDetail).not.toHaveBeenCalled();
+    bulk.resolve({ text: '全部', metadata: null });
+    await flushPromises();
+    expect(navigator.clipboard.writeText).toHaveBeenCalledExactlyOnceWith('全部');
+    expect(button(w, '导出 CSV').attributes('disabled')).toBeUndefined();
+    await button(w, '复制单条').trigger('click');
+    expect(button(w, '导出 CSV').attributes('disabled')).toBeDefined();
+    single.resolve(detail);
+    await flushPromises();
+    expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(row.text);
+    expect(button(w, '导出 CSV').attributes('disabled')).toBeUndefined();
+  });
+  it.each(['复制目录', '导出 TXT', '导出 CSV'])('locks export scope and ignores a late %s response if the scope changes', async action => {
+    const pending = deferred<Awaited<ReturnType<typeof api.exportResourceCatalog>>>();
+    vi.mocked(api.exportResourceCatalog).mockReturnValueOnce(pending.promise);
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const w = mount(ResourceCatalog, { props: { creatorId: 1 } });
+    await flushPromises();
+    const choice = w.get('[data-test=export-scope]').element as HTMLSelectElement;
+    await button(w, action).trigger('click');
+    expect(choice.disabled).toBe(true);
+    // Exercise the state guard separately from the native disabled control.
+    choice.value = 'filtered';
+    choice.dispatchEvent(new Event('change', { bubbles: true }));
+    pending.resolve({ text: '旧范围', metadata: { rowCount: 101 } });
+    await flushPromises();
+    expect(choice.disabled).toBe(false);
+    expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+    expect(click).not.toHaveBeenCalled();
+    expect(w.text()).not.toMatch(/已复制|已导出|已下载/);
+    expect(w.find('a[download]').exists()).toBe(false);
+    click.mockRestore();
+  });
+  it('does not report an old clipboard operation as successful after filters changed', async () => {
+    vi.useFakeTimers();
+    const pending = deferred<void>();
+    vi.mocked(navigator.clipboard.writeText).mockReturnValueOnce(pending.promise);
+    const w = mount(ResourceCatalog, { props: { creatorId: 1 } });
+    await flushPromises();
+    await w.get('[data-test=export-scope]').setValue('filtered');
+    await button(w, '复制目录').trigger('click');
+    await flushPromises();
+    expect(navigator.clipboard.writeText).toHaveBeenCalledExactlyOnceWith('全部101行');
+    expect(w.get('[data-test=export-scope]').attributes('disabled')).toBeDefined();
+    await w.get('.filters input').setValue('新筛选');
+    pending.resolve();
+    await flushPromises();
+    expect(w.text()).not.toContain('已复制');
+    expect(button(w, '导出 CSV').attributes('disabled')).toBeDefined();
+  });
+  it('retries the initial scope and blocks stale rows and exports during debounce or a failed filter change', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.fetchResourceCatalog).mockRejectedValueOnce(new Error('首次读取中断'));
+    const w = mount(ResourceCatalog, { props: { creatorId: 1 }, attachTo: document.body });
+    await flushPromises();
+    await button(w, '重试').trigger('click');
+    await flushPromises();
+    expect(api.fetchResourceCatalog).toHaveBeenLastCalledWith(1, expect.any(Object), 1, undefined);
+    const late = deferred<Awaited<ReturnType<typeof api.exportResourceCatalog>>>();
+    vi.mocked(api.exportResourceCatalog).mockReturnValueOnce(late.promise);
+    await w.get('[data-test=export-scope]').setValue('filtered');
+    await button(w, '复制目录').trigger('click');
+    await w.get('.filters input').setValue('新条件');
+    expect(button(w, '复制单条').attributes('disabled')).toBeDefined();
+    expect(button(w, '移入回收站').attributes('disabled')).toBeDefined();
+    late.resolve({ text: '旧结果', metadata: null });
+    await flushPromises();
+    expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+    vi.mocked(api.fetchResourceCatalog).mockRejectedValueOnce(new Error('筛选中断'));
+    await vi.advanceTimersByTimeAsync(251);
+    await flushPromises();
+    expect(w.get('[role=alert]').text()).toContain('筛选中断');
+    expect(w.get('.table-scroll').isVisible()).toBe(false);
+    expect(w.find('.filtered-count').exists()).toBe(false);
+    expect(button(w, '导出 CSV').attributes('disabled')).toBeDefined();
+    await button(w, '重试').trigger('click');
+    await flushPromises();
+    expect(api.fetchResourceCatalog).toHaveBeenLastCalledWith(1, expect.objectContaining({ q: '新条件' }), 1, 'r1');
+    expect(w.find('[role=alert]').exists()).toBe(false);
+    expect(w.get('.filtered-count').text()).toBe('当前筛选 101 套');
+    expect(w.get('.table-scroll').isVisible()).toBe(true);
+    expect(button(w, '导出 CSV').attributes('disabled')).toBeUndefined();
+  });
+  it('notifies the roster only on confirmed removal and keeps the closest populated page', async () => {
+    vi.mocked(api.fetchResourceCatalog).mockResolvedValueOnce({ ...page(), page: 3 });
+    const w = mount(ResourceCatalog, { props: { creatorId: 1 }, global: { stubs: { WorkRemovalDialog: true } } });
+    await flushPromises();
+    await button(w, '移入回收站').trigger('click');
+    expect(w.emitted('changed')).toBeUndefined();
+    w.getComponent({ name: 'WorkRemovalDialog' }).vm.$emit('changed');
+    await flushPromises();
+    expect(w.emitted('changed')).toEqual([[]]);
+    expect(refreshLibraryAfterRemoval).toHaveBeenCalledTimes(1);
+    expect(api.fetchResourceCatalog).toHaveBeenLastCalledWith(1, expect.any(Object), 2, undefined);
   });
   it('clearing selection isolates late global results and performs no new global read', async () => {
     const slow = deferred<api.ResourcePage>();
@@ -561,6 +669,12 @@ describe('resource catalog', () => {
     await flushPromises();
     expect(names).toEqual(['CosGallery-1-r1.csv', 'CosGallery-1-r1.metadata.json']);
     expect(create).toHaveBeenCalledTimes(2);
+    expect(w.get('a[download]').attributes('download')).toBe('CosGallery-1-r1.metadata.json');
+    expect(w.text()).toContain('已下载 CSV');
+    await w.get('[data-test=export-scope]').setValue('filtered');
+    expect(w.text()).not.toContain('已下载 CSV');
+    expect(w.find('a[download]').exists()).toBe(false);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:test');
     click.mockRestore();
   });
   it('keeps scope counts while applying visible exception/source/search filters and preserves zero selected states', async () => {

@@ -235,7 +235,7 @@
       <div class="relative">
         <div
           v-if="moreMenuOpen"
-          class="absolute bottom-[calc(100%+0.35rem)] left-0 w-[18rem] overflow-hidden rounded-[1.55rem] border border-border bg-[color-mix(in_srgb,var(--surface)_96%,var(--bg)_4%)] shadow-[0_28px_70px_rgba(0,0,0,0.24)]"
+          class="absolute bottom-[calc(100%+0.35rem)] left-0 w-[18rem] max-h-[calc(100dvh-6rem)] overflow-y-auto overscroll-contain rounded-[1.55rem] border border-border bg-[color-mix(in_srgb,var(--surface)_96%,var(--bg)_4%)] shadow-[0_28px_70px_rgba(0,0,0,0.24)]"
         >
           <RouterLink
             v-if="authStore.canDeleteMedia"
@@ -247,24 +247,7 @@
             <span>{{ t('nav.trash') }}</span>
           </RouterLink>
 
-          <RouterLink v-if="authStore.canAccessSettings" custom :to="{ name: 'archive-catalog' }" v-slot="{ href, navigate, isActive }">
-            <a
-              :href="href"
-              class="flex items-center gap-[0.95rem] px-[1.2rem] py-[1rem] text-[0.98rem] text-text transition-colors duration-150 hover:bg-surface-hover"
-              @click="handleSettingsNavigate($event, navigate)"
-            >
-              <span
-                class="w-[1.18rem] h-[1.18rem] shrink-0"
-                :class="isActive ? 'i-fluent-database-20-filled' : 'i-fluent-database-20-regular'"
-                aria-hidden="true"
-              />
-              <span>{{ t('nav.archiveCatalog') }}</span>
-            </a>
-          </RouterLink>
-
-          <RouterLink v-if="authStore.canAccessSettings" class="flex items-center gap-[0.95rem] px-[1.2rem] py-[1rem] text-[0.98rem] text-text transition-colors duration-150 hover:bg-surface-hover" :class="route.meta.admission ? 'bg-surface-hover font-semibold' : ''" :aria-current="route.meta.admission ? 'page' : undefined" :to="{name:'creator-admission'}" @click="closeMoreMenu">
-            <span class="i-fluent-folder-add-20-regular w-[1.18rem] h-[1.18rem] shrink-0" aria-hidden="true" /><span>{{ t('nav.creatorAdmission') }}</span>
-          </RouterLink>
+          <MoreWorkflowLinks v-if="authStore.canAccessSettings" @close="closeMoreMenu" />
 
           <RouterLink
             v-if="authStore.canAccessSettings"
@@ -386,6 +369,7 @@ import { readSidebarInteraction, readSidebarClickExpanded, saveSidebarPreference
   import { useLikesStore } from "../stores/likes"
   import { usePlacesStore } from "../stores/places"
   import BrandMark from "./BrandMark.vue"
+  import MoreWorkflowLinks from "./MoreWorkflowLinks.vue"
 
   const props = withDefaults(defineProps<{ expanded?: boolean; panelOpen?: boolean }>(), { expanded: false, panelOpen: false })
   const emit = defineEmits<{

@@ -1,6 +1,7 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { setActivePinia } from 'pinia';
+import { createMemoryHistory, createRouter } from 'vue-router';
 import ArchiveCatalogView from './ArchiveCatalogView.vue';
 import ManagedCreatorRoster from '../components/ManagedCreatorRoster.vue';
 import * as gallery from '../api/gallery';
@@ -8,7 +9,7 @@ import * as managed from '../api/managed-creators';
 import type { ArchiveCatalogCreatorDetail } from '../types/api';
 import { pinia } from '../stores/pinia';
 import { useAuthStore } from '../stores/auth';
-import { editingState } from '../components/creator-panel-test-fixtures';
+import { creator as testCreator, editingState, payload, savedState } from '../components/creator-panel-test-fixtures';
 
 vi.mock('../api/local-admission', () => ({ fetchAdmissionBatches: vi.fn(async () => ({ items: [], total: 0, page: 1, pageSize: 20, hasMore: false })) }));
 
@@ -57,6 +58,8 @@ it('refreshes the real roster from changed backend facts while retaining its pag
 
   const wrapper = mount(ArchiveCatalogView, { global: { plugins: [pinia] } });
   await flushPromises();
+  expect(gallery.fetchArchiveCatalog).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ page: 1, limit: 50 }));
+  expect(wrapper.get('[aria-label="账本概览"]').text()).toContain('待收录 2');
   const roster = wrapper.getComponent(ManagedCreatorRoster);
   await roster.get('.roster-filters select').setValue('liked');
   await flushPromises();
@@ -78,7 +81,9 @@ it('refreshes the real roster from changed backend facts while retaining its pag
   await flushPromises();
 
   expect(wrapper.getComponent(ManagedCreatorRoster).element).toBe(roster.element);
-  expect(roster.get('.creator-card').text()).toContain('已完整关联');
+  expect(roster.get('.creator-card').text()).toContain('暂无已知待收录');
+  expect(roster.text()).not.toContain('已完整关联');
+  expect(wrapper.get('[aria-label="账本概览"]').text()).toContain('待收录 0');
   expect(roster.findAll('.card-metric strong').map(item => item.text())).toEqual(['2', '2', '2', '0']);
   expect(gallery.fetchArchiveCatalog).toHaveBeenCalledWith(expect.objectContaining({ page: 2, preference: 'liked', limit: 50 }));
   const listRequests = vi.mocked(gallery.fetchArchiveCatalog).mock.calls.filter(([params]) => params?.limit === 50);
@@ -90,4 +95,49 @@ it('refreshes the real roster from changed backend facts while retaining its pag
   expect(managed.updateManagedCreator).not.toHaveBeenCalled();
   expect(managed.saveManagedCreatorProfile).not.toHaveBeenCalled();
   expect(managed.saveManagedCreatorDirectories).not.toHaveBeenCalled();
+});
+
+it('uses one paginated read after profile save and only refreshes a retained roster on actual resource changes', async () => {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/archive-catalog', component: ArchiveCatalogView }]
+  });
+  await router.push('/archive-catalog?rosterPreference=liked&rosterPage=2');
+  await router.isReady();
+  vi.mocked(gallery.fetchArchiveCatalog).mockResolvedValue({ ...payload, page: 2 });
+  vi.mocked(gallery.fetchArchiveCatalogCreator).mockResolvedValue(testCreator);
+  vi.mocked(managed.fetchManagedCreatorEditingState).mockResolvedValue(editingState(testCreator));
+  vi.mocked(managed.saveManagedCreatorProfile).mockResolvedValue(savedState({ ...testCreator, name: 'Beta' }));
+  const wrapper = mount(ArchiveCatalogView, { global: { plugins: [pinia, router],
+    stubs: { ResourceCatalog: { name: 'CatalogStub', template: '<div />' } }
+  } });
+  await flushPromises();
+  expect(gallery.fetchArchiveCatalog).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ page: 2, preference: 'liked', limit: 50 }));
+  await wrapper.get('[aria-label="管理 Alpha"]').trigger('click');
+  await flushPromises();
+  await wrapper.get('#creator-tab-profile').trigger('click');
+  await flushPromises();
+  await wrapper.get('.profile-form input').setValue('Beta');
+  const updated = { ...payload, page: 2, items: [{...testCreator, name: 'Beta'}] };
+  vi.mocked(gallery.fetchArchiveCatalog).mockResolvedValue(updated);
+  await wrapper.get('.profile-form').trigger('submit');
+  await flushPromises();
+  expect(gallery.fetchArchiveCatalog).toHaveBeenCalledTimes(2);
+  expect(wrapper.get('.creator-card').text()).toContain('Beta');
+  await wrapper.get('[aria-label="关闭管理面板"]').trigger('click');
+  await flushPromises();
+  await wrapper.get('.card-actions button').trigger('click');
+  await flushPromises();
+  expect(gallery.fetchArchiveCatalog).toHaveBeenCalledTimes(2);
+  vi.mocked(gallery.fetchArchiveCatalog).mockResolvedValue({
+    ...updated, items: [{ ...testCreator, name: 'Beta', localWorks: 0 }],
+    summary: { ...payload.summary, localWorks: 20 }
+  });
+  wrapper.getComponent({ name: 'CatalogStub' }).vm.$emit('changed');
+  await wrapper.get('[data-test=workspace-roster]').trigger('click');
+  await flushPromises();
+  expect(gallery.fetchArchiveCatalog).toHaveBeenCalledTimes(3);
+  expect(gallery.fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2, preference: 'liked', limit: 50 }));
+  expect(wrapper.get('[aria-label="账本概览"]').text()).toContain('本地副本 20');
+  expect(wrapper.findAll('.card-metric strong')[1]!.text()).toBe('0');
 });

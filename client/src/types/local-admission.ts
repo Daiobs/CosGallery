@@ -239,6 +239,7 @@ export interface AdmissionItem {
 }
 export type AdmissionState = 'draft' | 'queued' | 'running' | 'completed' | 'needs_review' | 'interrupted' | 'failed';
 export interface AdmissionBatch {
+  finalizing?: boolean;
   id: string; planId: string | null; creatorId: number; creatorName: string; state: AdmissionState;
   createdAt: string; updatedAt: string; error?: string | null; errorMessage?: string | null; inputRoot: string; sourceEvidenceId?: number | null;
   totals: AdmissionExecutionTotals;
@@ -309,6 +310,7 @@ export interface AdmissionWorkspace extends AdmissionSettings {
   }>;
 }
 export interface AdmissionCollection {
+  finalizing?: boolean;
   id:string; state:'draft'|'queued'|'running'|'completed'|'partial'|'interrupted'; createdAt:string;updatedAt:string;error:string|null;errorMessage?:string|null;
   totals:AdmissionExecutionTotals & {creators:number;failedCreators:number};
   batches:Array<AdmissionBatch & {parent:string}>;

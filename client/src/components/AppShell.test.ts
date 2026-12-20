@@ -13,7 +13,9 @@ const storageKey = 'cosgallery.sidebar-expanded.v1';
 async function setup() {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/', component: { template: '<p>Home</p>' } },
-    { path: '/library', component: { template: '<p>Library</p>' } }
+    { path: '/library', component: { template: '<p>Library</p>' } },
+    { path: '/archive-catalog', name: 'archive-catalog', component: { template: '<p>Catalog</p>' } },
+    { path: '/creator-admission/local', meta: { admission: true }, component: { template: '<p>Local</p>' } }
   ] });
   await router.push('/');
   await router.isReady();
@@ -35,6 +37,16 @@ describe('sidebar interaction state', () => {
     vi.stubGlobal('matchMedia', () => ({ matches: false }));
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+  it('uses wider mobile content only for the ledger and admission workspaces', async () => {
+    const { wrapper, router } = await setup();
+    for (const path of ['/archive-catalog', '/creator-admission/local']) {
+      await router.push(path);
+      expect(wrapper.get('main').classes()).toContain('px-3');
+    }
+    await router.push('/library');
+    expect(wrapper.get('main').classes()).toContain('px-10');
+  });
 
   it('shares expansion intent with the shell width and retains it across route rendering', async () => {
     const { wrapper, router, toggle } = await setup();

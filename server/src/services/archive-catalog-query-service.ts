@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { sourceNeedsAcquisitionSql } from './archive-local-fulfillment-service.js';
 
+import { createUnchangedReadCache } from '../db/unchanged-read-cache.js';
 import { databaseManager } from '../db/database.js';
 
 export type ArchiveCatalogPreference = 'liked' | 'kept';
@@ -176,11 +177,14 @@ function normalizeSearch(value: string): string {
   return value.normalize('NFKC').toLocaleLowerCase().replace(/\s+/gu, '');
 }
 
+// Reuse only the database-derived projection. Filters, aliases and pagination are request-specific.
+const readCreatorRoster = createUnchangedReadCache<ArchiveCatalogCreatorListItem[]>();
+
 export class ArchiveCatalogQueryService {
   constructor(private readonly database: DatabaseSync = databaseManager.connection) {}
 
   listCreators(options: ArchiveCatalogListOptions): ArchiveCatalogCreatorsPayload {
-    const allItems = this.buildCreatorItems();
+    const allItems = readCreatorRoster(this.database, () => this.buildCreatorItems());
     const normalizedQuery = normalizeSearch(options.query ?? '');
     const aliasMatches = new Set<number>();
     if (normalizedQuery) {

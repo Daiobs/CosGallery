@@ -492,6 +492,26 @@ describe('independent multi-creator admission workspace',()=>{
     expect(api.repreviewAdmissionCollection).toHaveBeenCalledWith('collection-one',[{creatorId:17,parent:'甲别名',directories:['第一套','第二套'],acceptExistingVersion:true}]);
     expect(api.executeAdmissionCollection).not.toHaveBeenCalled();expect(api.previewAdmissionCollection).not.toHaveBeenCalled();
   });
+  it.each([['第二套'],['已移走'],['']] as const)('keeps the exact previous selection "%s" across an unreadable restored parent and inline retry',async original=>{
+    const directories=original?[original]:[];
+    vi.mocked(api.fetchAdmissionCollectionScope).mockResolvedValue({scopes:[{creatorId:17,parent:'甲别名',directories,acceptExistingVersion:true}]});
+    vi.mocked(api.fetchAdmissionDirectories).mockRejectedValueOnce(new Error('暂时无法读取目录'));
+    const {wrapper}=await render('?collection=collection-one',false);
+    await wrapper.get('[data-test=admission-step-select]').trigger('click');await flushPromises();
+    const folder=wrapper.get('[data-folder="甲别名"]');
+    expect(folder.text()).toContain('暂时无法读取目录');
+    expect(folder.text()).not.toContain('原目录已不存在');
+    expect(wrapper.get('[data-test=collection-preview]').attributes('disabled')).toBeDefined();
+    await folder.get('[data-test=folder-retry-dirs]').trigger('click');await flushPromises();
+    expect(api.fetchAdmissionDirectories).toHaveBeenCalledTimes(2);
+    expect(folder.find('[data-test=folder-retry-dirs]').exists()).toBe(false);
+    const selected=folder.findAll('.directory-grid input').map(input=>input.element as HTMLInputElement).filter(input=>input.checked);
+    expect(selected.map(input=>input.value)).toEqual(directories);
+    expect(folder.text().includes('原目录已不存在')).toBe(original==='已移走');
+    expect(wrapper.get('[data-test=collection-preview]').attributes('disabled')===undefined).toBe(original==='第二套');
+    expect(api.repreviewAdmissionCollection).not.toHaveBeenCalled();
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+  });
   it('lets users deselect a renamed/missing directory instead of silently dropping or selecting replacements',async()=>{
     vi.mocked(api.fetchAdmissionCollectionScope).mockResolvedValue({scopes:[{creatorId:17,parent:'甲别名',directories:['原目录'],acceptExistingVersion:true}]});
     const {wrapper}=await render('?collection=collection-one');await wrapper.get('[data-test=admission-step-select]').trigger('click');await flushPromises();
@@ -728,6 +748,201 @@ describe('independent multi-creator admission workspace',()=>{
     expect(returned.wrapper.get('[data-test=admission-step-select]').attributes('disabled')).toBeUndefined();expect(returned.wrapper.get('[data-test=collection-repreview]').attributes('disabled')).toBeUndefined();expect(button(returned.wrapper,'查看上次预览')).toBeDefined();
     returned.wrapper.unmount();const reopened=await render('?collection=empty-draft');expect(reopened.wrapper.get('[data-test=collection-empty]').exists()).toBe(true);expect(reopened.wrapper.get('[data-test=directory-refresh]').text()).toContain('移出 4 个');expect(api.executeAdmissionCollection).toHaveBeenCalledTimes(2);expect(api.resumeAdmissionCollection).not.toHaveBeenCalled();
   });
+  it.each(['completed','partial'] as const)('reloads current details when replaying an acknowledged resume returns %s',async state=>{
+    const initial={...collection('partial'),batches:[{...batch(),state:'needs_review' as const}]};
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValue(initial);
+    vi.mocked(api.fetchAdmissionItems)
+      .mockResolvedValueOnce({items:[{...item('stale-item'),lastError:'旧审核错误',nextAction:'review_files'}],page:1,pageSize:100,total:1})
+      .mockResolvedValue({items:[{...item('fresh-item'),state:state==='completed'?'completed':'files_verified',nextAction:state==='completed'?'none':'review_files'}],page:1,pageSize:100,total:1});
+    vi.mocked(api.resumeAdmissionCollection)
+      .mockRejectedValueOnce(new Error('response lost'))
+      .mockResolvedValue({...collection(state),batches:[{...batch(),state:state==='completed'?'completed':'needs_review'}]});
+    const {wrapper}=await render('?collection=collection-one',false);
+    expect(wrapper.text()).toContain('stale-item');
+    await button(wrapper,'核对后重试原计划').trigger('click');
+    await button(wrapper,'确认重试原计划').trigger('click');await flushPromises();
+    await button(wrapper,'确认重试原计划').trigger('click');await flushPromises();
+    const calls=vi.mocked(api.resumeAdmissionCollection).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual(calls[0]);
+    expect(api.fetchAdmissionItems).toHaveBeenCalledTimes(2);
+    expect(wrapper.text()).not.toContain('stale-item');
+    expect(wrapper.text()).not.toContain('旧审核错误');
+    if(state==='completed')await button(wrapper,'查看已完成与跳过项目').trigger('click');
+    expect(wrapper.text()).toContain('fresh-item');
+    const links=wrapper.findAll('a').filter(link=>link.text()==='核对文件处置');
+    expect(links).toHaveLength(state==='completed'?0:1);
+    if(state==='partial')expect(links[0]!.attributes('href')).toContain('itemKey=fresh-item');
+    expect(localStorage.getItem('cosgallery:admission:collection:collection-one:resume')).toBeNull();
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+  });
+
+  it('keeps progress live while history is slow and recovers a lost first detail after a successful receipt',async()=>{
+    vi.useFakeTimers();
+    const {wrapper}=await render('?collection=collection-one',false);
+    let resolveHistory!:(page:Awaited<ReturnType<typeof api.fetchAdmissionCollections>>)=>void;
+    vi.mocked(api.fetchAdmissionCollections).mockReturnValueOnce(new Promise(resolve=>{resolveHistory=resolve;}));
+    vi.mocked(api.fetchAdmissionItems).mockRejectedValueOnce(new Error('detail temporarily unavailable'));
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValueOnce({
+      ...collection('completed'),batches:[{...batch(),state:'completed'},{...batch('b',88),state:'completed'}]
+    });
+    await wrapper.get('[data-test=collection-confirm]').trigger('click');
+    for(const check of wrapper.get('[role=dialog]').findAll('input'))await check.setValue(true);
+    await wrapper.get('[data-test=collection-execute]').trigger('click');await flushPromises();
+    expect(wrapper.get('[data-test=collection-sync-error]').text()).toContain('明细未同步');
+    expect(wrapper.text()).not.toContain('执行回执尚未确认');
+    expect(localStorage.getItem('cosgallery:admission:collection:collection-one')).toBeNull();
+    await vi.advanceTimersByTimeAsync(2500);await flushPromises();
+    expect(wrapper.text()).toContain('本批执行已结束');
+    expect(wrapper.find('[data-test=collection-sync-error]').exists()).toBe(false);
+    resolveHistory({items:[],total:0,page:1,pageSize:20});await flushPromises();
+    expect(api.executeAdmissionCollection).toHaveBeenCalledTimes(1);
+    expect(api.resumeAdmissionCollection).not.toHaveBeenCalled();
+  });
+
+  it('retries only the affected creator after a terminal detail page fails and never replays a write',async()=>{
+    vi.useFakeTimers();
+    const other={...batch('b',88),state:'completed' as const};
+    const running={...collection('running'),batches:[{...batch(),state:'running' as const},other]};
+    const finished={...collection('partial'),batches:[{...batch(),state:'needs_review' as const},other]};
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValueOnce(running).mockResolvedValue(finished);
+    let reads=0;
+    vi.mocked(api.fetchAdmissionItems).mockImplementation(async(id,page=1)=>{
+      if(id==='b')return {items:[{...item('unaffected'),state:'completed'}],total:1,page,pageSize:100};
+      if(++reads===1)return {items:[{...item('old'),nextAction:'review_files'}],total:1,page,pageSize:100};
+      if(reads===3)throw new Error('page unavailable');
+      return {items:[{...item(page===1?'current':'review-only'),nextAction:page===1?'none':'review_files'}],total:2,page,pageSize:1};
+    });
+    const {wrapper}=await render('?collection=collection-one',false);
+    await vi.advanceTimersByTimeAsync(2500);await flushPromises();
+    expect(wrapper.get('[data-test=collection-sync-error]').text()).toContain('博主甲的目录明细未同步');
+    expect(wrapper.text()).not.toContain('核对文件处置');
+    expect(wrapper.text()).not.toContain('核对后重试原计划');
+    await vi.advanceTimersByTimeAsync(2500);await flushPromises();
+    expect(wrapper.find('[data-test=collection-sync-error]').exists()).toBe(false);
+    const recovery=wrapper.findAll('a').filter(link=>link.text()==='核对文件处置');
+    expect(recovery).toHaveLength(1);
+    expect(recovery[0]!.attributes('href')).toContain('itemKey=review-only');
+    expect(vi.mocked(api.fetchAdmissionItems).mock.calls.map(call=>call[0])).toEqual(['a','b','a','a','a','a']);
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(api.fetchAdmissionCollection).toHaveBeenCalledTimes(3);
+    expect(api.resumeAdmissionCollection).not.toHaveBeenCalled();
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+  });
+
+  it.each(['recycled','failed'] as const)('waits for the last cleanup outcome %s even with identical timestamps and counts',async outcome=>{
+    vi.useFakeTimers();
+    const child={...batch(),state:'completed' as const,totals:{total:1,selected:1,completed:1,skipped:0,deferred:0}};
+    const finished={...collection('completed'),batches:[child]};
+    vi.mocked(api.fetchAdmissionCollection)
+      .mockResolvedValueOnce({...finished,finalizing:true,batches:[{...child,finalizing:true}]})
+      .mockResolvedValue({...finished,batches:[{...child,parentCleanup:{status:'recycled',message:'收尾记录已同步'}}]});
+    const record={...item('last'),state:'completed',upstreamOrigin:{unpackJobId:11,source:'ecytt',entryId:501}};
+    vi.mocked(api.fetchAdmissionItems)
+      .mockResolvedValueOnce({items:[{...record,upstreamOutcome:{fulfilled:true,recycled:false,jobStatus:'ingested',cleanupStatus:'pending'}}],total:1,page:1,pageSize:100})
+      .mockResolvedValue({items:[{...record,upstreamOutcome:{fulfilled:true,recycled:outcome==='recycled',jobStatus:'ingested',cleanupStatus:outcome,cleanupOutcome:outcome}}],total:1,page:1,pageSize:100});
+    const {wrapper}=await render('?collection=collection-one',false);
+    expect(wrapper.get('[data-test=collection-finalizing]').text()).toContain('图集已入库');
+    expect(wrapper.find('[data-test=collection-cleanup-parents]').exists()).toBe(false);
+    const updated=vi.fn();
+    window.addEventListener(ADMISSION_PIPELINE_UPDATED_EVENT,updated);
+    try{
+      await vi.advanceTimersByTimeAsync(2500);await flushPromises();
+      expect(wrapper.find('[data-test=collection-finalizing]').exists()).toBe(false);
+      expect(wrapper.text()).toContain('收尾记录已同步');
+      expect(wrapper.get('[data-test=upstream-fulfillment-receipt]').text()).toContain(outcome==='recycled'?'原压缩包已转入回收站':'原压缩包回收失败');
+      expect(updated).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(api.fetchAdmissionCollection).toHaveBeenCalledTimes(2);
+      expect(api.fetchAdmissionItems).toHaveBeenCalledTimes(2);
+      expect(api.cleanupAdmissionCollectionParents).not.toHaveBeenCalled();
+      expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+    }finally{window.removeEventListener(ADMISSION_PIPELINE_UPDATED_EVENT,updated);}
+  });
+
+  it('bounds bulk reads, exposes hidden choices and mounts large directory grids only while open',async()=>{
+    const folders=Array.from({length:4},(_,i)=>({
+      name:'Creator-'+i,selectable:true,matches:[{creatorId:10+i,creatorName:'Creator-'+i,matchedName:'Creator-'+i,matchKind:'canonical' as const}]
+    }));
+    vi.mocked(api.fetchAdmissionWorkspace).mockResolvedValue({...workspace,items:folders});
+    const pending:Array<()=>void>=[];
+    let inFlight=0,peak=0;
+    vi.mocked(api.fetchAdmissionDirectories).mockImplementation(async(id,parent)=>{
+      peak=Math.max(++inFlight,peak);
+      await new Promise<void>(resolve=>pending.push(resolve));
+      inFlight--;
+      return {creator:{id,name:parent!},root:'R:/待入库',parent:parent!,items:Array.from({length:50},(_,i)=>({
+        name:'Album-'+i,selectable:true,matchedCreatorIds:[],matchesSelectedCreator:false
+      }))};
+    });
+    const {wrapper}=await render('',false);
+    await wrapper.get('[data-test=select-matched-creators]').trigger('click');
+    expect(inFlight).toBe(2);
+    pending.shift()!();await flushPromises();
+    expect(wrapper.get('[data-test=folder-batch-progress]').text()).toContain('1 / 4');
+    expect(wrapper.get('[data-test=collection-preview]').attributes('disabled')).toBeDefined();
+    for(let i=0;i<3;i++){pending.shift()!();await flushPromises();}
+    expect(peak).toBe(2);
+    expect(wrapper.text()).toContain('4 位博主 · 200 个目录');
+    expect(wrapper.findAll('.directory-grid input')).toHaveLength(0);
+    const first=wrapper.get('[data-folder="Creator-0"]');
+    await first.get('[data-test=folder-scope-summary]').trigger('click');
+    expect(first.findAll('.directory-grid input')).toHaveLength(50);
+    await first.get('.directory-grid input').setValue(false);
+    await first.get('[data-test=folder-scope-summary]').trigger('click');
+    expect(first.find('.directory-grid').exists()).toBe(false);
+    await wrapper.get('input[aria-label="筛选等待区博主"]').setValue('Creator-3');
+    expect(wrapper.get('[data-test=show-selected-folders]').text()).toContain('3 位已选博主');
+    await wrapper.get('[data-test=show-selected-folders]').trigger('click');
+    expect(wrapper.findAll('.folder')).toHaveLength(4);
+    await wrapper.get('[data-test=collection-preview]').trigger('click');await flushPromises();
+    const scopes=vi.mocked(api.previewAdmissionCollection).mock.calls[0]![0];
+    expect(scopes.map(scope=>scope.creatorId)).toEqual([10,11,12,13]);
+    expect(scopes[0]!.directories).toHaveLength(49);
+    expect(scopes[0]!.directories).not.toContain('Album-0');
+    expect(api.fetchAdmissionCollection).not.toHaveBeenCalled();
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+  });
+
+  it('preserves an unsubmitted selection on the explicit staging hand-off without selecting newly unpacked folders',async()=>{
+    const {wrapper,router}=await renderKept();
+    await wrapper.get('[data-folder="甲别名"] .check input').setValue(true);await flushPromises();
+    await wrapper.get('[data-folder="甲别名"] .directory-grid input').setValue(false);
+    await router.push('/creator-admission/costuan');
+    vi.mocked(api.fetchAdmissionDirectories).mockResolvedValueOnce({
+      creator:{id:17,name:'博主甲'},root:'R:/待入库',parent:'甲别名',
+      items:['第一套','第二套','刚解包'].map(name=>({name,selectable:true,matchedCreatorIds:[],matchesSelectedCreator:false}))
+    });
+    await router.push('/creator-admission/local?from=unpack');await flushPromises();
+    expect(router.currentRoute.value.query.from).toBeUndefined();
+    expect(wrapper.findAll('[data-folder="甲别名"] .directory-grid input').map(input=>(input.element as HTMLInputElement).checked)).toEqual([false,true,false]);
+    expect(api.previewAdmissionCollection).not.toHaveBeenCalled();
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+  });
+
+  it('mounts only the opened creator details on a large confirmation and keeps every approval in scope',async()=>{
+    vi.mocked(api.fetchAdmissionItems).mockImplementation(async id=>({
+      items:Array.from({length:12},(_,idx)=>item(id+'-'+idx)),total:12,page:1,pageSize:100
+    }));
+    const {wrapper}=await render('?collection=collection-one',false);
+    await wrapper.get('[data-test=collection-confirm]').trigger('click');
+    const dialog=wrapper.get('[role=dialog]');
+    expect(dialog.findAll('.confirmation-list li')).toHaveLength(0);
+    expect(dialog.findAll('.confirmation-list details')).toHaveLength(2);
+    expect(dialog.text()).toContain('24 个接纳目录');
+    expect(dialog.get('[data-test=collection-execute]').attributes('disabled')).toBeDefined();
+    const first=dialog.get('.confirmation-list details');
+    (first.element as HTMLDetailsElement).open=true;await first.trigger('toggle');
+    expect(dialog.findAll('.confirmation-list li')).toHaveLength(12);
+    expect(first.text()).toContain('R:/图库/a-0');
+    expect(first.text()).toContain('492.jpg');
+    expect(first.text()).toContain('附件/推广.txt');
+    (first.element as HTMLDetailsElement).open=false;await first.trigger('toggle');
+    expect(dialog.findAll('.confirmation-list li')).toHaveLength(0);
+    expect(dialog.text()).toContain('48 个明确广告文件');
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+  });
+
   it('polls only lightweight collection state, stops after completion, and never automatically resumes',async()=>{
     vi.useFakeTimers();vi.mocked(api.fetchAdmissionCollection).mockResolvedValueOnce(collection('running')).mockResolvedValue(collection('completed'));const {wrapper}=await render('?collection=collection-one');await vi.advanceTimersByTimeAsync(2500);await flushPromises();expect(wrapper.text()).toContain('本批执行已结束');const calls=vi.mocked(api.fetchAdmissionCollection).mock.calls.length;await vi.advanceTimersByTimeAsync(15000);expect(api.fetchAdmissionCollection).toHaveBeenCalledTimes(calls);expect(api.executeAdmission).not.toHaveBeenCalled();expect(api.executeAdmissionCollection).not.toHaveBeenCalled();expect(api.resumeAdmissionCollection).not.toHaveBeenCalled();
   });
@@ -1498,6 +1713,45 @@ describe('independent multi-creator admission workspace',()=>{
     expect((empty.wrapper.get('[data-test=waiting-root-details]').element as HTMLDetailsElement).open).toBe(true);
   });
 
+  it.each([
+    ['queued','?from=unpack'],['running','?from=unpack'],['finalizing','?from=unpack'],
+    ['queued',''],['running',''],['finalizing','']
+  ] as const)('keeps a remembered and a live %s collection polling on return via "%s"',async(phase,query)=>{
+    vi.useFakeTimers();
+    updateSharedAdmissionPipelineState({
+      unscheduledOwnedNetMissing:0,stagingInFlightCount:0,stagingFailedCount:0,recycleFailedCount:0,unpackedReadyCount:2
+    });
+    const activeCollection=phase==='finalizing'?{...collection('completed'),finalizing:true}:collection(phase);
+    rememberAdmissionCollection(activeCollection.id);
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValue(activeCollection);
+    const {wrapper,router}=await renderKept(query);
+    expect(router.currentRoute.value.query).toEqual({collection:activeCollection.id});
+    expect(wrapper.find('[aria-label="多博主后台结果"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test=step3-start-new-unpacked-btn]').exists()).toBe(false);
+    const initialCalls=vi.mocked(api.fetchAdmissionCollection).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(2500);await flushPromises();
+    expect(api.fetchAdmissionCollection).toHaveBeenCalledTimes(initialCalls+1);
+    await router.push('/creator-admission/costuan');await flushPromises();
+    await router.push('/creator-admission/local'+query);await flushPromises();
+    expect(router.currentRoute.value.query).toEqual({collection:activeCollection.id});
+    expect(wrapper.find('[aria-label="多博主后台结果"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test=step3-start-new-unpacked-btn]').exists()).toBe(false);
+    const onReturn=vi.mocked(api.fetchAdmissionCollection).mock.calls.length;
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValue(collection('completed'));
+    await vi.advanceTimersByTimeAsync(2500);await flushPromises();
+    expect(api.fetchAdmissionCollection).toHaveBeenCalledTimes(onReturn+1);
+    expect(wrapper.find('[data-test=step3-start-new-unpacked-btn]').exists()).toBe(true);
+    expect(api.fetchAdmissionWorkspace).not.toHaveBeenCalled();
+    // An explicit history link continues to outrank the unpacked badge.
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValue({...collection('completed'),id:'explicit-history'});
+    await router.push('/creator-admission/local?collection=explicit-history');await flushPromises();
+    expect(router.currentRoute.value.query.collection).toBe('explicit-history');
+    expect(api.fetchAdmissionCollection).toHaveBeenLastCalledWith('explicit-history');
+    expect(api.previewAdmissionCollection).not.toHaveBeenCalled();
+    expect(api.resumeAdmissionCollection).not.toHaveBeenCalled();
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+  });
+
   it('Phase 2: handles ?from=unpack with draft protection, auto-startNew on terminal, URL stripping, and KeepAlive routeCurrent guard', async () => {
     // 1. Active kept-alive draft: ?from=unpack strips query, preserves draft & opens 2-choice guard dialog
     const { wrapper, router } = await renderKept('?collection=collection-one');
@@ -1550,6 +1804,34 @@ describe('independent multi-creator admission workspace',()=>{
     expect(draftMem.router.currentRoute.value.query.from).toBeUndefined();
     expect(draftMem.router.currentRoute.value.query.collection).toBe('collection-draft-mem');
     expect(draftMem.wrapper.find('[data-test=from-unpack-draft-guard-dialog]').exists()).toBe(true);
+  });
+
+  it('uses a freshly read unpacked scope for the next draft and skips blocked or duplicate parents',async()=>{
+    updateSharedAdmissionPipelineState({
+      unscheduledOwnedNetMissing:0,stagingInFlightCount:0,stagingFailedCount:0,recycleFailedCount:0,unpackedReadyCount:30
+    });
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValueOnce(collection('completed'));
+    vi.mocked(api.fetchAdmissionWorkspace).mockResolvedValueOnce({...workspace,unpackedReadySummary:{
+      targetVolumeId:1,onOtherVolume:false,pendingJobCount:3,creatorCount:2,dirCount:3,staleJobCount:0,
+      groups:[
+        {creatorId:17,creatorName:'博主甲',parent:'甲别名',directories:['最新解包'],sources:['ecytt']},
+        {creatorId:17,creatorName:'博主甲',parent:'另一目录',directories:['分批核对'],sources:['ecytt']},
+        {creatorId:88,creatorName:'博主乙',parent:'博主乙',directories:['跨卷'],sources:['ecytt'],crossVolumeBlocked:true}
+      ]
+    }});
+    vi.mocked(api.previewAdmissionCollection).mockResolvedValueOnce({...collection(),id:'next-draft',batches:[batch()]});
+    const {wrapper,router}=await render('?collection=collection-one',false);
+    expect(api.previewAdmissionCollection).not.toHaveBeenCalled();
+    await wrapper.get('[data-test=step3-start-new-unpacked-btn]').trigger('click');await flushPromises();
+    expect(api.fetchAdmissionWorkspace).toHaveBeenCalledTimes(1);
+    expect(api.previewAdmissionCollection).toHaveBeenCalledExactlyOnceWith([
+      {creatorId:17,parent:'甲别名',directories:['最新解包'],acceptExistingVersion:true}
+    ]);
+    expect(router.currentRoute.value.query.collection).toBe('next-draft');
+    expect(wrapper.text()).toContain('已跳过 1 个同博主重复父目录');
+    expect(wrapper.text()).toContain('已跳过 1 位跨卷博主');
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+    expect(api.resumeAdmissionCollection).not.toHaveBeenCalled();
   });
 
   it('Phase 2: renders Step 1 unpacked-ready primary banner (excluding cross-volume, capping limits, never auto-executing) and secondary volume switch banner', async () => {

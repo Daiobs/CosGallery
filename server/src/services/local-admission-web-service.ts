@@ -1850,6 +1850,8 @@ export class LocalAdmissionWebService {
       +(cleanup.message?`：${cleanup.message}`:'')+(cleanup.retainedPath?`；保留位置：${cleanup.retainedPath}`:'')):undefined;
     return {id,planId:id,collectionId:this.collectionId(id),creatorId:row.creator_id,creatorName:String(this.db.prepare('SELECT canonical_name FROM archive_catalog_creators WHERE id=?').get(row.creator_id)?.canonical_name??''),
       inputRoot:row.input_root,sourceEvidenceId:row.source_evidence_id,state:reconciled?'completed':this.effectiveState(row),createdAt:row.created_at,updatedAt:row.updated_at,error:reconciled?null:ownershipErrorText(row.error),errorMessage:reconciled?null:admissionErrorMessage(ownershipErrorText(row.error)),
+      // The work receipt can precede parent cleanup. Keep polling until its live owner releases it.
+      ...(reconciled && row.owner_token && ownerAlive(row.owner_pid,row.owner_token,row.updated_at) ? {finalizing:true} : {}),
       ...(!reconciled?{blockingBatch:this.blockingBatch(row.error,row.creator_id)}:{}),
       ...(cleanup?{parentCleanup:{...cleanup,message:cleanupMessage!}}:{}),
       currentTotals:{completedLater,pending:Math.max(0,Number(counts.total)-Number(counts.skipped??0)-completed-completedLater),unresolved},
@@ -2261,6 +2263,7 @@ export class LocalAdmissionWebService {
       FROM local_admission_web_collection_batches c JOIN local_admission_web_batches b ON b.id=c.batch_id
       WHERE c.collection_id=? AND json_extract(b.context_json,'$.directoryRefresh') IS NOT NULL LIMIT 1`).get(id);
     return {id,state,createdAt:row.created_at,updatedAt:row.updated_at,error:state==='completed'?null:row.error,errorMessage:state==='completed'?null:admissionErrorMessage(row.error),totals,currentTotals,batches,remainingCount:row.has_confirmation?this.remainingItems(id,later).length:0,
+      ...(state==='completed' && row.owner_token && ownerAlive(row.owner_pid,row.owner_token,row.updated_at) ? {finalizing:true} : {}),
       ...(refresh?{directoryRefresh:JSON.parse(String(refresh.report)) as DirectoryRefresh}:{}),
       previousCollectionId:previous?String(previous.previous_id):null,nextCollectionIds:next.map(child=>String(child.collection_id))};
   }

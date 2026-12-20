@@ -57,7 +57,10 @@
         :class="[
           isImmersiveShell
             ? 'px-0 pt-0 pb-0 md:px-0 md:pt-0 md:pb-0'
-            : 'px-10 pt-7 pb-28 md:px-[0.9rem] md:pt-4 md:pb-10'
+            : [
+                route.name === 'archive-catalog' || route.meta.admission ? 'px-3' : 'px-10',
+                'pt-7 pb-28 md:px-[0.9rem] md:pt-4 md:pb-10'
+              ]
         ]"
       >
         <slot />
