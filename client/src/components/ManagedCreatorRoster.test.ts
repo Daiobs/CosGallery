@@ -26,9 +26,32 @@ describe('managed roster UI',()=>{
     vi.mocked(api.fetchManagedCreatorEditingState).mockResolvedValue(editingState());vi.mocked(api.fetchIngestDestination).mockResolvedValue(structuredClone(destination));
     vi.mocked(api.createManagedCreator).mockResolvedValue(structuredClone(creator));vi.mocked(api.saveManagedCreatorProfile).mockResolvedValue(savedState());vi.mocked(api.saveManagedCreatorDirectories).mockResolvedValue(savedState());
   });
+  it('keeps the full library count distinct from the filtered total and opens statistics without reloading', async () => {
+    vi.mocked(fetchArchiveCatalog).mockResolvedValueOnce({
+      ...payload, total: 9, summary: { ...payload.summary, creators: 636, activeCreators: 634, inactiveCreators: 2 }
+    });
+    const w = mountRoster(); await flushPromises();
+    expect(w.find('.roster-heading details').exists()).toBe(false);
+    expect(w.get('.roster-heading').text()).toContain('全库 636 位');
+    expect(w.get('.roster-heading').text()).toContain('启用 634');
+    expect(w.get('.roster-heading').text()).toContain('停用 2');
+    expect(w.get('.roster-counts').text()).toContain('筛选结果 9 位');
+    const stats = w.get('dialog[aria-label="账本概览"]');
+    expect(stats.attributes('open')).toBeUndefined();
+    await button(w, '全库概览').trigger('click');
+    expect(stats.attributes('open')).toBeDefined();
+    for (const label of ['喜欢 201','R15 259','无本地作品 560','本地副本 1,836','待收录 1']) {
+      expect(stats.text()).toContain(label);
+    }
+    await stats.get('button').trigger('click');
+    expect(stats.attributes('open')).toBeUndefined();
+    expect(fetchArchiveCatalog).toHaveBeenCalledTimes(1);
+    expect(w.find('.creator-panel').exists()).toBe(false);
+  });
   it('offers direct admission and opens the modal read-only overview without writes or execution components',async()=>{
     const w=mountRoster();await flushPromises();expect(w.get('.creator-card').text()).toContain('平台作品');expect(w.get('.creator-card').text()).toContain('已关联');
     expect(w.get('.creator-name').text()).toBe(creator.name);
+    expect(w.find('.creator-name .i-fluent-edit-16-regular').exists()).toBe(false);
     expect(w.get('.creator-name').attributes('aria-label')).toBe('管理 '+creator.name);
     expect(w.get('.admit').text()).toBe('去入库');
     expect(w.find('.creator-card .missing').exists()).toBe(false);

@@ -2042,6 +2042,47 @@ describe('UpstreamRadarView', () => {
     wrapper.unmount();
   });
 
+  it.each(['creators', 'feed'])('distinguishes a pending local source switch from a real failure and retry in %s', async mode => {
+    localStorage.setItem('cosgallery:radar-view-mode', mode);
+    const first = (await apiMocks.fetchUpstreamSources.getMockImplementation()!()).sources[0];
+    apiMocks.fetchUpstreamSources.mockResolvedValue({ sources: [first, { ...first, source: 'synth-beta' }] });
+    const overview = await apiMocks.fetchUpstreamOverview.getMockImplementation()!();
+    const { wrapper } = await mountRadar();
+    const find = (id: string) => wrapper.find(`[data-test="${id}"]`);
+    await find('radar-source-filter-ecytt').trigger('click');
+    await flushPromises();
+    const checkLoading = () => {
+      expect(find(`${mode}-loading-state`).exists()).toBe(true);
+      expect(find('radar-error').exists()).toBe(false);
+      expect(find('radar-error-retry-btn').exists()).toBe(false);
+      expect(find(`${mode}-stale-source-state`).exists()).toBe(false);
+      expect(find('sync-now-btn').attributes('disabled')).toBeDefined();
+    };
+    let fail!: (error: Error) => void;
+    apiMocks.fetchUpstreamOverview.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    await find('radar-source-filter-all').trigger('click');
+    await flushPromises();
+    checkLoading();
+    fail(new Error('读取本地目录失败'));
+    await flushPromises();
+    expect(find('radar-error').text()).toContain('读取本地目录失败');
+    expect(find(`${mode}-stale-source-state`).exists()).toBe(true);
+    expect(find('sync-now-btn').attributes('disabled')).toBeDefined();
+    let finish!: (data: unknown) => void;
+    apiMocks.fetchUpstreamOverview.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await find('radar-error-retry-btn').trigger('click');
+    await flushPromises();
+    checkLoading();
+    finish(overview);
+    await flushPromises();
+    expect(find('radar-error').exists()).toBe(false);
+    expect(find(`${mode}-loading-state`).exists()).toBe(false);
+    expect(find('sync-now-btn').attributes('disabled')).toBeUndefined();
+    expect(apiMocks.fetchUpstreamOverview).toHaveBeenLastCalledWith(undefined);
+    expect(apiMocks.triggerUpstreamSync).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
   it('counts only in-flight exclusions from the selected source and hides old badges on a source error', async () => {
     localStorage.removeItem('cosgallery:radar-view-mode');
     const first = (await apiMocks.fetchUpstreamSources.getMockImplementation()!()).sources[0];

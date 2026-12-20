@@ -9,6 +9,7 @@
             class="btn-primary px-3 py-1.5 text-xs"
             :disabled="viewActionsBlocked || !hasConfiguredDomain || overview.length === 0"
             data-test="sync-now-btn"
+            title="访问上游网站，检查是否有更新"
             @click="runSync()"
           >
             {{ syncing ? '检查中…' : '检查上游' }}
@@ -37,6 +38,7 @@
                 class="flex w-full rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
                 :disabled="busy"
                 data-test="feed-refresh-btn"
+                title="只读取本地记录，不访问上游网站"
                 @click="showMaintenanceMenu = false; loadAll()"
               >
                 重读本地列表
@@ -276,13 +278,13 @@
         </button>
       </div>
       <div
-        v-if="error || sourceMismatch || sourceLoadFailed"
+        v-if="error || showSourceFailure"
         class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
         role="alert"
         data-test="radar-error"
       >
         <div class="space-y-0.5">
-          <span>{{ error || sourceLoadError || '站点数据尚未加载成功，请重试加载。' }}</span>
+          <span>{{ error || sourceLoadError || '读取本地站点数据失败，请重试。' }}</span>
           <div
             v-if="pendingPeerDuplicateRetry && lastPeerSkipEntries.length > 0"
             class="text-[0.72rem] opacity-90"
@@ -293,7 +295,7 @@
         </div>
         <div class="flex shrink-0 items-center gap-2">
           <button
-            v-if="sourceMismatch || sourceLoadFailed"
+            v-if="showSourceFailure"
             type="button"
             class="btn-ghost shrink-0 border-red-500/40 px-2.5 py-0.5 text-xs font-semibold text-red-800 hover:bg-red-500/15 dark:text-red-200"
             :disabled="loading"
@@ -354,7 +356,7 @@
         class="card p-8 text-center text-xs text-muted"
         data-test="creators-loading-state"
       >
-        正在加载追更博主列表...
+        正在读取本地追更博主列表…
       </div>
 
       <div
@@ -730,6 +732,8 @@ const loadedSourceFilterParam = computed<string | undefined>(() =>
 const sourceMismatch = computed(
   () => hasLoadedOnce.value && (selectedSourceFilter.value !== loadedSourceFilter.value || sourceLoadFailed.value)
 );
+// A switch must hide the previous list immediately, even before the new request settles.
+const showSourceFailure = computed(() => sourceLoadFailed.value && !loading.value);
 const pendingFeedStale = computed(
   () =>
     sourceMismatch.value ||

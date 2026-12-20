@@ -87,7 +87,7 @@
 
     <!-- Loading / Error / Stale / Empty States -->
     <div v-if="loading && (!feed || stale)" class="card p-8 text-center text-xs text-muted" data-test="feed-loading-state">
-      正在加载跨博主待补新更总览...
+      正在读取本地待补列表…
     </div>
 
     <div
