@@ -128,6 +128,30 @@ describe('managed roster UI',()=>{
     vi.useFakeTimers();const w=mountRoster();await flushPromises();const input=w.get('.roster-filters input');await input.trigger('compositionstart');await input.setValue('中文');await input.trigger('keydown',{key:'Enter',isComposing:true});await vi.advanceTimersByTimeAsync(500);expect(fetchArchiveCatalog).toHaveBeenCalledTimes(1);await input.trigger('compositionend');await vi.advanceTimersByTimeAsync(300);expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({query:'中文'}));
     await input.setValue('新名称');await w.get('.roster-filters select').setValue('liked');const count=vi.mocked(fetchArchiveCatalog).mock.calls.length;expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({query:'新名称',preference:'liked'}));await vi.advanceTimersByTimeAsync(300);expect(fetchArchiveCatalog).toHaveBeenCalledTimes(count);await input.setValue('unmounted');w.unmount();await vi.advanceTimersByTimeAsync(300);expect(fetchArchiveCatalog).toHaveBeenCalledTimes(count);
   });
+  it('discards a pending search when navigation restores the prior roster in the resource workspace', async () => {
+    vi.useFakeTimers();
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/archive-catalog', component: ManagedCreatorRoster }]
+    });
+    const query = { rosterPage: '2', rosterPreference: 'liked' };
+    await router.push({ path: '/archive-catalog', query });
+    await router.isReady();
+    vi.mocked(fetchArchiveCatalog).mockResolvedValue({ ...payload, page: 2, total: 60 });
+    const w = mount(ManagedCreatorRoster, { global: { plugins: [router] } });
+    await flushPromises();
+    const input = w.get('.roster-filters input');
+    await input.setValue('pending');
+    await router.push({ query: { ...query, workspace: 'resources' } });
+    await vi.advanceTimersByTimeAsync(320);
+    await flushPromises();
+    expect(router.currentRoute.value.query).toEqual({ ...query, workspace: 'resources' });
+    expect((input.element as HTMLInputElement).value).toBe('');
+    await router.push({ query });
+    await flushPromises();
+    expect(fetchArchiveCatalog).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ page: 2, preference: 'liked' }));
+  });
+
   it('applies a pending search on page one when paging during debounce',async()=>{
     vi.useFakeTimers();const w=mountRoster();await flushPromises();await button(w,'下一页').trigger('click');await flushPromises();expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({page:2,query:''}));await w.get('.roster-filters input').setValue('new filter');await button(w,'下一页').trigger('click');await flushPromises();expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({page:1,query:'new filter'}));expect(w.get('.roster-paging').text()).toContain('第 1 页');const count=vi.mocked(fetchArchiveCatalog).mock.calls.length;await vi.advanceTimersByTimeAsync(300);expect(fetchArchiveCatalog).toHaveBeenCalledTimes(count);
   });

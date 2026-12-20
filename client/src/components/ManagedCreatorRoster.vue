@@ -181,9 +181,15 @@ watch(()=>route?.query,query=>{
  for(const key of filterKeys){const value=query?.['roster'+key[0]!.toUpperCase()+key.slice(1)];if(typeof value==='string'&&(key==='query'||options[key]?.includes(value)))(next as Record<string,string>)[key]=value;}
  const pageValue=typeof query?.rosterPage==='string'&&/^[1-9]\d*$/.test(query.rosterPage)?Number(query.rosterPage):1;
  const different=JSON.stringify(filters)!==JSON.stringify(next)||page.value!==pageValue;
+ // A delayed input must not rewrite the destination URL after leaving the roster.
+ if (different || query?.workspace === 'resources') {
+   clearQueryTimer();
+   composing = false;
+ }
  Object.assign(filters,next);page.value=Number.isSafeInteger(pageValue)?pageValue:1;
  if(different) {
    if (advancedCount.value) advancedOpen.value = true;
+   if (!loading.value && payload.value?.page === page.value && !filtering.value) return;
    void load(false);
  }
 },{immediate:true});
