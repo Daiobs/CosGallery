@@ -127,6 +127,19 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     const input=vi.mocked(api.executeAdmission).mock.calls[0]![1];expect(input.acceptExistingVersion).toBe(true);expect(input.actions[0]).toMatchObject({action:'existing',workId:91,acceptSourceIds:[]});
   });
   it('preserves an uncertain submitted payload across a new page and retries exactly the same request',async()=>{vi.mocked(api.executeAdmission).mockRejectedValueOnce(new Error('response lost'));const {wrapper}=await render('?batch=batch-synthetic');await wrapper.get('[data-test=admission-item-first] select').setValue('new');await button(wrapper,'查看入库确认').trigger('click');await wrapper.get('[role=dialog] input').setValue(true);await wrapper.get('[data-test=admission-execute]').trigger('click');await flushPromises();const original=JSON.parse(JSON.stringify(vi.mocked(api.executeAdmission).mock.calls[0]![1]));expect(wrapper.text()).toContain('回执尚未确认');wrapper.unmount();const returned=await render('?batch=batch-synthetic');await button(returned.wrapper,'查看并重试原提交').trigger('click');await returned.wrapper.get('[role=dialog] input').setValue(true);await returned.wrapper.get('[data-test=admission-execute]').trigger('click');await flushPromises();expect(vi.mocked(api.executeAdmission).mock.calls[1]![1]).toEqual(original);expect(localStorage.getItem('cosgallery:admission:pending:batch-synthetic')).toBeNull();});
+  it('clears a stale draft progress alert when execution immediately returns a completed batch',async()=>{
+    const {wrapper}=await render('?batch=batch-synthetic');
+    vi.mocked(api.fetchAdmissionBatch).mockRejectedValueOnce(new Error('temporary draft error'));
+    await button(wrapper,'读取最新状态').trigger('click');await flushPromises();
+    expect(wrapper.get('[data-test=batch-sync-error]').text()).toContain('temporary draft error');
+    vi.mocked(api.executeAdmission).mockResolvedValue(batch('completed'));
+    await wrapper.get('[data-test=admission-item-first] select').setValue('new');
+    await button(wrapper,'查看入库确认').trigger('click');
+    await wrapper.get('[role=dialog] input').setValue(true);
+    await wrapper.get('[data-test=admission-execute]').trigger('click');await flushPromises();
+    expect(api.executeAdmission).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('[data-test=batch-sync-error]').exists()).toBe(false);
+  });
   it('does not send two execution requests when the user double clicks while the receipt is pending',async()=>{const receipt=deferred<AdmissionBatch>();vi.mocked(api.executeAdmission).mockReturnValue(receipt.promise);const {wrapper}=await render('?batch=batch-synthetic');await wrapper.get('[data-test=admission-item-first] select').setValue('new');await button(wrapper,'查看入库确认').trigger('click');await wrapper.get('[role=dialog] input').setValue(true);await wrapper.get('[data-test=admission-execute]').trigger('click');await wrapper.get('[data-test=admission-execute]').trigger('click');expect(api.executeAdmission).toHaveBeenCalledTimes(1);receipt.resolve(batch('queued'));await flushPromises();});
   it('retries missing terminal details three times at most and allows a read-only manual recovery',async()=>{
     vi.useFakeTimers();

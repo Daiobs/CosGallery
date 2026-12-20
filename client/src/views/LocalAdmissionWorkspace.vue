@@ -14,7 +14,7 @@
     </section></div>
 
     <section v-if="!collection||editingScope" class="panel" aria-label="选择博主与目录">
-      <div class="heading"><h2>{{ editingScope?'调整本批导入范围':'选择这次要入库的图集' }}</h2><button :disabled="busy||loading" @click="refreshScope">重新读取等待区</button></div>
+      <div class="heading"><h2>{{ editingScope?'调整本批导入范围':'选择这次要入库的图集' }}</h2><button :disabled="busy||loading||loadingFolderCount>0" @click="refreshScope">重新读取等待区</button></div>
       <p v-if="editingScope" class="hint">保留原博主和目录选择。整理后新增的目录需手动勾选；下一步生成新预览，原草稿仍在历史记录中。</p>
       <div
         v-if="!editingScope && unpackedReady?.onOtherVolume && unpackedReady.pendingJobCount > 0"
@@ -66,7 +66,7 @@
               type="button"
               class="link-btn"
               data-test="dismiss-stale-unpacked-btn"
-              :disabled="busy || loading"
+              :disabled="busy || loading || loadingFolderCount > 0"
               @click="dismissStaleUnpackedReadyJobs"
             >一键归档失效记录 ({{ unpackedReady.staleJobIds.length }})</button>
           </p>
@@ -736,7 +736,7 @@ async function onTargetVolumeChange(){if(busy.value||selectedVolumeId.value==nul
 async function switchToPrimaryForUnpacked(){if(busy.value||loading.value||!unpackedReady.value)return;selectedVolumeId.value=unpackedReady.value.targetVolumeId;await onTargetVolumeChange();}
 async function dismissStaleUnpackedReadyJobs(){
   const ids=unpackedReady.value?.staleJobIds??[];
-  if(busy.value||loading.value||!ids.length)return;
+  if(busy.value||loading.value||loadingFolderCount.value||!ids.length)return;
   const current=generation;
   busy.value=true;error.value='';notice.value='';
   let dismissed=0,failed=0;
@@ -842,7 +842,7 @@ async function selectCreators(incremental:boolean){
 }
 function retryFolder(name:string){
   const choice=choices[name];
-  if(choice.retryPreserve||choice.directories.length)return toggleFolder(name,true,false,'preserve',choice.directories);
+  if(choice.retryPreserve)return toggleFolder(name,true,false,'preserve',choice.directories);
   return toggleFolder(name,true);
 }
 async function toggleFolder(name:string,selected:boolean,restoring=false,selectionMode:'not_in_gallery'|'all'|'preserve'='not_in_gallery',preservedDirectories?:readonly string[]){
@@ -852,6 +852,7 @@ async function toggleFolder(name:string,selected:boolean,restoring=false,selecti
   if(selected&&!restoring&&creatorVolumeMismatchReason(choice.creator))return;
   choice.selected=selected;
   const request=++choice.request,current=generation;
+  if(!selected||selectionMode!=='preserve'){choice.directories=[];choice.retryPreserve=false;}
   if(!selected){choice.loading=false;choice.scopeExpanded=false;return;}
   choice.loading=true;choice.error='';
   // Preserve even an intentionally empty scope across a failed enumeration.
@@ -1042,7 +1043,7 @@ async function refreshCollection(poll=false){
 }
 async function restoreScope(scopes:AdmissionPreviewInput[],current:number,expandScopes=false){
   const targetVolumeId=scopes[0]?.targetVolumeId??selectedVolumeId.value??undefined;
-  const previousCreators=new Map(chosenFolders.value.map(([name,choice])=>[name,choice.creator] as const));
+  const previousChoices=new Map(chosenFolders.value);
   await loadWorkspace(targetVolumeId);if(current!==generation||disposed||workspaceReadError.value)return;
   await readFolderBatch(scopes,current,async scope=>{
     const entry=collection.value?.batches.find(row=>row.creatorId===scope.creatorId&&row.parent===scope.parent);
@@ -1051,11 +1052,14 @@ async function restoreScope(scopes:AdmissionPreviewInput[],current:number,expand
       choices[scope.parent]={selected:false,creator:null,available:[],directories:[],sourceEvidenceId:null,loading:false,error:'',request:0,dirSearch:'',dirStatusFilter:'all',scopeExpanded:false};
     }
     const choice=choices[scope.parent];
-    const previous=previousCreators.get(scope.parent);
+    const prior=previousChoices.get(scope.parent);
+    const previous=prior?.creator;
+    // An initial read failure has no selection yet. A successfully emptied scope must stay empty.
+    const unread=previous?.id===scope.creatorId&&prior?.error&&!prior.retryPreserve&&!scope.directories.length;
     const matched=choice.creator?.id===scope.creatorId?choice.creator:previous?.id===scope.creatorId?previous:null;
     choice.creator={...(matched??{aliases:[]}),id:scope.creatorId,name:entry?.creatorName??matched?.name??`博主 #${scope.creatorId}`,aliases:matched?.aliases??[]};
     choice.selected=true;choice.sourceEvidenceId=scope.sourceEvidenceId??null;
-    await toggleFolder(scope.parent,true,true,'preserve',scope.directories);
+    await toggleFolder(scope.parent,true,true,unread?'not_in_gallery':'preserve',scope.directories);
     if(current!==generation||disposed||choice.error)return;
     if(expandScopes)choice.scopeExpanded=true;
   });
@@ -1069,7 +1073,7 @@ async function editScope(){
 }
 function cancelScopeEdit(){if(!busy.value)editingScope.value=false;}
 async function refreshScope(){
-  if(busy.value)return;const current=generation,scopes=chosenScopes();busy.value=true;
+  if(busy.value||loading.value||loadingFolderCount.value)return;const current=generation,scopes=chosenScopes();busy.value=true;
   try{await restoreScope(scopes,current,editingScope.value);}finally{if(current===generation)busy.value=false;}
 }
 async function preview(){
@@ -1109,7 +1113,7 @@ function selectSafe(restored?:Set<string>){
   }
   adsConfirmed.value=false;saveDraft();
 }
-async function execute(){if(!collection.value||busy.value||refreshing.value||resultsPending.value||selectionError.value)return;saveDraft();const current=generation,id=collection.value.id,prevState=collection.value.state,prevCompleted=collection.value.totals.completed;busy.value=true;error.value='';try{const input:AdmissionCollectionExecuteInput=pending.value??{requestKey:crypto.randomUUID(),confirmed:true,batches:collection.value.batches.map(batch=>{const entries=entriesFor(contexts[batch.id]);return {batchId:batch.id,acceptExistingVersion:true,advertisementDisposition:'recycle_bin' as const,actions:admissionPayload(entries,true),...(entries.some(entry=>isAdmissionSelected(entry.action)&&entry.action.approvedAds?.length)?{adsConfirmed:true as const}:{})};})};setPending(input);const result=await api.executeAdmissionCollection(id,input);if(current!==generation||disposed)return;collection.value=result;workspaceUnpackedStale.value=true;undoStack.value=[];setPending(null);showConfirm.value=false;notifyIfCollectionCompleted(prevState,prevCompleted,result);await readAllItems(result.batches,current);if(current!==generation||disposed)return;pollFailures.value=detailsError.value?1:0;schedulePoll();void loadRecent();}catch(cause){if(current!==generation||disposed)return;error.value=cause instanceof RequestError&&cause.status===413?'本批确认内容超过上限，请分小批；服务端未接受本次执行。':cause instanceof Error?cause.message:'回执未确认';if(definitive(cause))setPending(null);}finally{if(current===generation&&!disposed)busy.value=false;}}
+async function execute(){if(!collection.value||busy.value||refreshing.value||resultsPending.value||selectionError.value)return;saveDraft();const current=generation,id=collection.value.id,prevState=collection.value.state,prevCompleted=collection.value.totals.completed;busy.value=true;error.value='';try{const input:AdmissionCollectionExecuteInput=pending.value??{requestKey:crypto.randomUUID(),confirmed:true,batches:collection.value.batches.map(batch=>{const entries=entriesFor(contexts[batch.id]);return {batchId:batch.id,acceptExistingVersion:true,advertisementDisposition:'recycle_bin' as const,actions:admissionPayload(entries,true),...(entries.some(entry=>isAdmissionSelected(entry.action)&&entry.action.approvedAds?.length)?{adsConfirmed:true as const}:{})};})};setPending(input);const result=await api.executeAdmissionCollection(id,input);if(current!==generation||disposed)return;collection.value=result;workspaceUnpackedStale.value=true;undoStack.value=[];setPending(null);showConfirm.value=false;notifyIfCollectionCompleted(prevState,prevCompleted,result);await readAllItems(result.batches,current);if(current!==generation||disposed)return;progressError.value='';pollFailures.value=detailsError.value?1:0;schedulePoll();void loadRecent();}catch(cause){if(current!==generation||disposed)return;error.value=cause instanceof RequestError&&cause.status===413?'本批确认内容超过上限，请分小批；服务端未接受本次执行。':cause instanceof Error?cause.message:'回执未确认';if(definitive(cause))setPending(null);}finally{if(current===generation&&!disposed)busy.value=false;}}
 async function resume(){
   if(!collection.value||busy.value||refreshing.value||resultsPending.value||hasLaterCompletion.value)return;
   const current=generation,id=collection.value.id,prevState=collection.value.state,prevCompleted=collection.value.totals.completed;
@@ -1204,8 +1208,10 @@ watch(()=>[route.query.collection,route.query.from] as const,async ([id,from])=>
     }
     if(!collection.value&&chosenFolders.value.length&&typeof id!=='string'){
       // Keep the user's exact creator / source / directory choices on a staging hand-off.
+      rememberAdmissionCollection(null);
       await router.replace({query:admissionScopeQuery(route.query),hash:route.hash});
-      if(!busy.value&&!loading.value&&!loadingFolderCount.value)await refreshScope();
+      if(disposed||!routeCurrent.value||collection.value)return;
+      await refreshScope();
       return;
     }
     const targetId=typeof id==='string'?id:lastAdmissionCollection();

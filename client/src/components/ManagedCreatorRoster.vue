@@ -182,7 +182,7 @@ watch(()=>route?.query,query=>{
  const pageValue=typeof query?.rosterPage==='string'&&/^[1-9]\d*$/.test(query.rosterPage)?Number(query.rosterPage):1;
  const different=JSON.stringify(filters)!==JSON.stringify(next)||page.value!==pageValue;
  // A delayed input must not rewrite the destination URL after leaving the roster.
- if (different || query?.workspace === 'resources') {
+ if (different || query?.workspace === 'resources' || panelSelection.value) {
    clearQueryTimer();
    composing = false;
  }

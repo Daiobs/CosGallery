@@ -287,6 +287,8 @@ import StagingBatchCardList from '../components/upstream/StagingBatchCardList.vu
 import StagingDeliveryCacheModal from '../components/upstream/StagingDeliveryCacheModal.vue';
 import StagingUnpackEnvModal from '../components/upstream/StagingUnpackEnvModal.vue';
 import StagingUnpackQueuePanel from '../components/upstream/StagingUnpackQueuePanel.vue';
+import { useAuthStore } from '../stores/auth';
+import { pinia } from '../stores/pinia';
 import { useAdmissionRoute } from '../utils/admission-route';
 import {
   getAdmissionPipelineDirtyVersion,
@@ -302,6 +304,7 @@ import {
 } from '../utils/upstream-radar-formatters';
 
 // Guardrail 3: KeepAlive route scope isolation
+const authStore = useAuthStore(pinia);
 const { current: routeCurrent } = useAdmissionRoute('upstream-staging');
 let seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('staging');
 
@@ -1295,6 +1298,10 @@ async function handleRemovePassword(id: string) {
 // Component-level leave guards are suspended when KeepAlive switches to a sibling tab.
 const removeQueueGuard = useRouter().beforeEach((to) => {
   if (!batchUnpackProgress.value?.active) return true;
+  if (authStore.ready && !authStore.canAccessSettings) {
+    requestStopBatchUnpack();
+    return true;
+  }
   if (to.matched.some((record) => record.name === 'creator-admission')) return true;
   if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
     if (!window.confirm('批量解包正在进行中，离开「博主入库」页面将在当前文件完成后停止后续解包。确认离开吗？')) return false;

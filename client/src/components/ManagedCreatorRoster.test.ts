@@ -152,6 +152,29 @@ describe('managed roster UI',()=>{
     expect(fetchArchiveCatalog).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ page: 2, preference: 'liked' }));
   });
 
+  it('keeps the current page when opening management after typing and reverting the query', async () => {
+    vi.useFakeTimers();
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/archive-catalog', component: ManagedCreatorRoster }]
+    });
+    const query = { rosterQuery: 'Alpha', rosterPage: '2' };
+    await router.push({ path: '/archive-catalog', query });
+    await router.isReady();
+    vi.mocked(fetchArchiveCatalog).mockResolvedValue({ ...payload, page: 2 });
+    const w = mount(ManagedCreatorRoster, { global: { plugins: [router] } });
+    await flushPromises();
+    const input = w.get('.roster-filters input');
+    await input.setValue('AlphaX');
+    await input.setValue('Alpha');
+    await button(w, '管理资料').trigger('click');
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(320);
+    await flushPromises();
+    expect(router.currentRoute.value.query).toMatchObject({ ...query, manageCreator: String(creator.id) });
+    expect(fetchArchiveCatalog).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ page: 2, query: 'Alpha' }));
+  });
+
   it('applies a pending search on page one when paging during debounce',async()=>{
     vi.useFakeTimers();const w=mountRoster();await flushPromises();await button(w,'下一页').trigger('click');await flushPromises();expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({page:2,query:''}));await w.get('.roster-filters input').setValue('new filter');await button(w,'下一页').trigger('click');await flushPromises();expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({page:1,query:'new filter'}));expect(w.get('.roster-paging').text()).toContain('第 1 页');const count=vi.mocked(fetchArchiveCatalog).mock.calls.length;await vi.advanceTimersByTimeAsync(300);expect(fetchArchiveCatalog).toHaveBeenCalledTimes(count);
   });

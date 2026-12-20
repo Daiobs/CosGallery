@@ -127,7 +127,7 @@
       <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-surface/70 px-3 py-2" :data-test="`batch-next-step-${batch.id}`">
         <div class="min-w-0 flex-1 basis-48 text-xs text-muted">
           <span class="break-words">{{ next.message }}</span>
-          <p v-if="copyFeedback?.id === batch.id" class="mt-1 mb-0 font-medium text-text" role="status">{{ copyFeedback.message }}</p>
+          <p v-if="next.action === 'copy-batch' && copyFeedback?.id === batch.id" class="mt-1 mb-0 font-medium text-text" role="status">{{ copyFeedback.message }}</p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button

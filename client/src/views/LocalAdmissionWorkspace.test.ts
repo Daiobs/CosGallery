@@ -297,6 +297,18 @@ describe('independent multi-creator admission workspace',()=>{
     expect(wrapper.find('[data-test=collection-remaining]').exists()).toBe(false);expect(wrapper.find('[data-test=collection-cleanup-parents]').exists()).toBe(false);
     expect(api.previewRemainingAdmissionCollection).not.toHaveBeenCalled();expect(api.cleanupAdmissionCollectionParents).not.toHaveBeenCalled();
   });
+  it('clears a stale draft progress alert when execution immediately returns a completed collection',async()=>{
+    const {wrapper}=await render('?collection=collection-one');
+    vi.mocked(api.fetchAdmissionCollection).mockRejectedValueOnce(new Error('temporary draft error'));
+    await (await savedStateButton(wrapper)).trigger('click');await flushPromises();await closeReviewDialog(wrapper);
+    expect(wrapper.get('[data-test=collection-sync-error]').text()).toContain('temporary draft error');
+    vi.mocked(api.executeAdmissionCollection).mockResolvedValue(collection('completed'));
+    await wrapper.get('[data-test=collection-confirm]').trigger('click');
+    for(const input of wrapper.get('[role=dialog]').findAll('input'))await input.setValue(true);
+    await wrapper.get('[data-test=collection-execute]').trigger('click');await flushPromises();
+    expect(api.executeAdmissionCollection).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('[data-test=collection-sync-error]').exists()).toBe(false);
+  });
   it('reconciles changed saved ad evidence on status refresh while keeping cancellation and request authority',async()=>{
     const original={...item('a-first'),reviewFingerprint:'same-manifest'};
     vi.mocked(api.fetchAdmissionCollection).mockResolvedValue({...collection(),batches:[batch()]});
@@ -902,6 +914,78 @@ describe('independent multi-creator admission workspace',()=>{
     expect(scopes[0]!.directories).not.toContain('Album-0');
     expect(api.fetchAdmissionCollection).not.toHaveBeenCalled();
     expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+  });
+
+  it('forgets a prior manual subset on deselect before a fresh read fails and retries',async()=>{
+    const {wrapper}=await render('',false);
+    const folder=wrapper.get('[data-folder="甲别名"] .folder-name input');
+    await folder.setValue(true);await flushPromises();
+    await wrapper.get('[data-folder="甲别名"] .directory-grid input').setValue(false);
+    await folder.setValue(false);
+    vi.mocked(api.fetchAdmissionDirectories).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({
+      creator:{id:17,name:'博主甲'},root:'R:/待入库',parent:'甲别名',
+      items:['第一套','刚解包'].map(name=>({name,selectable:true,matchedCreatorIds:[],matchesSelectedCreator:false}))
+    });
+    await folder.setValue(true);await flushPromises();
+    await wrapper.get('[data-test=folder-retry-dirs]').trigger('click');await flushPromises();
+    expect(wrapper.findAll('[data-folder="甲别名"] .directory-grid input').map(input=>(input.element as HTMLInputElement).checked)).toEqual([true,true]);
+    expect(wrapper.text()).not.toContain('原目录已不存在');
+  });
+
+  it('blocks a waiting-root refresh and stale-job dismissal while a selected directory is still loading',async()=>{
+    vi.mocked(api.fetchAdmissionWorkspace).mockResolvedValue({...workspace,unpackedReadySummary:{
+      targetVolumeId:1,onOtherVolume:false,pendingJobCount:1,creatorCount:0,dirCount:0,staleJobCount:1,staleJobIds:[77],groups:[]
+    }});
+    let release!:()=>void;
+    const original=vi.mocked(api.fetchAdmissionDirectories).getMockImplementation()!;
+    vi.mocked(api.fetchAdmissionDirectories).mockImplementationOnce(async(...args)=>{
+      await new Promise<void>(done=>{release=done;});
+      return original(...args);
+    });
+    const {wrapper}=await render('',false);
+    await wrapper.get('[data-folder="甲别名"] .folder-name input').setValue(true);await flushPromises();
+    for(const control of [button(wrapper,'重新读取等待区'),wrapper.get('[data-test=dismiss-stale-unpacked-btn]')]){
+      expect(control.attributes('disabled')).toBeDefined();
+      await control.trigger('click');
+    }
+    expect(upstreamRadarApi.dismissStaleUpstreamUnpackJob).not.toHaveBeenCalled();
+    expect(api.fetchAdmissionWorkspace).toHaveBeenCalledTimes(1);
+    release();await flushPromises();
+    expect(button(wrapper,'重新读取等待区').attributes('disabled')).toBeUndefined();
+    expect(wrapper.get('[data-test=dismiss-stale-unpacked-btn]').attributes('disabled')).toBeUndefined();
+    expect(wrapper.findAll('[data-folder="甲别名"] .directory-grid input:checked')).toHaveLength(2);
+  });
+
+  it.each(['refresh','handoff'])('restores default selection after first enumeration failure but keeps a deliberate empty selection on %s',async mode=>{
+    const {wrapper,router}=await renderKept();
+    vi.mocked(api.fetchAdmissionDirectories).mockRejectedValueOnce(new Error('offline'));
+    await wrapper.get('[data-folder="甲别名"] .folder-name input').setValue(true);await flushPromises();
+    expect(wrapper.find('[data-test=folder-retry-dirs]').exists()).toBe(true);
+    await wrapper.get('[data-folder="博主乙"] .folder-name input').setValue(true);await flushPromises();
+    for(const input of wrapper.findAll('[data-folder="博主乙"] .directory-grid input'))await input.setValue(false);
+    if(mode==='refresh')await button(wrapper,'重新读取等待区').trigger('click');
+    else{
+      await router.push('/creator-admission/costuan');
+      await router.push('/creator-admission/local?from=unpack');
+    }
+    await flushPromises();
+    expect(wrapper.findAll('[data-folder="博主乙"] .directory-grid input:checked')).toHaveLength(0);
+    expect(wrapper.findAll('[data-folder="甲别名"] .directory-grid input:checked')).toHaveLength(2);
+    expect(api.previewAdmissionCollection).not.toHaveBeenCalled();
+  });
+
+  it('does not let an unreadable remembered batch replace manual selections during an unpack handoff',async()=>{
+    rememberAdmissionCollection('col-old');
+    vi.mocked(api.fetchAdmissionCollection).mockRejectedValueOnce(new Error('offline')).mockResolvedValue({...collection('completed'),id:'col-old'});
+    const {wrapper,router}=await renderKept();
+    await wrapper.get('[data-folder="甲别名"] .folder-name input').setValue(true);await flushPromises();
+    await wrapper.get('[data-folder="甲别名"] .directory-grid input').setValue(false);
+    await router.push('/creator-admission/costuan');
+    await router.push('/creator-admission/local?from=unpack');await flushPromises();
+    expect(api.fetchAdmissionCollection).toHaveBeenCalledExactlyOnceWith('col-old');
+    expect(router.currentRoute.value.query).toEqual({});
+    expect(wrapper.findAll('[data-folder="甲别名"] .directory-grid input').map(input=>(input.element as HTMLInputElement).checked)).toEqual([false,true]);
+    expect(api.previewAdmissionCollection).not.toHaveBeenCalled();
   });
 
   it('preserves an unsubmitted selection on the explicit staging hand-off without selecting newly unpacked folders',async()=>{

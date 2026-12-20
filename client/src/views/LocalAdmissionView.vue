@@ -538,7 +538,7 @@ async function execute() {
     const input=pending.value??{requestKey:crypto.randomUUID(),confirmed:true as const,advertisementDisposition:'recycle_bin' as const,acceptExistingVersion:acceptExistingVersion.value,actions:admissionPayload(items.value.map(item=>({item,action:actionFor(item)})),acceptExistingVersion.value),...(adsCount.value?{adsConfirmed:true as const}:{})};
     rememberPending(input);const result=await api.executeAdmission(id,input);
     if(disposed||token!==mutationToken)return;
-    batch.value=result;rememberPending(null);showConfirmation.value=false;notifyIfBatchCompleted(prevState,prevCompleted,result);await syncItems(id,generation);if(disposed||token!==mutationToken)return;pollFailures.value=detailsError.value?1:0;schedulePoll();void loadRecent();
+    batch.value=result;rememberPending(null);showConfirmation.value=false;notifyIfBatchCompleted(prevState,prevCompleted,result);await syncItems(id,generation);if(disposed||token!==mutationToken)return;progressError.value='';pollFailures.value=detailsError.value?1:0;schedulePoll();void loadRecent();
   }catch(cause){
     if(disposed||token!==mutationToken)return;
     error.value=cause instanceof RequestError&&cause.status===413?'本批确认内容超过上限，请分小批；服务端未接受本次执行。':cause instanceof Error?cause.message:'执行回执未确认';

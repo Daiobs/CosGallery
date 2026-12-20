@@ -122,12 +122,19 @@ describe('StagingBatchCardList (§4.4 lease & save-intent protection)', () => {
       expect(writeText.mock.calls).toEqual([[batch.id]]);
       expect(wrapper.text()).toContain('已复制批次号');
       expect(wrapper.emitted('retry-batch')).toBeUndefined();
-      await copy.trigger('click');
+      const staged = { ...batch, counts: { ...batch.counts, pending: 0, claimed: 0, staged: 3, unresolvedIntent: 0 } };
+      await wrapper.setProps({ batches: [staged] });
+      expect(wrapper.find(`[data-test="batch-card-scan-btn-${batch.id}"]`).exists()).toBe(true);
+      expect(wrapper.text()).not.toContain('已复制批次号');
+
+      await wrapper.setProps({ batches: [batch] });
+      await wrapper.get(`[data-test="copy-batch-${batch.id}"]`).trigger('click');
       await flushPromises();
       expect(wrapper.text()).toContain('请手动复制');
       expect(wrapper.text()).not.toContain('已复制批次号');
       await wrapper.setProps({ batches: [{ ...batch, counts: { ...batch.counts, pending: 0 } }] });
       expect(wrapper.find(`[data-test="copy-batch-${batch.id}"]`).exists()).toBe(false);
+      expect(wrapper.text()).not.toContain('请手动复制');
     } finally {
       wrapper.unmount();
       if (original) Object.defineProperty(navigator, 'clipboard', original);

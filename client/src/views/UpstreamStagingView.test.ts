@@ -3,6 +3,8 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
 import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { useAuthStore } from '../stores/auth';
+import { pinia } from '../stores/pinia';
 import UpstreamStagingView from './UpstreamStagingView.vue';
 
 const apiMocks = vi.hoisted(() => ({
@@ -82,6 +84,8 @@ async function mountStagingView(keepAlive = false) {
 describe('UpstreamStagingView', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useAuthStore(pinia).$reset();
+    useAuthStore(pinia).ready = true;
     apiMocks.fetchUpstreamSources.mockResolvedValue({
       sources: [
         {
@@ -1271,6 +1275,40 @@ describe('UpstreamStagingView', () => {
       expect(router.currentRoute.value.name).toBe('lazy-home');
       expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(1);
     } finally {
+      confirm.mockRestore();
+      wrapper.unmount();
+    }
+  });
+
+  it('allows a forced redirect after losing admin access and stops the queue before the page unwinds', async () => {
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce(scanBatch(2));
+    let complete!: (value: unknown) => void;
+    apiMocks.executeUpstreamUnpackItem.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    const auth = useAuthStore(pinia);
+    auth.$patch({ enabled: true, accessMode: 'public' });
+    const { wrapper, router } = await mountStagingView(true);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    let finishLoading!: () => void;
+    const delayed = new Promise<void>(resolve => { finishLoading = resolve; });
+    router.beforeResolve(() => delayed);
+    try {
+      await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+      await flushPromises();
+      await wrapper.get('[data-test="unpack-all-staging-btn"]').trigger('click');
+      auth.handleUnauthorized();
+      expect(auth.canAccessSettings).toBe(false);
+      expect(auth.accessGranted).toBe(true);
+      const leave = router.replace({ name: 'home' });
+      await flushPromises();
+      expect(confirm).not.toHaveBeenCalled();
+      complete({ job: { id: 1, status: 'unpacked' } });
+      await flushPromises();
+      expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(1);
+      finishLoading();
+      await leave;
+      expect(router.currentRoute.value.name).toBe('home');
+    } finally {
+      finishLoading();
       confirm.mockRestore();
       wrapper.unmount();
     }
