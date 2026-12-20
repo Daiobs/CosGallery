@@ -39,7 +39,7 @@
                 :disabled="busy"
                 data-test="feed-refresh-btn"
                 title="只读取本地记录，不访问上游网站"
-                @click="showMaintenanceMenu = false; loadAll()"
+                @click="showMaintenanceMenu = false; loadAll(true)"
               >
                 重读本地列表
               </button>
@@ -300,7 +300,7 @@
             class="btn-ghost shrink-0 border-red-500/40 px-2.5 py-0.5 text-xs font-semibold text-red-800 hover:bg-red-500/15 dark:text-red-200"
             :disabled="loading"
             data-test="radar-error-retry-btn"
-            @click="loadAll()"
+            @click="loadAll(true)"
           >
             重试加载
           </button>
@@ -337,7 +337,7 @@
       :any-modal-open="anyModalOpen"
       :ambiguous-skip-targets="lastAmbiguousSkipTargets"
       :unsupported-staging-sources="unsupportedStagingSources"
-      @refresh="loadAll"
+      @refresh="loadAll(true)"
       @open-config="openConfigModal"
       @open-cold-start="openColdStartWizard"
       @inspect-creator="inspectCreatorFromFeed"
@@ -371,7 +371,7 @@
           class="btn-primary text-xs"
           :disabled="loading"
           data-test="creators-initial-retry-btn"
-          @click="loadAll()"
+          @click="loadAll(true)"
         >
           重试加载
         </button>
@@ -389,7 +389,7 @@
           class="btn-primary text-xs"
           :disabled="loading"
           data-test="creators-stale-retry-btn"
-          @click="loadAll()"
+          @click="loadAll(true)"
         >
           重试加载当前站点
         </button>
@@ -418,7 +418,7 @@
           v-model:creator-only-liked="creatorOnlyLiked"
           v-model:creator-only-confirmable="creatorOnlyConfirmable"
           v-model:confirming-batch-remove-roster="confirmingBatchRemoveRoster"
-          @refresh="loadAll"
+          @refresh="loadAll(true)"
           @select-creator="(id) => selectCreator(id)"
           @batch-remove-roster="batchRemoveRosterSubscriptions"
           @open-config="openConfigModal"
@@ -594,7 +594,8 @@ import { useStagingBatchCopy } from '../composables/useStagingBatchCopy';
 import { useAdmissionRoute } from '../utils/admission-route';
 import {
   getAdmissionPipelineDirtyVersion,
-  notifyAdmissionPipelineUpdated
+  notifyAdmissionPipelineUpdated,
+  UPSTREAM_RADAR_UPDATED_EVENT
 } from '../utils/admission-pipeline-events';
 import {
   findDuplicateLocalWorkIds,
@@ -868,12 +869,13 @@ function clearPendingPeerDuplicateState() {
 }
 
 async function setSourceFilter(nextSource: string) {
-  if (selectedSourceFilter.value === nextSource && !sourceLoadFailed.value && loadedSourceFilter.value === nextSource) {
+  const sameSource = selectedSourceFilter.value === nextSource;
+  if (sameSource && !sourceLoadFailed.value && loadedSourceFilter.value === nextSource) {
     return;
   }
   clearPendingPeerDuplicateState();
   selectedSourceFilter.value = nextSource;
-  await loadAll();
+  await loadAll(sameSource && sourceLoadFailed.value);
 }
 
 function setViewMode(mode: RadarViewMode, options?: { skipAutoSelect?: boolean }) {
@@ -1238,16 +1240,19 @@ async function loadStagingBatchesQuiet() {
 }
 
 async function fetchPendingFeedOutcome(
-  filterSrc: string | undefined
+  filterSrc: string | undefined,
+  refresh: boolean
 ): Promise<{ ok: true; data: UpstreamPendingFeedResult | null } | { ok: false; error: string }> {
   try {
     const res = await fetchUpstreamPendingFeed({
       ...(filterSrc ? { source: filterSrc } : {}),
+      ...(refresh ? { refresh: true } : {}),
       excludeInFlight: true
     });
     if (res && Array.isArray(res.creators)) {
       return { ok: true, data: res };
     }
+    if (refresh) return { ok: false, error: '本地待补列表格式无效，请重试加载。' };
     return { ok: true, data: null };
   } catch (cause) {
     return {
@@ -1257,7 +1262,7 @@ async function fetchPendingFeedOutcome(
   }
 }
 
-async function loadAll() {
+async function loadAll(refresh = false) {
   const seq = ++loadAllSeq;
   // Invalidate any in-flight per-creator reconciliation request so stale failures cannot write back after loadAll starts.
   selectCreatorSeq += 1;
@@ -1274,11 +1279,14 @@ async function loadAll() {
     const filterSrc = activeSourceFilterParam.value;
     const targetFilterKey = filterSrc ?? 'all';
     const [feedOutcome, srcRes, ovRes] = await Promise.all([
-      fetchPendingFeedOutcome(filterSrc),
+      fetchPendingFeedOutcome(filterSrc, refresh),
       fetchUpstreamSources(),
       fetchUpstreamOverview(filterSrc)
     ]);
     if (seq !== loadAllSeq) return;
+    if (refresh && !feedOutcome.ok) throw new Error(feedOutcome.error);
+    // A read updates the badges without marking staging or admission dirty.
+    if (refresh) window.dispatchEvent(new CustomEvent(UPSTREAM_RADAR_UPDATED_EVENT));
     sources.value = srcRes.sources;
     if (
       selectedSourceFilter.value !== 'all' &&

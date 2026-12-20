@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import express from 'express';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { schemaSql } from '../src/db/schema.js';
 import { createUpstreamRadarRouter } from '../src/routes/upstream-radar-routes.js';
@@ -127,6 +127,16 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
 
         const badFeedRes = await fetch(`${baseUrl}/api/admin/upstream-radar/pending-feed?recentDays=0`);
         expect(badFeedRes.status).toBe(400);
+
+        const read = vi.spyOn(service, 'getPendingFeed');
+        const fresh = await fetch(`${baseUrl}/api/admin/upstream-radar/pending-feed?source=ecytt&refresh=1`);
+        expect(fresh.status).toBe(200);
+        expect(read).toHaveBeenCalledWith(expect.objectContaining({ source: 'ecytt', refresh: true }));
+        for (const query of ['refresh=invalid', 'refresh=1&refresh=0']) {
+          const bad = await fetch(`${baseUrl}/api/admin/upstream-radar/pending-feed?${query}`);
+          expect(bad.status).toBe(400);
+        }
+        expect(read).toHaveBeenCalledTimes(1);
 
         const badCancelRes = await fetch(`${baseUrl}/api/admin/upstream-radar/staging/tasks/cancel`, {
           method: 'POST',

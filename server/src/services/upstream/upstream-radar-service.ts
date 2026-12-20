@@ -381,6 +381,7 @@ export interface UpstreamPendingFeedOptions {
   onlyNew?: boolean;
   recentDays?: number;
   excludeInFlight?: boolean;
+  refresh?: boolean;
 }
 
 export const HWM_BACKLOG_REASON_PREFIX = 'HWM_BACKLOG:';
@@ -1041,7 +1042,7 @@ export function loadUpstreamSourceDomainMap(
   return result;
 }
 
-export const DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS = 15_000;
+export const DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS = 60_000;
 
 interface CachedUpstreamEntry<T> {
   radarWriteVersion: number;
@@ -3494,7 +3495,8 @@ export class UpstreamRadarService {
       }
     }
 
-    // 9. Batch load validly fulfilled source_work IDs (scans ONLY active archive_catalog_local_fulfillments once!)
+    // 9. fulfillmentValidSql already requires an active receipt. Starting at the unique source
+    // work avoids joining its receipts twice and deduplicating wide rows for multi-task accepts.
     //    Also captures inactive (is_active=0) rows that STILL satisfy an active fulfillment (P1-R2-1) in the
     //    same single query (0 extra SQL statements) so declaration drift emits declarationFingerprint symmetrically.
     const fulfilledSourceWorkIds = new Set<number>();
@@ -3503,14 +3505,12 @@ export class UpstreamRadarService {
       const ph = chunk.map(() => '?').join(',');
       const rows = this.db
         .prepare(
-          `SELECT DISTINCT s.id, s.is_active, s.work_id, s.collection_id, s.source, s.source_work_id,
+          `SELECT s.id, s.is_active, s.work_id, s.collection_id, s.source, s.source_work_id,
                   s.source_order, s.source_order_label, s.source_title, s.raw_title,
                   s.media_summary, s.metadata_json, w.creator_id
-           FROM archive_catalog_local_fulfillments f
-           JOIN archive_catalog_source_works s ON s.id = f.source_work_id
+           FROM archive_catalog_source_works s
            JOIN archive_catalog_works w ON w.id = s.work_id
            WHERE w.creator_id IN (${ph})
-             AND f.state='active'
              AND ${fulfillmentValidSql('s')}`
         )
         .all(...chunk) as Array<SourceWorkRow & { is_active: number }>;
@@ -5958,14 +5958,17 @@ export class UpstreamRadarService {
       typeof options.recentDays === 'number' && Number.isInteger(options.recentDays) && options.recentDays > 0
         ? options.recentDays
         : undefined;
-    const cacheKey = filterSource ?? '*';
+    // One explicit reread also repopulates the all-site overview used by the header.
+    // The caller still receives only its selected source and filters.
+    const readSource = options.refresh ? undefined : filterSource;
+    const cacheKey = readSource ?? '*';
     const inTransaction = (this.db as DatabaseSync & { isTransaction?: boolean }).isTransaction !== false;
     const galleryStatsVersion = getGalleryStatisticsInvalidationVersion();
     const now = Date.now();
 
     let warmOverviewItems: UpstreamRadarOverviewItem[] | null = null;
 
-    if (inTransaction) {
+    if (inTransaction || options.refresh) {
       readCacheByDb.delete(this.db);
     } else if (ttlMs > 0) {
       const dbCache = readCacheByDb.get(this.db);
@@ -6020,7 +6023,7 @@ export class UpstreamRadarService {
     const scheduledTaskByEntryId = this.loadScheduledStagingTaskMap();
     let baseCreators: UpstreamPendingFeedCreatorGroup[];
 
-    const canBackfillWildcard = Boolean(filterSource) && !this.hasOtherSourceActiveSubscriptions(filterSource!);
+    const canBackfillWildcard = readSource !== undefined && !this.hasOtherSourceActiveSubscriptions(readSource);
     if (warmOverviewItems !== null) {
       // Overview cache is already warm: only reconcile owned subscriptions with netMissing > 0!
       const targetSubIds = warmOverviewItems
@@ -6054,7 +6057,7 @@ export class UpstreamRadarService {
     } else {
       // Cold cache: single 1x reconciliation across active subscriptions, backfilling overviewBySource too!
       const rows = (
-        filterSource
+        readSource
           ? this.db
               .prepare(
                 `SELECT s.*, c.canonical_name AS creator_name, c.preference
@@ -6063,7 +6066,7 @@ export class UpstreamRadarService {
                  WHERE s.source=? AND s.is_active=1 AND c.is_active=1
                  ORDER BY s.id`
               )
-              .all(filterSource)
+              .all(readSource)
           : this.db
               .prepare(
                 `SELECT s.*, c.canonical_name AS creator_name, c.preference

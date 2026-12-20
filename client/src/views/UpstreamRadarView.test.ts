@@ -4,6 +4,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import UpstreamRadarView from './UpstreamRadarView.vue';
+import { UPSTREAM_RADAR_UPDATED_EVENT, getAdmissionPipelineDirtyVersion } from '../utils/admission-pipeline-events';
 
 async function mountRadar() {
   const StagingStub = defineComponent({ template: '<div data-test="staging-route-stub">Staging</div>' });
@@ -2081,6 +2082,79 @@ describe('UpstreamRadarView', () => {
     expect(apiMocks.fetchUpstreamOverview).toHaveBeenLastCalledWith(undefined);
     expect(apiMocks.triggerUpstreamSync).not.toHaveBeenCalled();
     wrapper.unmount();
+  });
+
+  it('refreshes local data from either explicit control without syncing or dirtying the other tabs', async () => {
+    const { wrapper } = await mountRadar();
+    const request = apiMocks.fetchUpstreamPendingFeed;
+    expect(request).toHaveBeenLastCalledWith({ excludeInFlight: true });
+    const badges = vi.fn();
+    const versions = () => [getAdmissionPipelineDirtyVersion('staging'), getAdmissionPipelineDirtyVersion('local')];
+    const initial = versions();
+    window.addEventListener(UPSTREAM_RADAR_UPDATED_EVENT, badges);
+    try {
+      await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+      await wrapper.get('[data-test="feed-refresh-btn"]').trigger('click');
+      await flushPromises();
+      expect(request).toHaveBeenLastCalledWith({ excludeInFlight: true, refresh: true });
+      expect(badges).toHaveBeenCalledTimes(1);
+      const refresh = wrapper.findAll('aside button').find(b => b.text() === '刷新')!;
+      await refresh.trigger('click');
+      await flushPromises();
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(request).toHaveBeenLastCalledWith({ excludeInFlight: true, refresh: true });
+      expect(badges).toHaveBeenCalledTimes(2);
+      request.mockRejectedValueOnce(new Error('重读失败'));
+      await refresh.trigger('click');
+      await flushPromises();
+      expect(wrapper.get('[data-test="radar-error"]').text()).toContain('重读失败');
+      expect(badges).toHaveBeenCalledTimes(2);
+      request.mockResolvedValueOnce({});
+      await wrapper.get('[data-test="creators-stale-retry-btn"]').trigger('click');
+      await flushPromises();
+      expect(request).toHaveBeenLastCalledWith({ excludeInFlight: true, refresh: true });
+      expect(wrapper.get('[data-test="radar-error"]').text()).toContain('本地待补列表格式无效');
+      expect(badges).toHaveBeenCalledTimes(2);
+      await wrapper.get('[data-test="radar-error-retry-btn"]').trigger('click');
+      await flushPromises();
+      expect(request).toHaveBeenLastCalledWith({ excludeInFlight: true, refresh: true });
+      expect(wrapper.find('[data-test="radar-error"]').exists()).toBe(false);
+      expect(badges).toHaveBeenCalledTimes(3);
+      expect(versions()).toEqual(initial);
+      expect(apiMocks.triggerUpstreamSync).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener(UPSTREAM_RADAR_UPDATED_EVENT, badges);
+      wrapper.unmount();
+    }
+  });
+
+  it('forces a retry on the failed site and refreshes the header once even if the site disappears', async () => {
+    const first = (await apiMocks.fetchUpstreamSources.getMockImplementation()!()).sources[0];
+    apiMocks.fetchUpstreamSources.mockResolvedValue({ sources: [first, { ...first, source: 'synth-beta' }] });
+    const { wrapper } = await mountRadar();
+    const badges = vi.fn();
+    window.addEventListener(UPSTREAM_RADAR_UPDATED_EVENT, badges);
+    try {
+      const site = wrapper.get('[data-test="radar-source-filter-synth-beta"]');
+      const request = apiMocks.fetchUpstreamPendingFeed;
+      apiMocks.fetchUpstreamOverview.mockRejectedValueOnce(new Error('offline'));
+      await site.trigger('click');
+      await flushPromises();
+      expect(request).toHaveBeenLastCalledWith({ source: 'synth-beta', excludeInFlight: true });
+      expect(badges).not.toHaveBeenCalled();
+      apiMocks.fetchUpstreamSources.mockResolvedValue({ sources: [first] });
+      await site.trigger('click');
+      await flushPromises();
+      expect(request.mock.calls.slice(-2)).toEqual([
+        [{ source: 'synth-beta', excludeInFlight: true, refresh: true }],
+        [{ excludeInFlight: true }]
+      ]);
+      expect(badges).toHaveBeenCalledTimes(1);
+      expect(apiMocks.triggerUpstreamSync).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener(UPSTREAM_RADAR_UPDATED_EVENT, badges);
+      wrapper.unmount();
+    }
   });
 
   it('counts only in-flight exclusions from the selected source and hides old badges on a source error', async () => {

@@ -2450,6 +2450,38 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
         'reconcileSubscriptionsBatch'
       );
 
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+      const started = Date.now();
+      try {
+        const first = service.getPendingFeed();
+        const counts = service.getSummary();
+        clock.mockReturnValue(started + 59_999);
+        expect(service.getPendingFeed()).toEqual(first);
+        expect(service.getOverview()).toHaveLength(3);
+        expect(service.getSummary()).toEqual(counts);
+        expect(reconcileSpy).toHaveBeenCalledTimes(1);
+        clock.mockReturnValue(started + 60_000);
+        expect(service.getPendingFeed()).toEqual(first);
+        expect(reconcileSpy).toHaveBeenCalledTimes(2);
+        // No explicit invalidator here. SQLite's own change marker must break the fresh cache.
+        db.prepare("UPDATE upstream_catalog_entries SET clean_title='新标题' WHERE id=?").run(eTrueNew);
+        expect(service.getPendingFeed().creators[0]!.entries.find(e => e.entryId === eTrueNew)?.cleanTitle).toBe('新标题');
+        expect(reconcileSpy).toHaveBeenCalledTimes(3);
+        invalidateGalleryStatisticsCache();
+        service.getPendingFeed();
+        expect(reconcileSpy).toHaveBeenCalledTimes(4);
+        db.exec('BEGIN');
+        try {
+          service.getPendingFeed();
+          service.getPendingFeed();
+          expect(reconcileSpy).toHaveBeenCalledTimes(6);
+        } finally { db.exec('ROLLBACK'); }
+      } finally {
+        clock.mockRestore();
+        invalidateUpstreamRadarCache();
+        reconcileSpy.mockClear();
+      }
+
       // 1. Cold call to getPendingFeed() runs reconcileSubscriptionsBatch EXACTLY ONCE and backfills overviewBySource!
       const feed = service.getPendingFeed();
       expect(reconcileSpy).toHaveBeenCalledTimes(1);
@@ -2651,6 +2683,21 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       // Because another source exists, '*' was NOT backfilled -> getSummary() reconciles independently instead of using partial cache
       expect(service.getSummary().pipeline!.unscheduledOwnedNetMissing).toBe(1);
       expect(reconcileSpy).toHaveBeenCalledTimes(2);
+
+      // A manual local read replaces all related snapshots once, returning only the chosen source.
+      const changes = () => db.prepare('SELECT total_changes() n').get()!.n;
+      const before = changes();
+      reconcileSpy.mockClear();
+      db.exec('PRAGMA query_only=ON');
+      const refreshed = service.getPendingFeed({ source: 'costuan', refresh: true });
+      expect(refreshed.totalEntries).toBe(0);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      expect(service.getPendingFeed().totalEntries).toBe(1);
+      expect(service.getOverview('ecytt')).toHaveLength(2);
+      expect(service.getOverview('costuan')).toHaveLength(1);
+      expect(service.getSummary().subscribedCreators).toBe(3);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      expect(changes()).toBe(before);
     } finally {
       db.close();
     }

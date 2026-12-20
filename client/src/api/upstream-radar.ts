@@ -638,6 +638,7 @@ export async function fetchUpstreamPendingFeed(options?: {
   onlyNew?: boolean;
   recentDays?: number;
   excludeInFlight?: boolean;
+  refresh?: boolean;
 }): Promise<UpstreamPendingFeedResult> {
   const params = new URLSearchParams();
   if (options?.source) params.set('source', options.source);
@@ -646,6 +647,7 @@ export async function fetchUpstreamPendingFeed(options?: {
     params.set('recentDays', String(options.recentDays));
   }
   if (options?.excludeInFlight !== undefined) params.set('excludeInFlight', String(options.excludeInFlight));
+  if (options?.refresh) params.set('refresh', '1');
   const qs = params.toString() ? `?${params.toString()}` : '';
   const key = options?.source ?? '';
   const request = requestJson<UpstreamPendingFeedResult>(`/api/admin/upstream-radar/pending-feed${qs}`);
