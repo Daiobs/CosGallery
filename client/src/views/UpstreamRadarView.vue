@@ -273,7 +273,11 @@
         role="status"
         data-test="radar-notice"
       >
-        <span>{{ notice }}</span>
+        <span class="min-w-0 break-words">{{ notice }}</span>
+        <button
+          v-if="lastEnqueuedBatchId" type="button" class="btn-ghost text-xs" :disabled="copying"
+          data-test="notice-copy-batch" @click="copyBatchId(lastEnqueuedBatchId)"
+        >复制批次号</button>
         <RouterLink
           v-if="lastEnqueuedBatchId"
           :to="{ name: 'upstream-staging' }"
@@ -282,6 +286,7 @@
         >
           前往转存与解包 →
         </RouterLink>
+        <span v-if="lastEnqueuedBatchId && copyFeedback?.id === lastEnqueuedBatchId" class="basis-full">{{ copyFeedback.message }}</span>
       </div>
       <div
         v-if="lastPeerSkipEntries.length > 0 && pendingPeerDuplicateRetry && !error"
@@ -619,6 +624,7 @@ import RadarPendingFeedView from '../components/upstream/RadarPendingFeedView.vu
 import RadarSourceConfigModal from '../components/upstream/RadarSourceConfigModal.vue';
 import RadarStagingCartBar from '../components/upstream/RadarStagingCartBar.vue';
 import UpstreamModalShell from '../components/upstream/UpstreamModalShell.vue';
+import { useStagingBatchCopy } from '../composables/useStagingBatchCopy';
 import { useAdmissionRoute } from '../utils/admission-route';
 import {
   getAdmissionPipelineDirtyVersion,
@@ -730,6 +736,11 @@ const syncing = ref(false);
 const scanningIndex = ref(false);
 const confirming = ref(false);
 const notice = ref('');
+const { copying, copyFeedback, copyBatchId } = useStagingBatchCopy();
+watch(notice, () => {
+  lastEnqueuedBatchId.value = null;
+  copyFeedback.value = null;
+}, { flush: 'sync' });
 const error = ref('');
 const sourceLoadError = ref('');
 
@@ -1502,7 +1513,6 @@ function clearFeedbackMessages(options: { preserveSourceError?: boolean } = {}) 
     error.value = '';
   }
   notice.value = '';
-  lastEnqueuedBatchId.value = null;
   clearPendingPeerDuplicateState();
 }
 
@@ -1523,7 +1533,6 @@ async function saveConfig(payload: {
   if (!targetSource) return;
   error.value = '';
   notice.value = '';
-  lastEnqueuedBatchId.value = null;
   clearPendingPeerDuplicateState();
   loading.value = true;
   try {
@@ -1589,7 +1598,6 @@ async function scanColdStartIndex() {
   scanningIndex.value = true;
   error.value = '';
   notice.value = '';
-  lastEnqueuedBatchId.value = null;
   clearPendingPeerDuplicateState();
   try {
     const previewRes = await previewUpstreamColdStart(targetSource);
@@ -1611,7 +1619,6 @@ async function commitColdStartSelections(bindings: ColdStartBindingSubmission[],
   loading.value = true;
   error.value = '';
   notice.value = '';
-  lastEnqueuedBatchId.value = null;
   clearPendingPeerDuplicateState();
   try {
     const res = await commitUpstreamBindings(targetSource, bindings);
@@ -1637,7 +1644,6 @@ async function runSync(options: { creatorId?: number; source?: string; subscript
   syncing.value = true;
   error.value = '';
   notice.value = '';
-  lastEnqueuedBatchId.value = null;
   clearPendingPeerDuplicateState();
   try {
     const targetSources: string[] = [];
@@ -1802,7 +1808,6 @@ async function enqueueSelectedToStaging(
   loading.value = true;
   error.value = '';
   notice.value = '';
-  lastEnqueuedBatchId.value = null;
   clearPendingPeerDuplicateState();
   try {
     const res = await createOrAppendUpstreamStagingBatch({
@@ -1821,7 +1826,6 @@ async function enqueueSelectedToStaging(
     ]);
     removeEntryIdsFromCart(entryIds.filter((id) => !retainedIds.has(id)));
     targetStagingBatchId.value = res.batch.id;
-    lastEnqueuedBatchId.value = res.batch.id;
     const postLoadPeerSkipEntries = skippedPeers;
     const postLoadPeerRetry =
       !options.allowPeerDuplicate && skippedPeers.length > 0
@@ -1834,7 +1838,8 @@ async function enqueueSelectedToStaging(
           }
         : null;
     notice.value =
-      `已将 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
+      (res.createdCount ? `已将 ${res.createdCount} 条待补新图加入批次` : '本次未新增，原批次') +
+      ` ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
       (res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : '') +
       (res.skippedPeerInFlightCount && res.skippedPeerInFlightCount > 0
         ? `，自动跳过他站已在途 ${res.skippedPeerInFlightCount} 条并保留勾选`
@@ -1847,6 +1852,7 @@ async function enqueueSelectedToStaging(
         : '') +
       formatAmbiguousSkipNote(res.skippedAmbiguousTargetCount, res.skippedAmbiguousTargets) +
       '）。';
+    if (res.createdCount > 0) lastEnqueuedBatchId.value = res.batch.id;
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
     if (postLoadPeerRetry) {
       lastPeerSkipEntries.value = postLoadPeerSkipEntries;
@@ -1908,7 +1914,6 @@ async function enqueueWholeCreatorToStaging(
   loading.value = true;
   error.value = '';
   notice.value = '';
-  lastEnqueuedBatchId.value = null;
   clearPendingPeerDuplicateState();
   try {
     const res = await createOrAppendUpstreamStagingBatch({
@@ -1936,7 +1941,6 @@ async function enqueueWholeCreatorToStaging(
       .map((item) => item.entryId);
     removeEntryIdsFromCart(creatorEntryIds);
     targetStagingBatchId.value = res.batch.id;
-    lastEnqueuedBatchId.value = res.batch.id;
     const postLoadPeerSkipEntries = skippedPeers;
     const postLoadPeerRetry =
       !options.allowPeerDuplicate && skippedPeers.length > 0
@@ -1948,7 +1952,8 @@ async function enqueueWholeCreatorToStaging(
           }
         : null;
     notice.value =
-      `已将 ${targetCreatorName} 的 ${res.createdCount} 条待补新图加入批次 ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
+      (res.createdCount ? `已将 ${targetCreatorName} 的 ${res.createdCount} 条待补新图加入批次` : `${targetCreatorName} 本次未新增，原批次`) +
+      ` ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
       (res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : '') +
       (res.skippedPeerInFlightCount && res.skippedPeerInFlightCount > 0
         ? `，自动跳过他站已在途 ${res.skippedPeerInFlightCount} 条`
@@ -1958,6 +1963,7 @@ async function enqueueWholeCreatorToStaging(
         : '') +
       formatAmbiguousSkipNote(res.skippedAmbiguousTargetCount, res.skippedAmbiguousTargets) +
       '）。';
+    if (res.createdCount > 0) lastEnqueuedBatchId.value = res.batch.id;
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
     if (postLoadPeerRetry) {
       lastPeerSkipEntries.value = postLoadPeerSkipEntries;

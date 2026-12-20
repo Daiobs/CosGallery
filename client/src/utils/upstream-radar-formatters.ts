@@ -37,6 +37,11 @@ export function isOwnedItem(item: Pick<UpstreamRadarOverviewItem, 'trackingGroup
   return (item.localWorkCount ?? 1) > 0;
 }
 
+/** Cancellation leaves these files on the cloud/disk. Publish-review failures stay protected. */
+export function transferredCancellationCount(batch: UpstreamStagingBatchView): number {
+  return batch.counts.staged + batch.counts.downloaded + (batch.counts.postTransferFailed ?? 0);
+}
+
 /**
  * Only batches with pending/claimed/staged items remain appendable in Radar.
  * Fully unpacked/downloaded/completed/cancelled batches are strictly excluded.

@@ -34,6 +34,33 @@ describe('creator management panel lifecycle and save scopes',()=>{
     await w.setProps({tab:'sources'});await flushPromises();expect(w.find('[data-test=source-evidence]').exists()).toBe(true);expect(button(w,'生成此博主的缺失获取任务')).toBeUndefined();
     await w.setProps({tab:'overview'});expect(w.get('#creator-content-sources').isVisible()).toBe(false);expect(api.saveManagedCreatorProfile).not.toHaveBeenCalled();
   });
+  it('does not offer local admission for inactive creators or without management rights', async () => {
+    chooseIdentity(unusedCreator);
+    const w = panel('directories');
+    await flushPromises();
+    expect(w.find('a[href^="/creator-admission/local/"]').exists()).toBe(false);
+    useAuthStore(pinia).capabilities.canManageLibrary = false;
+    chooseIdentity({ ...creator, id: 2 });
+    await w.setProps({ creatorId: 2 });
+    await flushPromises();
+    expect(w.get('h2').text()).toBe('Alpha');
+    expect(w.find('a[href^="/creator-admission/local/"]').exists()).toBe(false);
+  });
+  it('distinguishes a finalizing admission from a completed one, retaining both history links', async () => {
+    const batch = {
+      id: 'first', planId: null, creatorId: 1, creatorName: 'Alpha', state: 'completed' as const,
+      createdAt: '2026-01-01', updatedAt: '2026-01-01', inputRoot: 'sample',
+      totals: { total: 2, selected: 2, completed: 2, skipped: 0, deferred: 0 }
+    };
+    vi.mocked(fetchAdmissionBatches).mockResolvedValueOnce({
+      page: 1, pageSize: 20, total: 2,
+      items: [{ ...batch, finalizing: true, collectionId: 'parent' }, { ...batch, id: 'second' }]
+    });
+    const w = panel();
+    await flushPromises();
+    expect(w.get('a[href="/creator-admission/local?collection=parent"]').text()).toContain('已入库 · 正在收尾');
+    expect(w.get('a[href="/creator-admission/local/1?batch=second"]').text()).toContain('已完成');
+  });
   it.each([1440,1920,390])('opens a true modal without moving the background at width %i',async(width)=>{
     vi.spyOn(window,'innerWidth','get').mockReturnValue(width);
     const scroll=vi.fn(),show=vi.spyOn(HTMLDialogElement.prototype,'show');
@@ -130,6 +157,34 @@ describe('creator management panel lifecycle and save scopes',()=>{
     vi.mocked(api.saveManagedCreatorProfile).mockRejectedValueOnce(new RequestError('停用身份仍参与重名检查',409,{candidates:[{id:9,name:'Other'}]}));await w.get('.profile-form').trigger('submit');await flushPromises();
     expect(w.get('[role=alert]').text()).toContain('停用身份仍参与重名检查');expect(w.get('.profile-form input').element.value).toBe('Other');expect(w.text()).toContain('Uncommitted alias');expect(w.text()).not.toContain('资料已保存');expect(w.vm.dirtyTabs).toContain('profile');expect(w.emitted('changed')).toBeUndefined();
     await w.get('.warning input[type=checkbox]').setValue(true);await w.get('.profile-form').trigger('submit');await flushPromises();expect(api.saveManagedCreatorProfile).toHaveBeenLastCalledWith(1,expect.objectContaining({confirmDistinct:true,manualAliases:['Uncommitted alias']}));
+  });
+  it.each(['new name', 'rename', 'type alias', 'remove alias'])('requires a fresh identity check after changing the reviewed candidate via %s', async action => {
+    const creating = action === 'new name';
+    const w = panel('profile', creating ? null : 1);
+    await flushPromises();
+    const form = w.get('.profile-form');
+    await form.get('input').setValue('Other');
+    if (action === 'remove alias') {
+      await form.get('.inline-input input').setValue('Old alias');
+      await button(w, '添加').trigger('click');
+    }
+    const error = new RequestError('核对同名博主', 409, { candidates: [{ id: 9, name: 'Other' }] });
+    if (creating) vi.mocked(api.createManagedCreator).mockRejectedValueOnce(error);
+    else vi.mocked(api.saveManagedCreatorProfile).mockRejectedValueOnce(error);
+    await form.trigger('submit');
+    await flushPromises();
+    await form.get('.warning input[type=checkbox]').setValue(true);
+    if (action === 'type alias') await form.get('.inline-input input').setValue('Another alias');
+    else if (action === 'remove alias') await button(w, '移除').trigger('click');
+    else await form.get('input').setValue('Another name');
+    expect(form.find('.warning input[type=checkbox]').exists()).toBe(false);
+    expect(w.text()).not.toContain('核对同名博主');
+    await form.trigger('submit');
+    await flushPromises();
+    if (creating) expect(api.createManagedCreator).toHaveBeenLastCalledWith(expect.objectContaining({ name: 'Another name', confirmDistinct: false }));
+    else expect(api.saveManagedCreatorProfile).toHaveBeenLastCalledWith(1, expect.objectContaining({
+      confirmDistinct: false, manualAliases: action === 'type alias' ? ['Another alias'] : []
+    }));
   });
   it('keeps profile and directory drafts independent across tabs and saves only the selected scope',async()=>{
     const w=panel('profile');await flushPromises();await w.get('.profile-form input').setValue('Unsaved name');await w.setProps({tab:'directories'});await flushPromises();

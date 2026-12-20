@@ -9,6 +9,7 @@
         >规范博主名称或别名<input
           v-model="creatorQuery"
           type="search"
+          enterkeyhint="search"
           placeholder="输入名称或别名，回车搜索"
           @input="dismissCreatorSearch"
           @compositionstart="creatorComposing = true"
@@ -41,7 +42,7 @@
       <div class="menu-anchor export-panel">
         <button :aria-expanded="exportOpen" aria-controls="resource-export" @click="exportOpen = !exportOpen; moreOpen = false">导出</button>
         <div v-show="exportOpen" id="resource-export" class="menu exports">
-          <label>范围<select v-model="scope" data-test="export-scope">
+          <label>范围<select v-model="scope" data-test="export-scope" :disabled="busy">
             <option value="all">{{ payload.creator ? '当前博主完整目录' : '全库完整目录' }}（全部分页）</option>
             <option value="filtered">当前筛选结果（全部分页）</option>
           </select></label>
@@ -57,7 +58,10 @@
     </template>
     </div>
     <p v-if="scopeError" role="alert" class="error">{{ scopeError }}</p>
-    <p v-if="error" role="alert" class="error">{{ error }}</p>
+    <p v-if="error" role="alert" class="error">
+      {{ error }}
+      <button v-if="retry" type="button" @click="loadPage(retry.page, retry.refreshRevision)">重试</button>
+    </p>
     <p v-if="loading" role="status">正在读取资源目录…</p>
     <template v-if="payload">
       <p v-if="payload.readModel.status !== 'ready' || !payload.readModel.complete" class="hint" role="status" data-test="read-model-status">
@@ -131,13 +135,14 @@
             <option value="unlinked">未关联来源</option>
           </select></label
         >
-        <span class="filtered-count">当前筛选 {{ payload.total }} 套</span>
+        <span v-if="!filterChanged" class="filtered-count">当前筛选 {{ payload.total }} 套</span>
         <button v-if="filters.q || filters.localState !== 'all' || filters.source !== 'all'" type="button" @click="clearFilters">清除筛选</button>
       </form>
       <p v-if="filters.localState !== 'all' && filters.source !== 'all'" class="hint" data-test="combined-filters">同时满足：{{ filters.localState === 'exception' ? '只看异常' : stateLabel(filters.localState) }} · {{ filters.source === 'unlinked' ? '未关联来源' : '已关联来源' }}</p>
       <p v-if="notice" role="status">{{ notice }}</p>
       <p v-if="metadataDownload"><a :href="metadataDownload.url" :download="metadataDownload.name">下载本次 CSV 的配套元信息</a>（与 CSV 一同保存）</p>
-      <div class="table-scroll">
+      <p v-if="filterChanged && !loading && !stale" role="status" class="hint">{{ retry ? '筛选未完成，请重试。' : '正在筛选…' }}</p>
+      <div class="table-scroll" v-show="!filterChanged || stale" :inert="filterChanged || !!retry">
         <table>
           <thead>
             <tr>
@@ -152,7 +157,7 @@
           <tbody>
             <template v-for="item in payload.items" :key="item.workId"
               ><tr class="catalog-row" tabindex="0" :aria-expanded="expanded === item.workId" :aria-controls="`resource-detail-${item.workId}`" :aria-label="`${item.title}，${expanded === item.workId ? '收起' : '展开'}详情`" @click="rowClick($event, item.workId)" @keydown.enter.self.prevent="toggleDetail(item.workId)" @keydown.space.self.prevent="toggleDetail(item.workId)">
-                <td v-if="!creatorId"><button @click.stop="selectCreator(item.creatorId)">{{ item.creatorName }}</button></td>
+                <td v-if="!creatorId" class="creator-cell"><button @click.stop="selectCreator(item.creatorId)">{{ item.creatorName }}</button></td>
                 <td class="number-cell"><strong>{{ item.no ?? '未编排' }}</strong></td><td class="title-cell"><span class="detail-indicator" aria-hidden="true" :title="expanded === item.workId ? '收起详情' : '展开详情'">{{ expanded === item.workId ? '⌄' : '›' }}</span>{{ item.title }}</td>
                 <td :title="date(item.sortTimestamp)">{{ shortDate(item.sortTimestamp) }} <span v-if="item.sortEstimate" class="estimate-badge" data-test="sort-estimate" title="按来源顺序估算的排序时间，详细依据见展开详情">估算</span></td>
                 <td>
@@ -165,7 +170,7 @@
                   <span v-if="!item.sources.length" class="hint">未关联来源</span>
                   <span v-if="item.localState === 'indexed' && item.sources.length" aria-label="无异常">—</span>
                 </td>
-                <td>
+                <td class="actions-cell">
                   <div class="row-actions" @click.stop>
                     <RouterLink
                       class="removal-button removal-neutral hover:bg-surface-hover"
@@ -173,7 +178,7 @@
                       :to="`/library/${item.creatorId}/works/${item.primaryPostId}`"
                       title="查看图集">查看图集</RouterLink><button
                       class="removal-button removal-neutral"
-                      :disabled="stale || loading"
+                      :disabled="rowLocked || busy"
                       title="复制单条目录" @click="copyOne(item)"
                     >
                       复制单条
@@ -181,7 +186,7 @@
                     <button
                       class="removal-button removal-danger-outline"
                       type="button"
-                      :disabled="stale || loading || !payload.readModel.complete || payload.readModel.status !== 'ready'"
+                      :disabled="rowLocked || !payload.readModel.complete || payload.readModel.status !== 'ready'"
                       @click="removalTarget = item"
                     >
                       移入回收站
@@ -264,10 +269,10 @@
           </tbody>
         </table>
       </div>
-      <p v-if="!payload.items.length && !loading">当前筛选没有作品。</p>
-      <footer>
+      <p v-if="!payload.items.length && !loading && !filterChanged">当前筛选没有作品。</p>
+      <footer v-show="!filterChanged || stale">
         <button
-          :disabled="loading || stale || payload.page <= 1"
+          :disabled="rowLocked || payload.page <= 1"
           @click="loadPage(payload.page - 1)"
         >
           上一页</button
@@ -277,7 +282,7 @@
           {{ payload.total }} 项 · 每页50项</span
         ><button
           :disabled="
-            loading || stale || payload.page * payload.pageSize >= payload.total
+            rowLocked || payload.page * payload.pageSize >= payload.total
           "
           @click="loadPage(payload.page + 1)"
         >
@@ -321,7 +326,7 @@ import {
   type ResourceRow
 } from '../api/resource-catalog';
 const props = withDefaults(defineProps<{ creatorId: number | null; globalScope?: boolean; scopeError?: string }>(), { globalScope: true, scopeError: '' });
-const emit = defineEmits<{ select: [id: number | null]; all: []; resolved: [id: number | null]; unavailable: [] }>();
+const emit = defineEmits<{ select: [id: number | null]; all: []; resolved: [id: number | null]; unavailable: []; changed: [] }>();
 const hasScope = computed(() => !props.scopeError && (props.creatorId !== null || props.globalScope !== false));
 const exportOpen = ref(false), moreOpen = ref(false), notesOpen = ref(false);
 function selectCreator(id: number) { resetCreatorSearch(); emit('select', id); }
@@ -367,9 +372,13 @@ const details = ref<Record<number, ResourceDetail>>({});
 const removalTarget = ref<ResourceRow | null>(null);
 async function workRemoved() {
   removalTarget.value = null;
+  emit('changed');
+  const previous = payload.value;
   stale.value = true;
   await refreshLibraryAfterRemoval().catch(() => {});
-  await loadPage(1, true);
+  if (disposed || previous !== payload.value) return;
+  const page = previous?.page ?? 1;
+  await loadPage(previous?.items.length === 1 && page > 1 ? page - 1 : page, true);
   notice.value = '整个作品已移入回收站，可在回收站整体恢复。';
 }
 
@@ -379,7 +388,10 @@ function clearMetadataDownload() {
   metadataDownload.value = null;
 }
 const filters = reactive({ q: '', localState: 'all', source: 'all', order: 'oldest' as 'oldest' | 'newest' });
-watch(() => [props.creatorId, props.globalScope, filters.q, filters.localState, filters.source, filters.order], () => { removalTarget.value = null; });
+const appliedFilters = ref('');
+const filterChanged = computed(() => !!payload.value && appliedFilters.value !== JSON.stringify(filters));
+const retry = ref<{ page: number; refreshRevision: boolean } | null>(null);
+const rowLocked = computed(() => loading.value || stale.value || filterChanged.value || !!retry.value);
 const statusTags = computed(() => [
   { value: 'indexed', label: '已索引', count: Math.max(0, (payload.value?.summary.totalWorks ?? 0) - (payload.value?.summary.unarrangedWorks ?? 0) - (payload.value?.summary.unavailableWorks ?? 0)) },
   { value: 'unarranged', label: '待核对/未编排', count: payload.value?.summary.unarrangedWorks ?? 0 },
@@ -390,7 +402,7 @@ function rowClick(event: MouseEvent, workId: number) {
   if ((event.target as HTMLElement).closest('a,button,input,select') || window.getSelection()?.toString()) return;
   void toggleDetail(workId);
 }
-const exportDisabled = computed(() => busy.value || stale.value || loading.value || !payload.value?.readModel.complete || payload.value.readModel.status !== 'ready');
+const exportDisabled = computed(() => busy.value || rowLocked.value || !payload.value?.readModel.complete || payload.value.readModel.status !== 'ready');
 const modelStatus = computed(() => ({ ready: '当前完成版本', updating: '正在更新目录', uninitialized: '目录尚未初始化', failed: '目录更新失败，将自动重试' })[payload.value?.readModel.status ?? 'uninitialized']);
 const scope = ref<'all' | 'filtered'>('all');
 let token = 0,
@@ -402,9 +414,21 @@ let composing = false;
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 let disposed = false;
 let polling = false;
+function resetExport() {
+  ++exportToken;
+  busy.value = false;
+  notice.value = '';
+  clearMetadataDownload();
+}
+watch(scope, resetExport, { flush: 'sync' });
+watch(filters, () => {
+  removalTarget.value = null;
+  // Invalidate clipboard/download work as soon as typing starts, before debounce.
+  resetExport();
+}, { flush: 'sync' });
 function schedulePoll() {
   clearTimeout(pollTimer);
-  if (disposed || stale.value || document.visibilityState === 'hidden' || !payload.value || payload.value.readModel.status === 'ready') return;
+  if (disposed || stale.value || retry.value || document.visibilityState === 'hidden' || !payload.value || payload.value.readModel.status === 'ready') return;
   pollTimer = setTimeout(() => { if (!loading.value && !polling) void loadPage(payload.value?.page ?? 1, true, true); else schedulePoll(); }, 3000);
 }
 function visibilityChanged() { schedulePoll(); }
@@ -452,10 +476,8 @@ async function loadPage(page = 1, refreshRevision = false, background = false) {
     current = ++token;
   if (background) polling = true;
   else {
-    ++exportToken;
-    busy.value = false;
-    clearMetadataDownload();
-    notice.value = '';
+    retry.value = null;
+    resetExport();
     ++detailToken;
     expanded.value = null;
     detailLoading.value = false;
@@ -463,9 +485,10 @@ async function loadPage(page = 1, refreshRevision = false, background = false) {
     error.value = '';
   }
   try {
+    const requestedFilters = { ...filters };
     const result = await fetchResourceCatalog(
       id,
-      { ...filters },
+      requestedFilters,
       page,
       refreshRevision ? undefined : payload.value?.revision
     );
@@ -492,6 +515,7 @@ async function loadPage(page = 1, refreshRevision = false, background = false) {
       expanded.value = null;
       detailLoading.value = false;
     }
+    appliedFilters.value = JSON.stringify(requestedFilters);
     payload.value = result;
     emit('resolved', id);
     stale.value = false;
@@ -499,6 +523,9 @@ async function loadPage(page = 1, refreshRevision = false, background = false) {
   } catch (e) {
     if (current === token) {
       failure(e);
+      if (!background && !(e instanceof RequestError && e.status === 409)) {
+        retry.value = { page, refreshRevision };
+      }
       if (e instanceof RequestError && e.status === 404) emit('unavailable');
     }
   } finally {
@@ -542,6 +569,8 @@ watch(
     clearTimeout(timer);
     clearTimeout(pollTimer);
     clearMetadataDownload();
+    removalTarget.value = null;
+    retry.value = null;
     payload.value = null;
     details.value = {};
     expanded.value = null;
@@ -580,7 +609,7 @@ async function toggleDetail(workId: number) {
     ++detailToken;
     return;
   }
-  if (!payload.value || stale.value || loading.value) return;
+  if (!payload.value || rowLocked.value) return;
   expanded.value = workId;
   const current = ++detailToken,
     id = payload.value.items.find(item => item.workId === workId)!.creatorId,
@@ -600,9 +629,11 @@ async function toggleDetail(workId: number) {
   }
 }
 async function copyOne(item: ResourceRow) {
-  if (!payload.value || stale.value || loading.value) return;
+  if (!payload.value || rowLocked.value || busy.value) return;
   const current = ++exportToken,
     snapshot = payload.value;
+  busy.value = true;
+  notice.value = '';
   try {
     const result = await fetchResourceDetail(
       item.creatorId,
@@ -615,6 +646,8 @@ async function copyOne(item: ResourceRow) {
     if (current === exportToken) notice.value = '已复制单条目录。';
   } catch (e) {
     if (current === exportToken) failure(e);
+  } finally {
+    if (current === exportToken) busy.value = false;
   }
 }
 async function exportAll(action: 'copy' | 'txt' | 'csv') {
@@ -622,6 +655,7 @@ async function exportAll(action: 'copy' | 'txt' | 'csv') {
   const snapshot = payload.value,
     current = ++exportToken;
   busy.value = true;
+  notice.value = '';
   error.value = '';
   try {
     const result = await exportResourceCatalog(
@@ -636,8 +670,10 @@ async function exportAll(action: 'copy' | 'txt' | 'csv') {
       payload.value?.revision !== snapshot.revision
     )
       return;
-    if (action === 'copy') await navigator.clipboard.writeText(result.text);
-    else {
+    if (action === 'copy') {
+      await navigator.clipboard.writeText(result.text);
+      if (current !== exportToken) return;
+    } else {
       const url = URL.createObjectURL(
         new Blob([result.text], {
           type:
@@ -736,8 +772,10 @@ onBeforeUnmount(() => {
 .menu.exports { margin:0; display:grid; align-items:stretch; gap:0.6rem; }
 .choices { max-height:14rem; max-width:32rem; overflow:auto; display:grid; gap:0.25rem; padding:0; margin:0 0 1rem; list-style:none; }
 .choices button { width:100%; text-align:left; }
-.creator-search label { width:18rem; max-width:100%; min-width:0; }
+.creator-search label { flex: 1 1 16rem; max-width: 30rem; min-width: 0; }
 .creator-search input { width:100%; min-width:0; }
+.filters label:first-child { flex: 1 1 14rem; min-width: 0 }
+.filters input, .filters select { min-width: 0; width: 100% }
 .catalog-row { cursor:pointer; }
 .catalog-row:hover, .catalog-row:focus-visible { background:var(--color-bg,#f5f6f8); }
 .catalog-row:focus-visible { outline:2px solid var(--color-accent,#007bcb); outline-offset:-2px; }
@@ -881,19 +919,46 @@ summary { cursor: pointer; }
   .resource-catalog {
     padding: 0.75rem;
   }
-  .catalog-toolbar > .scope-count {
-    flex-basis: 100%;
-    min-width: 0;
-  }
+  .catalog-toolbar { gap: .4rem; margin-bottom: .55rem }
+  .catalog-toolbar > .scope-count { margin-right: auto }
+  .catalog-toolbar button, .creator-search button { font-size: .85rem; padding-inline: .6rem }
+  .creator-picker { margin-bottom: .55rem }
+  .creator-search, .filters { display: grid; gap: .5rem; margin: 0 0 .65rem }
+  .creator-search { grid-template-columns: minmax(0, 1fr) auto }
+  .filters { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .filters label:first-child { grid-column: 1 / -1 }
+  .filters .filtered-count { align-self: center; margin: 0; justify-self: end }
+  .filters label, .creator-search label { font-size: .8rem; gap: .2rem }
+  .filters input, .filters select, .creator-search input { padding-inline: .45rem; min-height: 2.4rem }
+  .filters button { justify-self: start }
   .status-tags {
     flex: 1 0 100%;
+    order: 1;
+    gap: .3rem;
   }
   .status-tags span {
     white-space: nowrap;
+    font-size: .75rem;
+    padding: .2rem .35rem;
   }
-  .filters label,
-  .creator-search label {
-    width: 100%;
+  table, tbody, tr, td { display: block; min-width: 0 }
+  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+  tr.catalog-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: .45rem .6rem;
+    align-items: baseline;
+    border-top: 1px solid var(--color-border, #ddd);
+    padding: .85rem 0;
   }
+  .catalog-row td { padding: 0; border: 0; overflow-wrap: anywhere }
+  .catalog-row .title-cell { min-width: 0; font-weight: 600 }
+  .catalog-row .creator-cell, .catalog-row .actions-cell, .catalog-row td:has(.exception-badge, .hint) { grid-column: 1 / -1 }
+  .catalog-row td:has([aria-label="无异常"]) { display: none }
+  .creator-cell button { max-width: 100%; text-align: left; overflow-wrap: anywhere }
+  .row-actions { min-width: 0 }
+  .row-actions .removal-button { flex: 1; text-align: center; padding-inline: .35rem }
+  .detail { padding-inline: .35rem }
+  footer span { flex-basis: 100%; order: -1; text-align: center }
 }
 </style>

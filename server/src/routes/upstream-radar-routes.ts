@@ -290,7 +290,7 @@ export function createUpstreamRadarRouter(
       typeof req.query.limit === 'string' && req.query.limit.trim()
         ? z.coerce.number().int().min(1).max(100).parse(req.query.limit)
         : 30;
-    res.json({ batches: currentStaging().listBatches({ status, limit }) });
+    res.json({ batches: currentStaging().listBatches({ status, limit, activeFirst: req.query.activeFirst === '1' }) });
   });
 
   router.post(

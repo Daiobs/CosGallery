@@ -45,6 +45,27 @@ describe('creator admission container', () => {
     vi.mocked(radarApi.fetchUpstreamRadarSummary).mockResolvedValue(baseSummary());
   });
 
+  it('keeps admission usable with a visible retry when pipeline totals cannot be refreshed', async () => {
+    vi.mocked(radarApi.fetchUpstreamRadarSummary).mockRejectedValueOnce(new Error('offline'));
+    const router = createRouter({ history: createMemoryHistory(), routes: [{
+      path: '/creator-admission', name: 'creator-admission', component: CreatorAdmissionView,
+      children: [
+        { path: 'local', name: 'local-admission-workspace', component: { template: '<p>手动选择图集</p>' } },
+        { path: 'radar', name: 'upstream-radar', redirect: 'local' },
+        { path: 'staging', name: 'upstream-staging', redirect: 'local' }
+      ]
+    }] });
+    await router.push('/creator-admission/local');
+    const wrapper = mount(RouterView, { global: { plugins: [router] } });
+    await flushPromises();
+    expect(wrapper.text()).toContain('手动选择图集');
+    await wrapper.get('[data-test="pipeline-refresh-warning"] button').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="pipeline-refresh-warning"]').exists()).toBe(false);
+    expect(sharedAdmissionPipelineState.hasSummary).toBe(true);
+    wrapper.unmount();
+  });
+
   it.each([false, true])('retains 3-tab pipeline order, module state, and exact route when switching (lazy=%s)', async lazy => {
     const Local = defineComponent({ setup() { return { choice: ref('') }; }, template: '<section><h2>本地入库</h2><input aria-label="未提交选择" v-model="choice" /></section>' });
     const Staging = defineComponent({ setup() { return { note: ref('') }; }, template: '<section><h2>转存与解包</h2><input aria-label="解包暂存状态" v-model="note" /></section>' });

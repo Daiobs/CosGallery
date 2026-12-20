@@ -3121,6 +3121,20 @@ describe('UpstreamRadarView', () => {
     await wrapper.get('[data-test="cart-submit-btn"]').trigger('click');
     await flushPromises();
 
+    // Copy the acknowledged ID without repeating enqueue or removing blocked selections.
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    try {
+      await wrapper.get('[data-test="notice-copy-batch"]').trigger('click');
+      await flushPromises();
+      expect(writeText.mock.calls).toEqual([['2026-12-13-b01']]);
+      expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenCalledTimes(1);
+    } finally {
+      if (original) Object.defineProperty(navigator, 'clipboard', original);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
+
     // Notice explicitly reports the skipped conflict count & filename
     const noticeText = wrapper.get('[data-test="radar-notice"]').text();
     expect(noticeText).toContain('已拦截同编号冲突 1 条');
@@ -3134,6 +3148,15 @@ describe('UpstreamRadarView', () => {
     await flushPromises();
     expect((wrapper.get('[data-test="cart-target-batch-select"]').element as HTMLSelectElement).value).toBe('');
 
+    const originalResult = await apiMocks.createOrAppendUpstreamStagingBatch.mock.results[0]!.value;
+    apiMocks.createOrAppendUpstreamStagingBatch.mockResolvedValueOnce({
+      ...originalResult, createdCount: 0, skippedActiveCount: 1, skippedAmbiguousTargetCount: 0, skippedAmbiguousTargets: []
+    });
+    await wrapper.get('[data-test="cart-submit-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="radar-notice"]').text()).toContain('本次未新增');
+    expect(wrapper.get('[data-test="radar-notice"]').text()).toContain('跳过已在途 1 条');
+    expect(wrapper.find('[data-test="notice-copy-batch"]').exists()).toBe(false);
     wrapper.unmount();
   });
 

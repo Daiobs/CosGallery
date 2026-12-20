@@ -150,6 +150,7 @@ describe('ArchiveCatalogView', () => {
     });
     await flushPromises();
     expect(wrapper.get('[data-test="resource-stub"]').attributes('data-global')).toBe('true');
+    expect(fetchArchiveCatalogMock).not.toHaveBeenCalled();
     await router.push('/archive-catalog?workspace=resources&scope=all');
     await flushPromises();
     expect(wrapper.get('[data-test="resource-stub"]').attributes('data-global')).toBe('true');
@@ -168,6 +169,40 @@ describe('ArchiveCatalogView', () => {
     catalog.vm.$emit('select', null);
     await flushPromises();
     expect(router.currentRoute.value.query).toEqual({ workspace: 'resources' });
+  });
+
+  it('reads the latest remembered scope only on entering resources and drops a missing remembered creator', async () => {
+    const auth = useAuthStore();
+    const key = `cosgallery-resource-scope:${JSON.stringify([auth.enabled, auth.authenticated, auth.role, auth.accessMode, auth.canManageLibrary])}`;
+    sessionStorage.setItem(key, '34');
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/archive-catalog', component: ArchiveCatalogView }]
+    });
+    await router.push('/archive-catalog');
+    await router.isReady();
+    const wrapper = mount(ArchiveCatalogView, { global: { plugins: [router], stubs: {
+      ResourceCatalog: { name: 'ScopeStub', props: ['creatorId', 'globalScope'], template: '<section />' }
+    } } });
+    await flushPromises();
+    expect(wrapper.findComponent({ name: 'ScopeStub' }).exists()).toBe(false);
+    sessionStorage.setItem(key, '35');
+    await wrapper.get('[data-test=workspace-resources]').trigger('click');
+    await flushPromises();
+    const catalog = wrapper.getComponent({ name: 'ScopeStub' });
+    expect(catalog.props()).toMatchObject({ creatorId: 35, globalScope: false });
+    await router.replace('/archive-catalog?workspace=resources&rosterQuery=Alpha');
+    await flushPromises();
+    catalog.vm.$emit('unavailable');
+    await flushPromises();
+    expect(sessionStorage.getItem(key)).toBeNull();
+    expect(catalog.props()).toMatchObject({ creatorId: null, globalScope: true });
+
+    await router.push('/archive-catalog?workspace=resources&creatorId=35');
+    await flushPromises();
+    catalog.vm.$emit('unavailable');
+    await flushPromises();
+    expect(catalog.props()).toMatchObject({ creatorId: 35, globalScope: false });
   });
 
   it('restores only a valid permission-context scope and lets explicit URL override it', async () => {
@@ -255,8 +290,8 @@ describe('ArchiveCatalogView', () => {
     await flushPromises();
     expect(root.get('[data-test="workspace-roster"]').attributes('aria-pressed')).toBe('true');
     expect(router.currentRoute.value.path).toBe('/archive-catalog');
-    expect(fetchArchiveCatalogMock).toHaveBeenCalledTimes(1);
-    expect(fetchArchiveCatalogMock).toHaveBeenCalledWith({ page: 1, limit: 1 });
+    // The roster is stubbed here. No independent limit=1 summary request may bypass it.
+    expect(fetchArchiveCatalogMock).not.toHaveBeenCalled();
     const rawFetchUrls = fetchSpy.mock.calls.map(([input]) => String(input));
     expect(rawFetchUrls).toEqual([]);
     expect(rawFetchUrls.some(url => /\/(?:local-ingest|download-tasks|metadata-tasks|creator-sync|source-reuse)\b/.test(url))).toBe(false);

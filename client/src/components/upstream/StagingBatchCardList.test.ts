@@ -1,7 +1,7 @@
 import { defineComponent } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
-import { mount } from '@vue/test-utils';
-import { describe, expect, it } from 'vitest';
+import { flushPromises, mount } from '@vue/test-utils';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { UpstreamStagingBatchView } from '../../api/upstream-radar';
 import StagingBatchCardList from './StagingBatchCardList.vue';
@@ -13,6 +13,7 @@ function createTestRouter() {
     routes: [
       { path: '/settings', name: 'settings', component: Stub },
       { path: '/creator-admission/radar', name: 'upstream-radar', component: Stub },
+      { path: '/creator-admission/staging', name: 'upstream-staging', component: Stub },
       { path: '/creator-admission/local', name: 'local-admission-workspace', component: Stub }
     ]
   });
@@ -103,6 +104,70 @@ function makeBatch(overrides: Partial<UpstreamStagingBatchView> = {}): UpstreamS
 }
 
 describe('StagingBatchCardList (§4.4 lease & save-intent protection)', () => {
+  it('copies only the batch ID for the assistant and gives a manual fallback when clipboard access fails', async () => {
+    const router = createTestRouter();
+    await router.push('/creator-admission/radar');
+    const batch = makeBatch();
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('blocked'));
+    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    const wrapper = mount(StagingBatchCardList, {
+      props: { batches: [batch], liveStagingItems: [], working: false, scanning: false, batchUnpackProgress: null },
+      global: { plugins: [router] }
+    });
+    try {
+      const copy = wrapper.get(`[data-test="copy-batch-${batch.id}"]`);
+      await copy.trigger('click');
+      await flushPromises();
+      expect(writeText.mock.calls).toEqual([[batch.id]]);
+      expect(wrapper.text()).toContain('已复制批次号');
+      expect(wrapper.emitted('retry-batch')).toBeUndefined();
+      const staged = { ...batch, counts: { ...batch.counts, pending: 0, claimed: 0, staged: 3, unresolvedIntent: 0 } };
+      await wrapper.setProps({ batches: [staged] });
+      expect(wrapper.find(`[data-test="batch-card-scan-btn-${batch.id}"]`).exists()).toBe(true);
+      expect(wrapper.text()).not.toContain('已复制批次号');
+
+      await wrapper.setProps({ batches: [batch] });
+      await wrapper.get(`[data-test="copy-batch-${batch.id}"]`).trigger('click');
+      await flushPromises();
+      expect(wrapper.text()).toContain('请手动复制');
+      expect(wrapper.text()).not.toContain('已复制批次号');
+      await wrapper.setProps({ batches: [{ ...batch, counts: { ...batch.counts, pending: 0 } }] });
+      expect(wrapper.find(`[data-test="copy-batch-${batch.id}"]`).exists()).toBe(false);
+      expect(wrapper.text()).not.toContain('请手动复制');
+    } finally {
+      wrapper.unmount();
+      if (original) Object.defineProperty(navigator, 'clipboard', original);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
+  });
+
+  it('keeps transfer and unpack failures separate even when a batch also has ingested works', async () => {
+    const router = createTestRouter();
+    await router.push('/creator-admission/radar');
+    const batch = makeBatch();
+    batch.counts = { ...batch.counts, total: 3, pending: 0, claimed: 0, activeClaimed: 0,
+      retryableFailed: 0, unresolvedIntent: 0, postTransferFailed: 1, publishReviewFailed: 1, ingested: 1 };
+    const base = batch.attentionTasks![0]!;
+    batch.attentionTasks = [
+      { ...base, failureStage: 'after_transfer' },
+      { ...base, taskId: 102, failureStage: 'publish_review' }
+    ];
+    const wrapper = mount(StagingBatchCardList, {
+      props: { batches: [batch], liveStagingItems: [], working: false, scanning: false, batchUnpackProgress: null },
+      global: { plugins: [router] }
+    });
+    expect(wrapper.text()).toContain('转存后处理失败');
+    expect(wrapper.text()).toContain('等待区发布待复核');
+    expect(wrapper.text()).toContain('请勿重复转存');
+    expect(wrapper.text()).not.toContain('未决转存意图');
+    expect(wrapper.find('[data-test="cancel-task-102"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="cancel-task-101"]').exists()).toBe(true);
+    expect(wrapper.get(`[data-test="cancel-batch-${batch.id}"]`).text()).toContain('取消其余可取消项');
+    expect(wrapper.find(`[data-test="retry-batch-${batch.id}"]`).exists()).toBe(false);
+    wrapper.unmount();
+  });
+
   it('shows retry count strictly for retryable failed tasks, renders protection callout & intent badges, and labels partial cancel accurately', async () => {
     const router = createTestRouter();
     await router.push('/creator-admission/radar');

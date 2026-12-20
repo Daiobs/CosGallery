@@ -12,6 +12,7 @@ import { useAuthStore } from '../stores/auth';
 import type { AppStatus, FolderSummary, PlaceDetail, ScanProgress } from '../types/api';
 import { i18n } from '../locales';
 import * as galleryApi from '../api/gallery';
+import { admissionDefaultDestination } from '../utils/creator-admission-navigation';
 import { readSidebarInteraction, saveSidebarPreference, SIDEBAR_INTERACTION_KEY, SIDEBAR_CLICK_EXPANDED_KEY } from '../utils/sidebar-preferences';
 
 function createIdleScanProgress(): ScanProgress {
@@ -51,11 +52,22 @@ async function setup(folders: FolderSummary[] = [], recentHistory: string[] = []
   useFoldersStore().items = folders;
   useAppStore().recentOpenedCreatorKeys = recentHistory;
   vi.spyOn(usePlacesStore(), 'fetchPlaces').mockResolvedValue(undefined);
-  const router = createRouter({ history: createMemoryHistory(), routes:
-    ['home', 'library', 'reels', 'explore', 'places', 'likes', 'collections', 'trash', 'archive-catalog', 'creator-admission', 'work-tags', 'smart-collections', 'settings', 'folder']
-      .map(name => ({ name, path: name === 'home' ? '/' : `/${name}`, component: { template: '<p>Fixture</p>' } }))
-      .concat([{ name: 'canonical-creator', path: '/library/:creatorId', component: { template: '<p>Fixture</p>' } }])
-  });
+  const component = { template: '<p>Fixture</p>' };
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    ...['home', 'library', 'reels', 'explore', 'places', 'likes', 'collections', 'trash', 'archive-catalog', 'work-tags', 'smart-collections', 'settings', 'folder']
+      .map(name => ({ name, path: name === 'home' ? '/' : `/${name}`, component })),
+    { name: 'canonical-creator', path: '/library/:creatorId', component },
+    {
+      name: 'creator-admission', path: '/creator-admission', component,
+      redirect: admissionDefaultDestination, meta: { admission: true },
+      children: [
+        { name: 'upstream-radar', path: 'radar', component },
+        { name: 'upstream-staging', path: 'staging', component },
+        { name: 'local-admission-workspace', path: 'local', component },
+        { name: 'local-admission', path: 'local/:creatorId', component }
+      ]
+    }
+  ] });
   await router.push('/library');
   await router.isReady();
   const wrapper = mount({ components: { SidebarNav }, data: () => ({ expanded: false }),
@@ -474,6 +486,85 @@ describe('gallery statistics placement', () => {
     expect(badge.classes()).not.toContain('text-white/86');
   });
 
+  it('hides all catalog and admission links without settings access on desktop and mobile', async () => {
+    const { sidebar, router } = await setup();
+    useAuthStore().$patch({ capabilities: { canAccessSettings: false } });
+    const topNav = mount(TopNav, { global: { plugins: [router] } });
+    for (const menu of [sidebar, topNav]) {
+      await menu.get('button[aria-haspopup="menu"]').trigger('click');
+      expect(menu.find('a[href^="/archive-catalog"],a[href^="/creator-admission"]').exists()).toBe(false);
+    }
+  });
+
+  it('opens each workflow directly, keeping only the active destination marked on both menus', async () => {
+    const { sidebar, router } = await setup();
+    useAuthStore().$patch({ capabilities: { canAccessSettings: true } });
+    const topNav = mount(TopNav, { global: { plugins: [router] } });
+    const paths = [
+      '/archive-catalog', '/archive-catalog?workspace=resources',
+      '/creator-admission', '/creator-admission/staging', '/creator-admission/local'
+    ];
+    for (const menu of [sidebar, topNav]) {
+      const button = menu.get('button[aria-haspopup="menu"]');
+      for (const path of paths) {
+        await router.push('/library?creatorId=7&collection=prior&workspace=resources&rosterPage=2#prior');
+        await button.trigger('click');
+        await menu.get(`a[href="${path}"]`).trigger('click');
+        await flushPromises();
+        expect(router.currentRoute.value.fullPath).toBe(path === '/creator-admission' ? '/creator-admission/radar' : path);
+        expect(button.attributes('aria-expanded')).toBe('false');
+        await button.trigger('click');
+        const current = menu.findAll('a[aria-current="page"][href^="/archive-catalog"],a[aria-current="page"][href^="/creator-admission"]');
+        expect(current.map(link => link.attributes('href'))).toEqual([path]);
+        await button.trigger('click');
+      }
+      await router.push('/creator-admission/local/17?batch=example');
+      await button.trigger('click');
+      expect(menu.get('a[href="/creator-admission/local"]').attributes('aria-current')).toBe('page');
+    }
+  });
+
+  it('keeps the catalog scope, filters, page and hash when switching workspaces from More', async () => {
+    const { sidebar, router } = await setup();
+    useAuthStore().$patch({ capabilities: { canAccessSettings: true } });
+    const topNav = mount(TopNav, { global: { plugins: [router] } });
+    for (const menu of [sidebar, topNav]) {
+      for (const scope of [{ creatorId: '17' }, { scope: 'all' }]) {
+        const context = { ...scope, rosterQuery: 'Example', rosterPage: '3', rosterHasLocal: 'yes' };
+        await router.push({
+          name: 'archive-catalog', hash: '#results',
+          query: { ...context, workspace: 'roster', manageCreator: '17', manageTab: 'profile' }
+        });
+        for (const [link, workspace] of [['shortcut', 'resources'], ['main', 'roster']]) {
+          await menu.get('button[aria-haspopup="menu"]').trigger('click');
+          await menu.get(`a.workflow-${link}[href^="/archive-catalog"]`).trigger('click');
+          await flushPromises();
+          expect(router.currentRoute.value.query).toEqual({ ...context, workspace });
+          expect(router.currentRoute.value.hash).toBe('#results');
+        }
+      }
+    }
+  });
+
+  it('leaves modified shortcut clicks to the browser without changing the current page', async () => {
+    const { sidebar, router } = await setup();
+    useAuthStore().$patch({ capabilities: { canAccessSettings: true } });
+    const topNav = mount(TopNav, { global: { plugins: [router] } });
+    for (const menu of [sidebar, topNav]) {
+      await menu.get('button[aria-haspopup="menu"]').trigger('click');
+      const shortcut = menu.get('a[href="/archive-catalog?workspace=resources"]');
+      let handled: boolean | undefined;
+      shortcut.element.addEventListener('click', event => {
+        handled = event.defaultPrevented;
+        event.preventDefault(); // no actual browser navigation in jsdom
+      });
+      await shortcut.trigger('click', { ctrlKey: true });
+      await flushPromises();
+      expect(handled).toBe(false);
+      expect(router.currentRoute.value.fullPath).toBe('/library');
+    }
+  });
+
   it('uses localized nav.creatorAdmission label across zh/en/es in both SidebarNav and TopNav', async () => {
     const { sidebar, router } = await setup();
     useAuthStore().$patch({
@@ -489,16 +580,21 @@ describe('gallery statistics placement', () => {
     await topNav.get('button[aria-haspopup="menu"]').trigger('click');
 
     const expectedByLocale = [
-      ['zh', '博主入库', '作品标签', '智能合集'],
-      ['en', 'Creator admission', 'Work tags', 'Smart collections'],
-      ['es', 'Admisión de creadores', 'Etiquetas de obra', 'Colecciones inteligentes']
+      ['zh', '博主入库', '作品标签', '智能合集', '资源目录', '转存与解包', '本地入库'],
+      ['en', 'Creator admission', 'Work tags', 'Smart collections', 'Resources', 'Save & unpack', 'Local import'],
+      ['es', 'Admisión de creadores', 'Etiquetas de obra', 'Colecciones inteligentes', 'Recursos', 'Guardar y extraer', 'Importar localmente']
     ] as const;
 
-    for (const [locale, expectedLabel, expectedWorkTagsLabel, expectedSmartCollectionsLabel] of expectedByLocale) {
+    for (const [locale, expectedLabel, expectedWorkTagsLabel, expectedSmartCollectionsLabel, resources, staging, local] of expectedByLocale) {
       i18n.global.locale.value = locale;
       await nextTick();
       expect(sidebar.get('a[href="/creator-admission"]').text()).toBe(expectedLabel);
       expect(topNav.get('a[href="/creator-admission"]').text()).toBe(expectedLabel);
+      for (const menu of [sidebar, topNav]) {
+        expect(menu.get('a[href="/archive-catalog?workspace=resources"]').text()).toBe(resources);
+        expect(menu.get('a[href="/creator-admission/staging"]').text()).toBe(staging);
+        expect(menu.get('a[href="/creator-admission/local"]').text()).toBe(local);
+      }
       expect(sidebar.get('[data-test="sidebar-work-tags-link"]').text()).toBe(expectedWorkTagsLabel);
       expect(topNav.get('[data-test="mobile-work-tags-link"]').text()).toBe(expectedWorkTagsLabel);
       expect(sidebar.get('[data-test="sidebar-smart-collections-link"]').text()).toBe(expectedSmartCollectionsLabel);

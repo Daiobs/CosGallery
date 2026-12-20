@@ -3,6 +3,8 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
 import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { useAuthStore } from '../stores/auth';
+import { pinia } from '../stores/pinia';
 import UpstreamStagingView from './UpstreamStagingView.vue';
 
 const apiMocks = vi.hoisted(() => ({
@@ -33,11 +35,24 @@ const apiMocks = vi.hoisted(() => ({
 
 vi.mock('../api/upstream-radar', () => apiMocks);
 
-async function mountStagingView() {
+function scanBatch(size: number) {
+  return {
+    exists: true, manualItems: [], ignoredItems: [],
+    stagingItems: Array.from({ length: size }, (_, i) => ({
+      stagingTaskId: i + 1, creatorId: 1, creatorName: 'Synth', archivePath: `R:/test/${i}.7z`,
+      archiveName: `${i}.7z`, relativePath: `${i}.7z`, batchId: '2026-12-10-b01', source: 'ecytt',
+      size: 1000, magicFormat: '7z', alreadyProcessed: false, existingJobStatus: null
+    }))
+  };
+}
+
+async function mountStagingView(keepAlive = false) {
   const StubView = defineComponent({ template: '<div data-test="other-view">Other</div>' });
   const ShellView = defineComponent({
     components: { RouterView },
-    template: '<div><RouterView /></div>'
+    template: keepAlive
+      ? '<div><RouterView v-slot="{ Component }"><KeepAlive><component :is="Component" /></KeepAlive></RouterView></div>'
+      : '<div><RouterView /></div>'
   });
   const router = createRouter({
     history: createMemoryHistory(),
@@ -69,6 +84,8 @@ async function mountStagingView() {
 describe('UpstreamStagingView', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useAuthStore(pinia).$reset();
+    useAuthStore(pinia).ready = true;
     apiMocks.fetchUpstreamSources.mockResolvedValue({
       sources: [
         {
@@ -844,6 +861,10 @@ describe('UpstreamStagingView', () => {
     await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
     await flushPromises();
 
+    const beforeRefreshes = apiMocks.fetchUpstreamStagingBatches.mock.calls.length;
+    const beforeScans = apiMocks.scanUpstreamUnpackInbox.mock.calls.length;
+    const broadcast = vi.fn();
+    window.addEventListener('cosgallery:admission-pipeline-updated', broadcast);
     const batchClickPromise = wrapper.get('[data-test="unpack-all-staging-btn"]').trigger('click');
     await flushPromises();
 
@@ -879,6 +900,10 @@ describe('UpstreamStagingView', () => {
     await flushPromises();
 
     expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(3);
+    window.removeEventListener('cosgallery:admission-pipeline-updated', broadcast);
+    expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(beforeRefreshes + 1);
+    expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(beforeScans + 1);
+    expect(broadcast).toHaveBeenCalledTimes(1);
     expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('共处理 3 个（成功 2 · 失败 1）');
     expect(wrapper.get('[data-test="staging-drawer-error"]').text()).toContain('部分解包失败（1 个）');
     expect(wrapper.get('[data-test="scan-staging-error-922"]').text()).toContain('PASSWORD_INVALID');
@@ -1216,6 +1241,191 @@ describe('UpstreamStagingView', () => {
     } finally {
       window.removeEventListener('cosgallery:admission-pipeline-updated', pipelineSpy);
     }
+  });
+
+  it('keeps the leave guard when a sibling tab is active and stops after the current unpack', async () => {
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce(scanBatch(2));
+    let complete!: (value: unknown) => void;
+    apiMocks.executeUpstreamUnpackItem.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    const { wrapper, router } = await mountStagingView(true);
+    let finishLoading!: () => void;
+    const delayed = new Promise<void>(resolve => { finishLoading = resolve; });
+    router.addRoute({ path: '/lazy-home', name: 'lazy-home', component: async () => {
+      await delayed;
+      return defineComponent({ template: '<p>Home</p>' });
+    } });
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    try {
+      await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+      await flushPromises();
+      await wrapper.get('[data-test="unpack-all-staging-btn"]').trigger('click');
+      await router.push('/creator-admission/local');
+      await flushPromises();
+      expect(confirm).not.toHaveBeenCalled();
+      await router.push('/home');
+      expect(router.currentRoute.value.name).toBe('local-admission-workspace');
+      const leave = router.push('/lazy-home');
+      await flushPromises();
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(router.currentRoute.value.name).toBe('local-admission-workspace');
+      complete({ job: { id: 1, status: 'unpacked' } });
+      await flushPromises();
+      finishLoading();
+      await leave;
+      expect(router.currentRoute.value.name).toBe('lazy-home');
+      expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(1);
+    } finally {
+      confirm.mockRestore();
+      wrapper.unmount();
+    }
+  });
+
+  it('allows a forced redirect after losing admin access and stops the queue before the page unwinds', async () => {
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce(scanBatch(2));
+    let complete!: (value: unknown) => void;
+    apiMocks.executeUpstreamUnpackItem.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    const auth = useAuthStore(pinia);
+    auth.$patch({ enabled: true, accessMode: 'public' });
+    const { wrapper, router } = await mountStagingView(true);
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    let finishLoading!: () => void;
+    const delayed = new Promise<void>(resolve => { finishLoading = resolve; });
+    router.beforeResolve(() => delayed);
+    try {
+      await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+      await flushPromises();
+      await wrapper.get('[data-test="unpack-all-staging-btn"]').trigger('click');
+      auth.handleUnauthorized();
+      expect(auth.canAccessSettings).toBe(false);
+      expect(auth.accessGranted).toBe(true);
+      const leave = router.replace({ name: 'home' });
+      await flushPromises();
+      expect(confirm).not.toHaveBeenCalled();
+      complete({ job: { id: 1, status: 'unpacked' } });
+      await flushPromises();
+      expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(1);
+      finishLoading();
+      await leave;
+      expect(router.currentRoute.value.name).toBe('home');
+    } finally {
+      finishLoading();
+      confirm.mockRestore();
+      wrapper.unmount();
+    }
+  });
+
+  it('keeps all confirmed rows beyond the 200-job history if the closing scan fails', async () => {
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce(scanBatch(201)).mockRejectedValueOnce(new Error('offline'));
+    const jobs: unknown[] = [];
+    apiMocks.fetchUpstreamUnpackJobs.mockImplementation(async () => ({ jobs: jobs.slice(0, 200) }));
+    apiMocks.executeUpstreamUnpackItem.mockImplementation(async ({ stagingTaskId, archivePath }) => {
+      const job = { id: stagingTaskId, stagingTaskId, sourceArchivePath: archivePath, status: 'unpacked', source: 'ecytt' };
+      jobs.unshift(job);
+      return { job };
+    });
+    const { wrapper } = await mountStagingView();
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="unpack-all-staging-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(201);
+    expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(2);
+    expect(wrapper.get('[data-test="staging-refresh-warning"]').text()).toContain('扫描未更新');
+    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 0 · 已解 201');
+    expect(wrapper.get('[data-test="scan-staging-status-1"]').text()).toContain('已处理');
+    expect(wrapper.find('[data-test="unpack-all-staging-btn"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('warns before removing an already transferred failure, even with pending and claimed peers', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [{
+      id: 'mixed', status: 'open', maxCreators: 50, creatorCount: 1, creators: [],
+      counts: { total: 4, pending: 1, claimed: 1, staged: 0, downloaded: 0, unpacking: 0, unpacked: 0, ingested: 0,
+        failed: 2, cancelled: 0, retryableFailed: 0, postTransferFailed: 1, publishReviewFailed: 1 },
+      attentionTasks: [{ taskId: 1, status: 'failed', failureStage: 'after_transfer' },
+        { taskId: 2, status: 'failed', failureStage: 'publish_review' }]
+    }] });
+    const { wrapper } = await mountStagingView();
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    try {
+      const cancel = wrapper.get('[data-test="cancel-batch-mixed"]');
+      expect(cancel.text()).toContain('取消其余可取消项');
+      await cancel.trigger('click');
+      expect(confirm.mock.calls[0]?.[0]).toContain('包含 1 条');
+      await wrapper.get('[data-test="cancel-task-1"]').trigger('click');
+      expect(confirm.mock.calls[1]?.[0]).toContain('此项已转存');
+      expect(wrapper.find('[data-test="cancel-task-2"]').exists()).toBe(false);
+      expect(apiMocks.cancelUpstreamStagingBatch).not.toHaveBeenCalled();
+      expect(apiMocks.cancelUpstreamStagingTasks).not.toHaveBeenCalled();
+    } finally {
+      confirm.mockRestore();
+      wrapper.unmount();
+    }
+  });
+
+  it('publishes a pipeline update after an unpack rejection that persisted a review state', async () => {
+    const { wrapper } = await mountStagingView();
+    const broadcast = vi.fn();
+    window.addEventListener('cosgallery:admission-pipeline-updated', broadcast);
+    try {
+      await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+      await flushPromises();
+      apiMocks.executeUpstreamUnpackItem.mockRejectedValueOnce(new Error('409 UNPACK_PUBLISH_NEEDS_REVIEW'));
+      await wrapper.get('[data-test="unpack-staging-btn-902"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.get('[data-test="staging-drawer-error"]').text()).toContain('UNPACK_PUBLISH_NEEDS_REVIEW');
+      expect(broadcast).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('cosgallery:admission-pipeline-updated', broadcast);
+      wrapper.unmount();
+    }
+  });
+
+  it('refreshes plugin receipts on return without rescanning or accepting an older in-flight result', async () => {
+    const { wrapper } = await mountStagingView();
+    const copy = '[data-test="copy-batch-2026-12-10-b01"]';
+    expect(wrapper.find(copy).exists()).toBe(true);
+    let complete!: (v: unknown) => void;
+    apiMocks.fetchUpstreamStagingBatches.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+    window.dispatchEvent(new Event('focus'));
+    window.dispatchEvent(new Event('focus'));
+    expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(2);
+    await wrapper.get('[data-test="staging-refresh-btn"]').trigger('click');
+    await flushPromises();
+    complete({ batches: [] });
+    await flushPromises();
+    expect(wrapper.find(copy).exists()).toBe(true);
+    apiMocks.fetchUpstreamStagingBatches.mockRejectedValueOnce(new Error('offline'));
+    window.dispatchEvent(new Event('focus'));
+    await flushPromises();
+    expect(wrapper.get('[data-test="staging-refresh-warning"]').text()).toContain('回执未更新');
+    expect(wrapper.find(copy).exists()).toBe(true);
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValueOnce({ batches: [] });
+    window.dispatchEvent(new Event('focus'));
+    await flushPromises();
+    expect(wrapper.find('[data-test="staging-refresh-warning"]').exists()).toBe(false);
+    expect(wrapper.find(copy).exists()).toBe(false);
+    expect(apiMocks.fetchUpstreamUnpackSettings).toHaveBeenCalledTimes(2);
+    expect(apiMocks.scanUpstreamUnpackInbox).not.toHaveBeenCalled();
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it('does not claim success when an unpack receipt failed or the post-action refresh could not be verified', async () => {
+    const { wrapper } = await mountStagingView();
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+    apiMocks.executeUpstreamUnpackItem.mockResolvedValueOnce({ job: { id: 502, status: 'failed', errorCode: 'PASSWORD_INVALID' } });
+    apiMocks.fetchUpstreamStagingBatches.mockRejectedValueOnce(new Error('connection interrupted'));
+    await wrapper.get('[data-test="unpack-staging-btn-902"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="staging-drawer-error"]').text()).toContain('PASSWORD_INVALID');
+    expect(wrapper.get('[data-test="staging-refresh-warning"]').text()).toContain('请刷新状态');
+    expect(wrapper.text()).not.toContain('已安全移入等待区');
+    await wrapper.get('[data-test="staging-refresh-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="staging-refresh-warning"]').exists()).toBe(false);
+    wrapper.unmount();
   });
 
   it('Phase 3 (b2 #1): auto-scans inbox silently on mount when active batch has staged/downloaded packages and degrades gracefully on silent scan error', async () => {

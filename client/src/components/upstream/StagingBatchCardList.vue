@@ -2,7 +2,7 @@
   <section class="space-y-3" data-test="staging-panel-batches">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <h3 class="m-0 text-sm font-semibold">进行中的批次（{{ activeBatches.length }}）</h3>
-      <span class="text-xs text-muted">每批最多 50 位博主</span>
+      <span class="text-xs text-muted">每批最多 50 位博主<span v-if="batches.length >= 30"> · 仅显示前 30 批，进行中优先</span></span>
     </div>
 
     <div
@@ -16,14 +16,14 @@
     </div>
 
     <div
-      v-for="batch in activeBatches"
+      v-for="{ batch, next } in batchGuidance"
       :key="batch.id"
       class="space-y-3 rounded-xl border border-border bg-bg/40 p-3.5 text-xs"
       :data-test="`staging-batch-row-${batch.id}`"
     >
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
-          <span class="font-mono text-sm font-semibold">{{ batch.id }}</span>
+          <span class="select-all break-all font-mono text-sm font-semibold">{{ batch.id }}</span>
           <span class="rounded bg-surface-hover px-2 py-0.5 text-[0.7rem] font-medium">{{ batchStatusLabel(batch.status) }}</span>
           <span
             v-for="src in batchSources(batch)"
@@ -35,7 +35,7 @@
           </span>
           <span class="text-muted">{{ batch.creatorCount }} / {{ batch.maxCreators }} 位博主</span>
           <span class="text-muted">共 {{ activeTotal(batch) }} 套</span>
-          <span class="hidden text-muted sm:inline">· 云端根：<code>{{ batch.cloudRootPath }}</code></span>
+          <span class="hidden break-all text-muted sm:inline">· 云端根：<code>{{ batch.cloudRootPath }}</code></span>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button
@@ -119,9 +119,87 @@
           "
         >
           <span class="shrink-0 font-bold" aria-hidden="true">{{ step.state === 'done' ? '✓' : step.state === 'active' ? '●' : '○' }}</span>
-          <span class="truncate">{{ step.label }}</span>
+          <span class="min-w-0 break-words">{{ step.label }}</span>
         </li>
       </ol>
+
+      <!-- Contextual Next-Step Guidance & Primary CTA -->
+      <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-surface/70 px-3 py-2" :data-test="`batch-next-step-${batch.id}`">
+        <div class="min-w-0 flex-1 basis-48 text-xs text-muted">
+          <span class="break-words">{{ next.message }}</span>
+          <p v-if="next.action === 'copy-batch' && copyFeedback?.id === batch.id" class="mt-1 mb-0 font-medium text-text" role="status">{{ copyFeedback.message }}</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            v-if="next.action === 'stop'"
+            type="button"
+            class="btn-ghost px-2.5 py-1 text-xs font-semibold text-amber-800 dark:text-amber-200"
+            :disabled="Boolean(batchUnpackProgress?.stopRequested)"
+            :data-test="`batch-card-stop-btn-${batch.id}`"
+            @click="$emit('stop-batch-unpack')"
+          >
+            {{ batchUnpackProgress?.stopRequested ? '当前完成后停止...' : '停止后续解包' }}
+          </button>
+          <button
+            v-else-if="next.action === 'copy-batch'"
+            type="button"
+            class="btn-primary px-2.5 py-1 text-xs"
+            :disabled="copying"
+            :data-test="`copy-batch-${batch.id}`"
+            @click="copyBatchId(batch.id)"
+          >
+            复制批次号
+          </button>
+          <button
+            v-else-if="next.action === 'release-stuck'"
+            type="button"
+            class="btn-primary px-2.5 py-1 text-xs"
+            :disabled="working"
+            :data-test="`batch-card-release-stuck-btn-${batch.id}`"
+            @click="!working && $emit('release-stuck-batch', batch.id)"
+          >
+            释放已过期卡住任务 ({{ expiredClaimedCount(batch) }})
+          </button>
+          <button
+            v-else-if="next.action === 'retry'"
+            type="button"
+            class="btn-primary px-2.5 py-1 text-xs"
+            :disabled="working"
+            :data-test="`batch-card-retry-btn-${batch.id}`"
+            @click="!working && $emit('retry-batch', batch.id)"
+          >
+            {{ retryableFailedCount(batch) < batch.counts.failed ? `重试可重试失败项 (${retryableFailedCount(batch)})` : '重试全部失败项' }}
+          </button>
+          <button
+            v-else-if="next.action === 'scan'"
+            type="button"
+            class="btn-primary px-2.5 py-1 text-xs"
+            :disabled="working"
+            :data-test="`batch-card-scan-btn-${batch.id}`"
+            @click="!working && $emit('scan-inbox')"
+          >
+            {{ scanning ? '扫描中...' : '扫描原始包区' }}
+          </button>
+          <button
+            v-else-if="next.action === 'unpack'"
+            type="button"
+            class="btn-primary px-2.5 py-1 text-xs"
+            :disabled="working"
+            :data-test="`batch-card-unpack-btn-${batch.id}`"
+            @click="!working && $emit('unpack-all', batch.id)"
+          >
+            一键解包本批全部（{{ batchUnprocessedCount(batch.id) }}）
+          </button>
+          <RouterLink
+            v-else-if="next.action === 'local-admission'"
+            :to="{ name: 'local-admission-workspace', query: { from: 'unpack' } }"
+            class="btn-primary px-2.5 py-1 text-xs no-underline"
+            :data-test="`batch-card-local-link-${batch.id}`"
+          >
+            前往本地入库（{{ batch.counts.unpacked }}）→
+          </RouterLink>
+        </div>
+      </div>
 
       <!-- Attention Tasks (Failed / Pending / Claimed) with Per-Task Error & Single-Task Removal -->
       <div
@@ -218,7 +296,7 @@
                       : 'bg-surface-hover text-muted'
                 "
               >
-                {{ task.status === 'failed' ? '转存失败' : task.status === 'claimed' ? '领取中' : '待转存' }}
+                {{ attentionLabel(task) }}
               </span>
               <span
                 v-if="task.hasUnresolvedSaveIntent"
@@ -293,7 +371,7 @@
             </button>
           </div>
           <button
-            v-else
+            v-else-if="task.failureStage !== 'publish_review'"
             type="button"
             class="btn-ghost shrink-0 px-2 py-0.5 text-[0.72rem]"
             :class="
@@ -335,7 +413,7 @@
                     class="rounded px-1.5 py-0.5 text-[0.66rem] font-semibold"
                     :class="task.status === 'claimed' ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300' : 'bg-surface-hover text-muted'"
                   >
-                    {{ task.status === 'claimed' ? '领取中' : '待转存' }}
+                    {{ attentionLabel(task) }}
                   </span>
                   <span
                     v-if="task.hasUnresolvedSaveIntent"
@@ -403,7 +481,7 @@
                 </button>
               </div>
               <button
-                v-else
+                v-else-if="task.failureStage !== 'publish_review'"
                 type="button"
                 class="btn-ghost shrink-0 px-2 py-0.5 text-[0.72rem]"
                 :class="
@@ -425,78 +503,6 @@
             </div>
           </div>
         </details>
-      </div>
-
-      <!-- Contextual Next-Step Guidance & Primary CTA -->
-      <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-surface/70 px-3 py-2" :data-test="`batch-next-step-${batch.id}`">
-        <span class="text-xs text-muted">{{ nextStepHint(batch).message }}</span>
-        <div class="flex flex-wrap items-center gap-2">
-          <button
-            v-if="nextStepHint(batch).action === 'stop'"
-            type="button"
-            class="btn-ghost px-2.5 py-1 text-xs font-semibold text-amber-800 dark:text-amber-200"
-            :disabled="Boolean(batchUnpackProgress?.stopRequested)"
-            :data-test="`batch-card-stop-btn-${batch.id}`"
-            @click="$emit('stop-batch-unpack')"
-          >
-            {{ batchUnpackProgress?.stopRequested ? '当前完成后停止...' : '停止后续解包' }}
-          </button>
-          <RouterLink
-            v-else-if="nextStepHint(batch).action === 'bridge-settings'"
-            :to="{ name: 'settings', hash: '#archive-bridge-token' }"
-            class="btn-ghost px-2.5 py-1 text-xs no-underline"
-          >
-            插件密钥设置 ↗
-          </RouterLink>
-          <button
-            v-else-if="nextStepHint(batch).action === 'release-stuck'"
-            type="button"
-            class="btn-primary px-2.5 py-1 text-xs"
-            :disabled="working"
-            :data-test="`batch-card-release-stuck-btn-${batch.id}`"
-            @click="!working && $emit('release-stuck-batch', batch.id)"
-          >
-            释放已过期卡住任务 ({{ expiredClaimedCount(batch) }})
-          </button>
-          <button
-            v-else-if="nextStepHint(batch).action === 'retry'"
-            type="button"
-            class="btn-primary px-2.5 py-1 text-xs"
-            :disabled="working"
-            :data-test="`batch-card-retry-btn-${batch.id}`"
-            @click="!working && $emit('retry-batch', batch.id)"
-          >
-            {{ unresolvedIntentCount(batch) > 0 ? `重试可重试失败项 (${retryableFailedCount(batch)})` : '重试全部失败项' }}
-          </button>
-          <button
-            v-else-if="nextStepHint(batch).action === 'scan'"
-            type="button"
-            class="btn-primary px-2.5 py-1 text-xs"
-            :disabled="working"
-            :data-test="`batch-card-scan-btn-${batch.id}`"
-            @click="!working && $emit('scan-inbox')"
-          >
-            {{ scanning ? '扫描中...' : '扫描原始包区' }}
-          </button>
-          <button
-            v-else-if="nextStepHint(batch).action === 'unpack'"
-            type="button"
-            class="btn-primary px-2.5 py-1 text-xs"
-            :disabled="working"
-            :data-test="`batch-card-unpack-btn-${batch.id}`"
-            @click="!working && $emit('unpack-all', batch.id)"
-          >
-            一键解包本批全部（{{ batchUnprocessedCount(batch.id) }}）
-          </button>
-          <RouterLink
-            v-else-if="nextStepHint(batch).action === 'local-admission'"
-            :to="{ name: 'local-admission-workspace', query: { from: 'unpack' } }"
-            class="btn-primary px-2.5 py-1 text-xs no-underline"
-            :data-test="`batch-card-local-link-${batch.id}`"
-          >
-            前往本地入库（{{ batch.counts.unpacked }}）→
-          </RouterLink>
-        </div>
       </div>
 
       <div class="flex flex-wrap gap-3 text-[0.7rem] text-muted">
@@ -552,6 +558,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
+import { useStagingBatchCopy } from '../../composables/useStagingBatchCopy';
 import { RouterLink } from 'vue-router';
 import type {
   UnresolvedIntentResolution,
@@ -560,6 +567,7 @@ import type {
 } from '../../api/upstream-radar';
 import {
   batchStatusLabel,
+  transferredCancellationCount,
   formatDateShort,
   type BatchUnpackProgressState,
   type LiveStagingArchiveItem
@@ -585,9 +593,13 @@ defineEmits<{
   (e: 'stop-batch-unpack'): void;
 }>();
 
+const { copying, copyFeedback, copyBatchId } = useStagingBatchCopy();
+
 const activeBatches = computed(() =>
   props.batches.filter((b) => b.status !== 'completed' && b.status !== 'cancelled')
 );
+
+const batchGuidance = computed(() => activeBatches.value.map(batch => ({ batch, next: nextStepHint(batch) })));
 
 const archivedBatches = computed(() =>
   props.batches.filter((b) => b.status === 'completed' || b.status === 'cancelled')
@@ -639,11 +651,11 @@ function hasProtectedInFlightTasks(batch: UpstreamStagingBatchView): boolean {
 }
 
 function hasStagedOrDownloadedToCancel(batch: UpstreamStagingBatchView): boolean {
-  return batch.counts.staged + batch.counts.downloaded > 0;
+  return transferredCancellationCount(batch) > 0;
 }
 
 function cancellableBatchTaskCount(batch: UpstreamStagingBatchView): number {
-  return batch.counts.pending + retryableFailedCount(batch) + batch.counts.staged + batch.counts.downloaded;
+  return batch.counts.pending + retryableFailedCount(batch) + transferredCancellationCount(batch);
 }
 
 function canShowCancelBatch(batch: UpstreamStagingBatchView): boolean {
@@ -669,7 +681,7 @@ function cancelBatchTooltip(batch: UpstreamStagingBatchView): string {
       : '当前仅剩含未决云端转存意图的待核对任务，请先核对百度网盘实际结果并在下方明细执行人工核对处置，不可直接取消';
   }
   if (hasStagedOrDownloadedToCancel(batch)) {
-    return '将取消待转存、可重试失败及已暂存/已下载任务（不会删除已转存到网盘或已下载到本地的文件，对应条目将回到追更雷达）；插件领取中、含未决转存意图及已解包/已入库任务将保留';
+    return '将取消待转存、可重试失败及已暂存/已下载任务（含转存后失败项，不会删除已转存到网盘或已下载到本地的文件，对应条目将回到追更雷达）。已领取、转存意图未决、等待区待复核及已解包/已入库任务将保留';
   }
   if (hasProtectedInFlightTasks(batch)) {
     return '仅取消未转存项（待转存与可重试失败任务）；插件领取中及含未决转存意图的任务将保留租约与证据，不会假装撤回云端操作';
@@ -734,6 +746,12 @@ function overflowAttentionTasks(batch: UpstreamStagingBatchView): UpstreamStagin
   return all.filter((t) => !primaryIds.has(t.taskId));
 }
 
+function attentionLabel(task: UpstreamStagingAttentionTask): string {
+  if (task.failureStage === 'publish_review') return '等待区发布待复核';
+  if (task.failureStage === 'after_transfer') return '转存后处理失败';
+  return task.status === 'failed' ? '转存失败' : task.status === 'claimed' ? '领取中' : '待转存';
+}
+
 function formatAttentionOrder(task: UpstreamStagingAttentionTask): string {
   if (task.sourceOrder != null && Number.isFinite(task.sourceOrder)) {
     return `NO.${String(task.sourceOrder).padStart(3, '0')}`;
@@ -766,9 +784,11 @@ function buildBatchSteps(batch: UpstreamStagingBatchView) {
     {
       key: 'stage',
       label:
-        batch.counts.failed > 0 && transferSettled
-          ? `1. 插件转存 ${stagedOrBeyond}/${total}（失败 ${batch.counts.failed}）`
-          : `1. 插件转存 ${stagedOrBeyond}/${total}`,
+        batch.counts.postTransferFailed || batch.counts.publishReviewFailed
+          ? `1. 转存后待核对 ${(batch.counts.postTransferFailed ?? 0) + (batch.counts.publishReviewFailed ?? 0)}`
+          : batch.counts.failed > 0 && transferSettled
+            ? `1. 插件转存 ${stagedOrBeyond}/${total}（失败 ${batch.counts.failed}）`
+            : `1. 插件转存 ${stagedOrBeyond}/${total}`,
       state: transferSettled ? 'done' : 'active'
     },
     {
@@ -789,9 +809,25 @@ function buildBatchSteps(batch: UpstreamStagingBatchView) {
   ] as const;
 }
 
+function failureHint(batch: UpstreamStagingBatchView): string {
+  const retry = retryableFailedCount(batch);
+  const protectedCount = Math.max(0, batch.counts.failed - retry);
+  const transferIssues = (batch.counts.postTransferFailed ?? 0) + (batch.counts.publishReviewFailed ?? 0)
+    || Math.max(0, protectedCount - unresolvedIntentCount(batch));
+  const intents = Math.max(0, protectedCount - transferIssues);
+  if (intents === batch.counts.failed) {
+    return `本批 ${intents} 条失败任务均含未决云端转存意图，请先核对百度网盘实际结果，再在明细中执行人工核对处置。`;
+  }
+  const parts: string[] = [];
+  if (retry) parts.push(`${retry} 条转存失败，可重试或移出。`);
+  if (intents) parts.push(`${intents} 条含未决转存意图，请核对网盘回执。`);
+  if (transferIssues) parts.push(`${transferIssues} 条需要核对解包记录或等待区，请勿重复转存。`);
+  return parts.join(' ');
+}
+
 function nextStepHint(batch: UpstreamStagingBatchView): {
   message: string;
-  action: 'stop' | 'bridge-settings' | 'release-stuck' | 'retry' | 'scan' | 'unpack' | 'local-admission' | 'none';
+  action: 'stop' | 'copy-batch' | 'release-stuck' | 'retry' | 'scan' | 'unpack' | 'local-admission' | 'none';
 } {
   const isBatchActiveUnpacking =
     Boolean(props.batchUnpackProgress?.active) &&
@@ -809,22 +845,9 @@ function nextStepHint(batch: UpstreamStagingBatchView): {
 
   if (!transferSettled) {
     if (batch.counts.pending === 0 && batch.counts.claimed === 0 && batch.counts.failed > 0) {
-      const retryable = retryableFailedCount(batch);
-      if (retryable === 0) {
-        return {
-          message: `本批 ${batch.counts.failed} 条失败任务均含未决云端转存意图，请先核对百度网盘实际结果，再在上方明细执行人工核对处置，不可盲目重试。`,
-          action: 'none'
-        };
-      }
-      if (unresolvedIntentCount(batch) > 0) {
-        return {
-          message: `本批有 ${retryable} 条可安全重试失败项，另有 ${unresolvedIntentCount(batch)} 条含未决转存意图已保留待核对（可在上方明细人工核对处置）。`,
-          action: 'retry'
-        };
-      }
       return {
-        message: `本批 ${batch.counts.failed} 条任务均转存失败，请查看上方失败原因后点击重试或移出。`,
-        action: 'retry'
+        message: failureHint(batch),
+        action: retryableFailedCount(batch) ? 'retry' : 'none'
       };
     }
     if (batch.counts.pending === 0 && expiredClaimedCount(batch) > 0 && unresolvedIntentCount(batch) === 0) {
@@ -835,29 +858,23 @@ function nextStepHint(batch: UpstreamStagingBatchView): {
     }
     if (batch.counts.pending === 0 && unresolvedIntentCount(batch) > 0 && retryableFailedCount(batch) === 0) {
       return {
-        message: `本批有 ${unresolvedIntentCount(batch)} 条任务已登记云端转存意图等待人工核对，请核实百度网盘后在上方明细处置。`,
+        message: `本批有 ${unresolvedIntentCount(batch)} 条任务已登记云端转存意图等待人工核对，请核实百度网盘后在下方明细处置。`,
+        action: 'none'
+      };
+    }
+    if (batch.counts.pending === 0) {
+      return {
+        message: batch.counts.claimed > 0 ? '助手正在转存，请等待回执。' : '暂无待转存项，请刷新批次状态。',
         action: 'none'
       };
     }
     return {
-      message: '请打开 Chrome「CosGallery 多源转存助手」自动转存本批新图。',
-      action: 'bridge-settings'
+      message: `待转存 ${batch.counts.pending} 套。复制批次号，在 Chrome「CosGallery 多源转存助手」中粘贴并选中，核对范围后启动。`,
+      action: 'copy-batch'
     };
   }
 
-  const retryableFailed = retryableFailedCount(batch);
-  const unresolvedFailed = Math.max(0, batch.counts.failed - retryableFailed);
-  let failedSuffix = '';
-  if (batch.counts.failed > 0) {
-    if (unresolvedFailed > 0 && retryableFailed === 0) {
-      failedSuffix = `（另有 ${unresolvedFailed} 条失败项含未决转存意图，请核对网盘后在上方明细执行人工核对处置）`;
-    } else if (unresolvedFailed > 0) {
-      failedSuffix = `（另有 ${retryableFailed} 条可重试失败项与 ${unresolvedFailed} 条含未决转存意图待核对项，可在上方明细处置）`;
-    } else {
-      failedSuffix = `（另有 ${batch.counts.failed} 条转存失败，可在上方明细重试或移出）`;
-    }
-  }
-
+  const failedSuffix = batch.counts.failed > 0 ? ' ' + failureHint(batch) : '';
   const readyToUnpack = batchUnprocessedCount(batch.id);
   if (readyToUnpack > 0) {
     return {
@@ -880,10 +897,7 @@ function nextStepHint(batch: UpstreamStagingBatchView): {
     batch.counts.failed > 0
   ) {
     return {
-      message:
-        retryableFailed === 0 && unresolvedFailed > 0
-          ? `其余 ${batch.counts.ingested} 套均已入库完成，仅剩 ${unresolvedFailed} 条含未决转存意图的失败项，请核对网盘后在上方明细执行人工核对处置即可完结本批。`
-          : `其余 ${batch.counts.ingested} 套均已入库完成，仅剩 ${batch.counts.failed} 条失败项待重试或移出后即可完结本批。`,
+      message: `已有 ${batch.counts.ingested} 套入库。${failedSuffix}`,
       action: 'none'
     };
   }

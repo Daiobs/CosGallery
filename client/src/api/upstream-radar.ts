@@ -453,7 +453,13 @@ export interface ConfirmLegacyCoverageReceipt {
   skippedAlreadyFulfilled: number;
 }
 
+// The pending feed also fills the server-side overview. Wait for the matching in-flight
+// read before asking for the other projections. Never reuse a response or a failure.
+const pendingReads = new Map<string, Promise<UpstreamPendingFeedResult>>();
+
 export async function fetchUpstreamRadarSummary(): Promise<UpstreamRadarSummary> {
+  const feed = pendingReads.get('');
+  if (feed) await feed.catch(() => undefined);
   return requestJson<UpstreamRadarSummary>('/api/admin/upstream-radar/summary');
 }
 
@@ -621,6 +627,8 @@ export async function unignoreUpstreamEntries(
 }
 
 export async function fetchUpstreamOverview(source?: string): Promise<{ items: UpstreamRadarOverviewItem[] }> {
+  const feed = pendingReads.get(source ?? '') ?? pendingReads.get('');
+  if (feed) await feed.catch(() => undefined);
   const qs = source ? `?source=${encodeURIComponent(source)}` : '';
   return requestJson<{ items: UpstreamRadarOverviewItem[] }>(`/api/admin/upstream-radar/overview${qs}`);
 }
@@ -639,7 +647,14 @@ export async function fetchUpstreamPendingFeed(options?: {
   }
   if (options?.excludeInFlight !== undefined) params.set('excludeInFlight', String(options.excludeInFlight));
   const qs = params.toString() ? `?${params.toString()}` : '';
-  return requestJson<UpstreamPendingFeedResult>(`/api/admin/upstream-radar/pending-feed${qs}`);
+  const key = options?.source ?? '';
+  const request = requestJson<UpstreamPendingFeedResult>(`/api/admin/upstream-radar/pending-feed${qs}`);
+  pendingReads.set(key, request);
+  try {
+    return await request;
+  } finally {
+    if (pendingReads.get(key) === request) pendingReads.delete(key);
+  }
 }
 
 export async function fetchCreatorReconciliation(
@@ -693,6 +708,9 @@ export interface UpstreamStagingBatchCounts {
   cancelled: number;
   unresolvedIntent?: number;
   retryableFailed?: number;
+  /** Already staged, failed downstream, cancellable without clearing transfer evidence. */
+  postTransferFailed?: number;
+  publishReviewFailed?: number;
   activeClaimed?: number;
   expiredClaimed?: number;
 }
@@ -712,6 +730,7 @@ export interface UpstreamStagingAttentionTask {
   claimedAt?: string | null;
   intentAt?: string | null;
   hasUnresolvedSaveIntent?: boolean;
+  failureStage?: 'after_transfer' | 'publish_review';
   claimExpired?: boolean;
   lastError: string | null;
   updatedAt: string;
@@ -946,7 +965,7 @@ export interface UpstreamUnpackJobView {
 }
 
 export async function fetchUpstreamStagingBatches(status?: string): Promise<{ batches: UpstreamStagingBatchView[] }> {
-  const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+  const qs = status ? `?status=${encodeURIComponent(status)}` : '?activeFirst=1';
   return requestJson<{ batches: UpstreamStagingBatchView[] }>(`/api/admin/upstream-radar/staging/batches${qs}`);
 }
 

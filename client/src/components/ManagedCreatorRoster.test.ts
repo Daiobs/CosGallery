@@ -1,5 +1,6 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMemoryHistory, createRouter } from 'vue-router';
 import ManagedCreatorRoster from './ManagedCreatorRoster.vue';
 import { fetchArchiveCatalog, fetchArchiveCatalogCreator } from '../api/gallery';
 import { fetchAdmissionBatches } from '../api/local-admission';
@@ -25,12 +26,73 @@ describe('managed roster UI',()=>{
     vi.mocked(api.fetchManagedCreatorEditingState).mockResolvedValue(editingState());vi.mocked(api.fetchIngestDestination).mockResolvedValue(structuredClone(destination));
     vi.mocked(api.createManagedCreator).mockResolvedValue(structuredClone(creator));vi.mocked(api.saveManagedCreatorProfile).mockResolvedValue(savedState());vi.mocked(api.saveManagedCreatorDirectories).mockResolvedValue(savedState());
   });
-  it('has two card actions and opens the modal read-only overview without writes or execution components',async()=>{
+  it('offers direct admission and opens the modal read-only overview without writes or execution components',async()=>{
     const w=mountRoster();await flushPromises();expect(w.get('.creator-card').text()).toContain('平台作品');expect(w.get('.creator-card').text()).toContain('已关联');
-    expect(w.get('.card-actions').findAll('button').map(item=>item.text())).toEqual(['资源目录','管理资料']);expect(w.get('.card-actions').findAll('a')).toHaveLength(0);
+    expect(w.get('.card-actions').findAll('button').map(item=>item.text())).toEqual(['资源目录','管理资料','去入库']);expect(w.get('.card-actions').findAll('a')).toHaveLength(0);
     await button(w,'管理资料').trigger('click');await flushPromises();expect(w.get('.creator-panel').attributes('aria-modal')).toBe('true');expect(w.get('#creator-tab-overview').attributes('aria-selected')).toBe('true');
     expect(w.find('.profile-form').exists()).toBe(false);expect(w.find('source-evidence-panel-stub').exists()).toBe(false);expect(api.fetchManagedCreatorEditingState).not.toHaveBeenCalled();expect(api.saveManagedCreatorProfile).not.toHaveBeenCalled();expect(w.emitted('plan-downloads')).toBeUndefined();
     await button(w,'关闭').trigger('click');await flushPromises();expect(w.find('.creator-panel').exists()).toBe(false);
+  });
+  it('routes the chosen active identity to local admission without a panel, lookup, or mutation', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/archive-catalog', component: ManagedCreatorRoster },
+      { path: '/creator-admission/local/:creatorId', component: { template: '<div />' } }
+    ] });
+    await router.push('/archive-catalog?rosterState=missing&rosterPage=2');
+    await router.isReady();
+    vi.mocked(fetchArchiveCatalog).mockResolvedValue({
+      ...payload, page: 2, items: [{ ...creator, id: 42 }, { ...unusedCreator, id: 13 }]
+    });
+    const w = mount(ManagedCreatorRoster, { global: { plugins: [router] } });
+    await flushPromises();
+    expect(w.get('#roster-advanced').isVisible()).toBe(true);
+    expect(w.findAll('.admit')).toHaveLength(1);
+    useAuthStore(pinia).capabilities.canManageLibrary = false;
+    await flushPromises();
+    expect(w.find('.admit').exists()).toBe(false);
+    useAuthStore(pinia).capabilities.canManageLibrary = true;
+    await flushPromises();
+    await w.get('.admit').trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.fullPath).toBe('/creator-admission/local/42');
+    expect(fetchArchiveCatalogCreator).not.toHaveBeenCalled();
+    expect(api.fetchManagedCreatorEditingState).not.toHaveBeenCalled();
+    expect(api.saveManagedCreatorDirectories).not.toHaveBeenCalled();
+  });
+  it('hides rows and counts on a failed page read and retries the requested page once', async () => {
+    const w = mountRoster();
+    await flushPromises();
+    vi.mocked(fetchArchiveCatalog).mockRejectedValueOnce(new Error('读取中断'));
+    await button(w, '下一页').trigger('click');
+    await flushPromises();
+    expect(w.get('[role=alert]').text()).toContain('读取中断');
+    expect(w.find('.creator-card').exists()).toBe(false);
+    expect(w.text()).not.toContain('筛选结果 593 位');
+    vi.mocked(fetchArchiveCatalog).mockResolvedValueOnce({ ...payload, page: 2, items: [{ ...creator, name: 'Second' }] });
+    await button(w, '重试').trigger('click');
+    await flushPromises();
+    expect(fetchArchiveCatalog).toHaveBeenCalledTimes(3);
+    expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2, limit: 50 }));
+    expect(w.get('.creator-card').text()).toContain('Second');
+    expect(w.find('[role=alert]').exists()).toBe(false);
+  });
+  it('returns to the nearest remaining page after a filtered list shrinks', async () => {
+    const w = mountRoster();
+    await flushPromises();
+    await w.get('.roster-filters select').setValue('liked');
+    await flushPromises();
+    await button(w, '下一页').trigger('click');
+    await flushPromises();
+    const before = vi.mocked(fetchArchiveCatalog).mock.calls.length;
+    vi.mocked(fetchArchiveCatalog)
+      .mockResolvedValueOnce({ ...payload, items: [], page: 2, total: 50, hasMore: false })
+      .mockResolvedValueOnce({ ...payload, page: 1, total: 50, hasMore: false });
+    await w.vm.refresh();
+    await flushPromises();
+    expect(fetchArchiveCatalog).toHaveBeenCalledTimes(before + 2);
+    expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, preference: 'liked' }));
+    expect(w.get('.roster-paging').text()).toContain('第 1 页 · 筛选结果 50 位');
+    expect(w.get('.creator-card').text()).toContain('已入库，暂无平台作品');
   });
   it('uses paging and immediate combined filters, not an all-roster render',async()=>{
     const w=mountRoster();await flushPromises();expect(fetchArchiveCatalog).toHaveBeenCalledWith(expect.objectContaining({page:1,limit:50,active:'active'}));expect(w.findAll('.creator-card')).toHaveLength(1);expect(w.text()).toContain('593');
@@ -66,6 +128,53 @@ describe('managed roster UI',()=>{
     vi.useFakeTimers();const w=mountRoster();await flushPromises();const input=w.get('.roster-filters input');await input.trigger('compositionstart');await input.setValue('中文');await input.trigger('keydown',{key:'Enter',isComposing:true});await vi.advanceTimersByTimeAsync(500);expect(fetchArchiveCatalog).toHaveBeenCalledTimes(1);await input.trigger('compositionend');await vi.advanceTimersByTimeAsync(300);expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({query:'中文'}));
     await input.setValue('新名称');await w.get('.roster-filters select').setValue('liked');const count=vi.mocked(fetchArchiveCatalog).mock.calls.length;expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({query:'新名称',preference:'liked'}));await vi.advanceTimersByTimeAsync(300);expect(fetchArchiveCatalog).toHaveBeenCalledTimes(count);await input.setValue('unmounted');w.unmount();await vi.advanceTimersByTimeAsync(300);expect(fetchArchiveCatalog).toHaveBeenCalledTimes(count);
   });
+  it('discards a pending search when navigation restores the prior roster in the resource workspace', async () => {
+    vi.useFakeTimers();
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/archive-catalog', component: ManagedCreatorRoster }]
+    });
+    const query = { rosterPage: '2', rosterPreference: 'liked' };
+    await router.push({ path: '/archive-catalog', query });
+    await router.isReady();
+    vi.mocked(fetchArchiveCatalog).mockResolvedValue({ ...payload, page: 2, total: 60 });
+    const w = mount(ManagedCreatorRoster, { global: { plugins: [router] } });
+    await flushPromises();
+    const input = w.get('.roster-filters input');
+    await input.setValue('pending');
+    await router.push({ query: { ...query, workspace: 'resources' } });
+    await vi.advanceTimersByTimeAsync(320);
+    await flushPromises();
+    expect(router.currentRoute.value.query).toEqual({ ...query, workspace: 'resources' });
+    expect((input.element as HTMLInputElement).value).toBe('');
+    await router.push({ query });
+    await flushPromises();
+    expect(fetchArchiveCatalog).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ page: 2, preference: 'liked' }));
+  });
+
+  it('keeps the current page when opening management after typing and reverting the query', async () => {
+    vi.useFakeTimers();
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/archive-catalog', component: ManagedCreatorRoster }]
+    });
+    const query = { rosterQuery: 'Alpha', rosterPage: '2' };
+    await router.push({ path: '/archive-catalog', query });
+    await router.isReady();
+    vi.mocked(fetchArchiveCatalog).mockResolvedValue({ ...payload, page: 2 });
+    const w = mount(ManagedCreatorRoster, { global: { plugins: [router] } });
+    await flushPromises();
+    const input = w.get('.roster-filters input');
+    await input.setValue('AlphaX');
+    await input.setValue('Alpha');
+    await button(w, '管理资料').trigger('click');
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(320);
+    await flushPromises();
+    expect(router.currentRoute.value.query).toMatchObject({ ...query, manageCreator: String(creator.id) });
+    expect(fetchArchiveCatalog).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ page: 2, query: 'Alpha' }));
+  });
+
   it('applies a pending search on page one when paging during debounce',async()=>{
     vi.useFakeTimers();const w=mountRoster();await flushPromises();await button(w,'下一页').trigger('click');await flushPromises();expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({page:2,query:''}));await w.get('.roster-filters input').setValue('new filter');await button(w,'下一页').trigger('click');await flushPromises();expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({page:1,query:'new filter'}));expect(w.get('.roster-paging').text()).toContain('第 1 页');const count=vi.mocked(fetchArchiveCatalog).mock.calls.length;await vi.advanceTimersByTimeAsync(300);expect(fetchArchiveCatalog).toHaveBeenCalledTimes(count);
   });

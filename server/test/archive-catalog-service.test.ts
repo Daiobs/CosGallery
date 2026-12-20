@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { schemaSql } from '../src/db/schema.js';
 import {
@@ -171,6 +171,39 @@ describe('archive catalog first-stage pipeline', () => {
   afterEach(async () => {
     database.close();
     await fs.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  it('shares the roster projection only until the database changes and never exposes mutable cached rows', () => {
+    const file = path.join(tempRoot, 'catalog.sqlite');
+    const db = new DatabaseSync(file);
+    const writer = new DatabaseSync(file);
+    try {
+      db.exec(schemaSql);
+      seedCreators(db, [{ name: 'First', preference: 'liked', rating: null }]);
+      const prepare = vi.spyOn(db, 'prepare');
+      const read = (page = 1, query?: string) => new ArchiveCatalogQueryService(db).listCreators({ page, limit: 1, query });
+      const projections = () => prepare.mock.calls.filter(([sql]) => sql.includes('SELECT DISTINCT works.creator_id')).length;
+      const first = read();
+      first.items[0].name = 'Mutated';
+      first.summary.creators = 99;
+      expect(read(1, 'first')).toMatchObject({ items: [{ name: 'First' }], summary: { creators: 1 } });
+      expect(read(2).items).toEqual([]);
+      if (db.isTransaction === false) expect(projections()).toBe(1);
+
+      seedCreators(db, [{ name: 'Second', preference: 'kept', rating: null }]);
+      expect(read(2).total).toBe(2);
+      writer.exec("UPDATE archive_catalog_creators SET canonical_name='Other' WHERE canonical_name='First'");
+      expect(read(1, 'Other').items[0].name).toBe('Other');
+      db.exec('BEGIN');
+      db.exec("UPDATE archive_catalog_creators SET canonical_name='Temporary' WHERE canonical_name='Other'");
+      expect(read(1, 'Temporary').total).toBe(1);
+      db.exec('ROLLBACK');
+      expect(read(1, 'Temporary').total).toBe(0);
+      expect(read(1, 'Other').total).toBe(1);
+    } finally {
+      writer.close();
+      db.close();
+    }
   });
 
   it('preserves stable folder IDs on canonical rename and fails closed on physical path changes', async () => {

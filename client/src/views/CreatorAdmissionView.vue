@@ -1,12 +1,10 @@
 <template>
   <section class="admission-shell mx-auto w-full max-w-[92rem] px-1 pb-12 sm:px-4 lg:px-6">
-    <header class="mb-5">
-      <div>
-        <h1 class="m-0 text-2xl font-semibold sm:text-3xl">博主入库</h1>
-        <p class="mt-2 mb-0 text-sm text-muted">发现新更 → 批量转存解包 → 确认本地入库，按顺序从左到右完成追更。</p>
-      </div>
+    <header class="mb-2 flex flex-wrap items-baseline gap-x-4 gap-y-1">
+      <h1 class="m-0 text-2xl font-semibold sm:text-3xl">博主入库</h1>
+      <p class="m-0 text-sm text-muted">追更从雷达开始，已有图集可直接本地入库。</p>
     </header>
-    <nav aria-label="入库方式" class="admission-nav mb-5 flex items-center gap-4 overflow-x-auto whitespace-nowrap border-b border-border sm:gap-6">
+    <nav aria-label="入库方式" class="admission-nav mb-4 flex items-center gap-3 border-b border-border sm:gap-6">
       <RouterLink
         :to="radarLocation"
         :aria-current="module === 'radar' ? 'page' : undefined"
@@ -34,7 +32,7 @@
           v-if="stagingInFlightCount > 0"
           class="inline-flex min-w-[1.15rem] items-center justify-center rounded-full bg-sky-600 px-1.5 py-0.5 text-[0.7rem] font-bold leading-none text-white"
           data-test="staging-in-flight-badge"
-          :title="`当前有 ${stagingInFlightCount} 套正在转存或待解包`"
+          :title="`当前有 ${stagingInFlightCount} 套处于转存或解包流程中`"
         >{{ stagingInFlightCount > 99 ? '99+' : stagingInFlightCount }}</span>
         <span
           v-if="hasStagingAlert"
@@ -60,6 +58,10 @@
         >{{ unpackedReadyCount > 99 ? '99+' : unpackedReadyCount }}</span>
       </RouterLink>
     </nav>
+    <p v-if="badgesFailed" role="status" class="mt-0 mb-3 text-xs text-muted" data-test="pipeline-refresh-warning">
+      入库进度统计未更新，仍可查看各页明细。
+      <button type="button" class="text-accent underline" @click="refreshPipelineBadges">重试统计</button>
+    </p>
     <RouterView v-slot="{ Component, route: childRoute }">
       <KeepAlive :max="8">
         <component :is="Component" :key="childKey(childRoute)" />
@@ -92,6 +94,7 @@ const stagingInFlightCount = ref(0);
 const stagingFailedCount = ref(0);
 const recycleFailedCount = ref(0);
 const unpackedReadyCount = ref(0);
+const badgesFailed = ref(false);
 let badgeRequestSeq = 0;
 
 const hasStagingAlert = computed(() => stagingFailedCount.value > 0 || recycleFailedCount.value > 0);
@@ -112,13 +115,14 @@ const radarBadgeTitle = computed(() => {
 });
 const stagingAlertTitle = computed(() => {
   const parts: string[] = [];
-  if (stagingFailedCount.value > 0) parts.push(`转存失败 ${stagingFailedCount.value} 项`);
+  if (stagingFailedCount.value > 0) parts.push(`转存或解包异常 ${stagingFailedCount.value} 项`);
   if (recycleFailedCount.value > 0) parts.push(`原包回收失败 ${recycleFailedCount.value} 项`);
   return parts.join(' · ') || '转存与解包异常提醒';
 });
 
 async function refreshPipelineBadges() {
   const seq = ++badgeRequestSeq;
+  badgesFailed.value = false;
   try {
     const summary = await fetchUpstreamRadarSummary();
     if (seq !== badgeRequestSeq) return;
@@ -145,7 +149,7 @@ async function refreshPipelineBadges() {
       unpackedReadyCount: unpackedReady
     });
   } catch {
-    // Non-blocking badge fetch; never interrupts admission flows.
+    if (seq === badgeRequestSeq) badgesFailed.value = true;
   }
 }
 
@@ -195,6 +199,11 @@ function childKey(child: RouteLocationNormalizedLoaded) {
 
 <style scoped>
 .admission-shell { min-width: 0; }
-.admission-nav { max-width: 100%; scrollbar-width: thin; -webkit-overflow-scrolling: touch; }
+.admission-nav { max-width: 100%; }
+@media (max-width: 540px) {
+  .admission-nav { gap: .25rem; }
+  .module-link { flex: 1 1 auto; flex-wrap: wrap; justify-content: center; gap: .25rem; padding-inline: 0; font-size: .8125rem; }
+  .module-link > span:first-child { white-space: nowrap; }
+}
 .module-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 </style>

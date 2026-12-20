@@ -127,10 +127,87 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     const input=vi.mocked(api.executeAdmission).mock.calls[0]![1];expect(input.acceptExistingVersion).toBe(true);expect(input.actions[0]).toMatchObject({action:'existing',workId:91,acceptSourceIds:[]});
   });
   it('preserves an uncertain submitted payload across a new page and retries exactly the same request',async()=>{vi.mocked(api.executeAdmission).mockRejectedValueOnce(new Error('response lost'));const {wrapper}=await render('?batch=batch-synthetic');await wrapper.get('[data-test=admission-item-first] select').setValue('new');await button(wrapper,'查看入库确认').trigger('click');await wrapper.get('[role=dialog] input').setValue(true);await wrapper.get('[data-test=admission-execute]').trigger('click');await flushPromises();const original=JSON.parse(JSON.stringify(vi.mocked(api.executeAdmission).mock.calls[0]![1]));expect(wrapper.text()).toContain('回执尚未确认');wrapper.unmount();const returned=await render('?batch=batch-synthetic');await button(returned.wrapper,'查看并重试原提交').trigger('click');await returned.wrapper.get('[role=dialog] input').setValue(true);await returned.wrapper.get('[data-test=admission-execute]').trigger('click');await flushPromises();expect(vi.mocked(api.executeAdmission).mock.calls[1]![1]).toEqual(original);expect(localStorage.getItem('cosgallery:admission:pending:batch-synthetic')).toBeNull();});
+  it('clears a stale draft progress alert when execution immediately returns a completed batch',async()=>{
+    const {wrapper}=await render('?batch=batch-synthetic');
+    vi.mocked(api.fetchAdmissionBatch).mockRejectedValueOnce(new Error('temporary draft error'));
+    await button(wrapper,'读取最新状态').trigger('click');await flushPromises();
+    expect(wrapper.get('[data-test=batch-sync-error]').text()).toContain('temporary draft error');
+    vi.mocked(api.executeAdmission).mockResolvedValue(batch('completed'));
+    await wrapper.get('[data-test=admission-item-first] select').setValue('new');
+    await button(wrapper,'查看入库确认').trigger('click');
+    await wrapper.get('[role=dialog] input').setValue(true);
+    await wrapper.get('[data-test=admission-execute]').trigger('click');await flushPromises();
+    expect(api.executeAdmission).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('[data-test=batch-sync-error]').exists()).toBe(false);
+  });
   it('does not send two execution requests when the user double clicks while the receipt is pending',async()=>{const receipt=deferred<AdmissionBatch>();vi.mocked(api.executeAdmission).mockReturnValue(receipt.promise);const {wrapper}=await render('?batch=batch-synthetic');await wrapper.get('[data-test=admission-item-first] select').setValue('new');await button(wrapper,'查看入库确认').trigger('click');await wrapper.get('[role=dialog] input').setValue(true);await wrapper.get('[data-test=admission-execute]').trigger('click');await wrapper.get('[data-test=admission-execute]').trigger('click');expect(api.executeAdmission).toHaveBeenCalledTimes(1);receipt.resolve(batch('queued'));await flushPromises();});
+  it('retries missing terminal details three times at most and allows a read-only manual recovery',async()=>{
+    vi.useFakeTimers();
+    vi.mocked(api.fetchAdmissionBatch).mockResolvedValueOnce(batch('running')).mockResolvedValue(batch('needs_review'));
+    vi.mocked(api.fetchAdmissionItems)
+      .mockResolvedValueOnce({items:[{...item('stale'),nextAction:'review_files'}],total:1,page:1,pageSize:100})
+      .mockRejectedValue(new Error('page unavailable'));
+    const {wrapper}=await render('?batch=batch-synthetic');
+    await vi.advanceTimersByTimeAsync(12000);await flushPromises();
+    expect(api.fetchAdmissionItems).toHaveBeenCalledTimes(4);
+    expect(wrapper.get('[data-test=batch-sync-error]').text()).toContain('自动更新已暂停');
+    expect(wrapper.text()).not.toContain('核对文件处置');
+    expect(wrapper.text()).not.toContain('核对后重试原计划');
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:[{...item('latest'),nextAction:'review_files'}],total:1,page:1,pageSize:100});
+    await wrapper.get('[data-test=batch-sync-error] button').trigger('click');await flushPromises();
+    expect(wrapper.find('[data-test=batch-sync-error]').exists()).toBe(false);
+    expect(wrapper.findAll('a').find(link=>link.text()==='核对文件处置')?.attributes('href')).toContain('itemKey=latest');
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(api.fetchAdmissionItems).toHaveBeenCalledTimes(5);
+    expect(api.executeAdmission).not.toHaveBeenCalled();
+    expect(api.resumeAdmission).not.toHaveBeenCalled();
+  });
+  it('keeps polling an admitted batch until its separate parent cleanup is recorded',async()=>{
+    vi.useFakeTimers();
+    vi.mocked(api.fetchAdmissionBatch)
+      .mockResolvedValueOnce({...batch('completed'),finalizing:true})
+      .mockResolvedValue({...batch('completed'),parentCleanup:{status:'failed',message:'空目录回收未完成'}});
+    const {wrapper}=await render('?batch=batch-synthetic');
+    expect(wrapper.get('[data-test=batch-finalizing]').text()).toContain('图集已入库');
+    expect(button(wrapper,'选择新一批目录').attributes('disabled')).toBeDefined();
+    await vi.advanceTimersByTimeAsync(2500);await flushPromises();
+    expect(wrapper.find('[data-test=batch-finalizing]').exists()).toBe(false);
+    expect(wrapper.get('[data-test=batch-parent-cleanup]').text()).toContain('空目录回收未完成');
+    expect(button(wrapper,'选择新一批目录').attributes('disabled')).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(api.fetchAdmissionBatch).toHaveBeenCalledTimes(2);
+    expect(api.fetchAdmissionItems).toHaveBeenCalledTimes(2);
+    expect(api.executeAdmission).not.toHaveBeenCalled();
+    expect(api.resumeAdmission).not.toHaveBeenCalled();
+  });
   it('restores an active server batch, stops polling on completion, and never starts a historical batch on page load',async()=>{vi.useFakeTimers();vi.mocked(api.fetchAdmissionBatch).mockResolvedValueOnce(batch('running')).mockResolvedValue(batch('completed'));const {wrapper}=await render('?batch=batch-synthetic');expect(api.executeAdmission).not.toHaveBeenCalled();expect(api.resumeAdmission).not.toHaveBeenCalled();await vi.advanceTimersByTimeAsync(2500);await flushPromises();expect(wrapper.text()).toContain('已完成');const calls=vi.mocked(api.fetchAdmissionBatch).mock.calls.length;await vi.advanceTimersByTimeAsync(15000);expect(api.fetchAdmissionBatch).toHaveBeenCalledTimes(calls);});
   it('leaving the page stops active status requests',async()=>{vi.useFakeTimers();vi.mocked(api.fetchAdmissionBatch).mockResolvedValue(batch('running'));const {wrapper}=await render('?batch=batch-synthetic');wrapper.unmount();await vi.advanceTimersByTimeAsync(15000);expect(api.fetchAdmissionBatch).toHaveBeenCalledTimes(1);});
   it('can continue local-first selection if optional source evidence is unavailable',async()=>{vi.mocked(evidence.fetchSourceEvidence).mockRejectedValue(new Error('temporary failure'));const {wrapper}=await render();expect(wrapper.text()).toContain('可先本地接纳');expect(wrapper.text()).toContain('别名目录');expect(api.createAdmissionPreview).not.toHaveBeenCalled();});
+  it.each(['completed','needs_review'] as const)('refreshes single-creator details when a lost resume receipt is replayed as %s',async state=>{
+    vi.mocked(api.fetchAdmissionBatch).mockResolvedValue(batch('needs_review'));
+    vi.mocked(api.fetchAdmissionItems)
+      .mockResolvedValueOnce({items:[{...item('stale-item'),lastError:'旧审核错误',nextAction:'review_files'}],page:1,pageSize:100,total:1})
+      .mockResolvedValue({items:[{...item('fresh-item'),state:state==='completed'?'completed':'files_verified',nextAction:state==='completed'?'none':'review_files'}],page:1,pageSize:100,total:1});
+    vi.mocked(api.resumeAdmission).mockRejectedValueOnce(new Error('response lost')).mockResolvedValue(batch(state));
+    const {wrapper}=await render('?batch=batch-synthetic');
+    expect(wrapper.text()).toContain('stale-item');
+    await button(wrapper,'核对后重试原计划').trigger('click');
+    await button(wrapper,'确认重试原计划').trigger('click');await flushPromises();
+    await button(wrapper,'确认重试原计划').trigger('click');await flushPromises();
+    const calls=vi.mocked(api.resumeAdmission).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual(calls[0]);
+    expect(api.fetchAdmissionItems).toHaveBeenCalledTimes(2);
+    expect(wrapper.text()).not.toContain('stale-item');
+    expect(wrapper.text()).not.toContain('旧审核错误');
+    if(state==='completed')await button(wrapper,'查看已完成与跳过项目').trigger('click');
+    expect(wrapper.text()).toContain('fresh-item');
+    const links=wrapper.findAll('a').filter(link=>link.text()==='核对文件处置');
+    expect(links).toHaveLength(state==='completed'?0:1);
+    if(state==='needs_review')expect(links[0]!.attributes('href')).toContain('itemKey=fresh-item');
+    expect(localStorage.getItem('cosgallery:admission:pending:batch-synthetic:resume')).toBeNull();
+    expect(api.executeAdmission).not.toHaveBeenCalled();
+  });
   it('uses a new resume request only after a previous resume was acknowledged and failed again',async()=>{
     vi.mocked(api.fetchAdmissionBatch).mockResolvedValue(batch('needs_review'));
     vi.mocked(api.resumeAdmission).mockResolvedValue(batch('needs_review'));

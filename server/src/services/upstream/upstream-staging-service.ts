@@ -142,6 +142,9 @@ export interface UpstreamStagingBatchCounts {
   cancelled: number;
   unresolvedIntent?: number;
   retryableFailed?: number;
+  /** Already staged, failed downstream, cancellable without clearing transfer evidence. */
+  postTransferFailed?: number;
+  publishReviewFailed?: number;
   activeClaimed?: number;
   expiredClaimed?: number;
 }
@@ -161,6 +164,7 @@ export interface UpstreamStagingAttentionTask {
   claimedAt?: string | null;
   intentAt?: string | null;
   hasUnresolvedSaveIntent?: boolean;
+  failureStage?: 'after_transfer' | 'publish_review';
   claimExpired?: boolean;
   lastError: string | null;
   updatedAt: string;
@@ -1563,7 +1567,7 @@ export class UpstreamStagingService {
     return result;
   }
 
-  listBatches(options: { status?: UpstreamBatchStatus; limit?: number } = {}): UpstreamStagingBatchView[] {
+  listBatches(options: { status?: UpstreamBatchStatus; limit?: number; activeFirst?: boolean } = {}): UpstreamStagingBatchView[] {
     if (!tableExists(this.db, 'upstream_staging_batches')) return [];
     const limit = Math.min(100, Math.max(1, options.limit ?? 30));
     const batches = (
@@ -1581,7 +1585,7 @@ export class UpstreamStagingService {
             .prepare(
               `SELECT id, cloud_root_path, topology_mode, local_unpack_inbox_root, max_creators, status, created_at, updated_at
                FROM upstream_staging_batches
-               ORDER BY created_at DESC, id DESC
+               ORDER BY ${options.activeFirst ? "status IN ('completed', 'cancelled'), " : ''}created_at DESC, id DESC
                LIMIT ?`
             )
             .all(limit)
@@ -1641,6 +1645,7 @@ export class UpstreamStagingService {
     }>;
 
     const countsByBatch = new Map<string, UpstreamStagingBatchCounts>();
+    const failureStages = new Map<number, UpstreamStagingAttentionTask['failureStage']>();
     const creatorsByBatch = new Map<
       string,
       Map<
@@ -1682,13 +1687,17 @@ export class UpstreamStagingService {
       counts[row.status] += 1;
       const unresolved = hasUnresolvedSaveIntent(row);
       const hasStagedTimestamp = typeof row.staged_at === 'string' && row.staged_at.trim().length > 0;
-      const isPostStagingOrNeedsReviewFailed =
-        row.status === 'failed' &&
-        (hasStagedTimestamp || hasUnresolvedPublishNeedsReviewForStagingTask(this.db, Number(row.id)));
       if (unresolved) {
         counts.unresolvedIntent = (counts.unresolvedIntent ?? 0) + 1;
-      } else if (row.status === 'failed' && !isPostStagingOrNeedsReviewFailed) {
-        counts.retryableFailed = (counts.retryableFailed ?? 0) + 1;
+      } else if (row.status === 'failed') {
+        const needsReview = hasUnresolvedPublishNeedsReviewForStagingTask(this.db, Number(row.id));
+        if (needsReview || hasStagedTimestamp) {
+          failureStages.set(Number(row.id), needsReview ? 'publish_review' : 'after_transfer');
+          const key = needsReview ? 'publishReviewFailed' : 'postTransferFailed';
+          counts[key] = (counts[key] ?? 0) + 1;
+        } else {
+          counts.retryableFailed = (counts.retryableFailed ?? 0) + 1;
+        }
       } else if (row.status === 'claimed') {
         if (isClaimLeaseExpired(row.claimed_at, nowMs)) {
           counts.expiredClaimed = (counts.expiredClaimed ?? 0) + 1;
@@ -1803,6 +1812,7 @@ export class UpstreamStagingService {
           claimedAt: row.claimed_at,
           intentAt: row.intent_at,
           hasUnresolvedSaveIntent: unresolved,
+          failureStage: failureStages.get(Number(row.task_id)),
           claimExpired: row.status === 'claimed' ? isClaimLeaseExpired(row.claimed_at, nowMs) : false,
           lastError: row.last_error,
           updatedAt: row.updated_at
