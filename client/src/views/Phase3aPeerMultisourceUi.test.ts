@@ -987,6 +987,37 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & R
     expect(wrapper.find('[data-test="radar-cart-pill"]').text()).toContain('1');
   });
 
+  it('distinguishes the site check from current subscriptions, including multiple subscriptions per creator', async () => {
+    apiMocks.fetchUpstreamSources.mockResolvedValue({
+      sources: [
+        makeSource({ subscriptionCount: 2, lastSyncStatus: 'circuit_open', circuitOpenCount: 0 }),
+        makeSource({ source: 'synth-beta', subscriptionCount: 3, lastSyncStatus: 'ok', circuitOpenCount: 1 })
+      ]
+    });
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({
+      items: [makeOverviewItem({ subscriptionId: 1, creatorId: 11 }), makeOverviewItem({ subscriptionId: 2, creatorId: 11 })]
+    });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue(emptyFeed());
+    const { wrapper } = await mountRadar();
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="toggle-config-btn"]').trigger('click');
+    await flushPromises();
+
+    const tab = wrapper.get('[data-test="config-source-tab-ecytt"]');
+    expect(tab.text()).toContain('订阅 2 条');
+    expect(tab.text()).toMatch(/上次站点巡检.*解析熔断/);
+    expect(tab.text()).toContain('当前熔断 0 条');
+    const current = wrapper.get('[data-test="config-active-source-status"]');
+    expect(current.text()).toContain('订阅 2 条');
+    expect(current.text()).toContain('当前熔断 0 条');
+    const other = wrapper.get('[data-test="config-source-tab-synth-beta"]');
+    expect(other.text()).toContain('当前熔断 1 条');
+    await other.trigger('click');
+    expect(current.text()).toContain('订阅 3 条');
+    expect(current.text()).toContain('当前熔断 1 条');
+    expect(apiMocks.triggerUpstreamSync).not.toHaveBeenCalled();
+  });
+
   it('[P2-7 & P2-9] preserves unsaved RadarSourceConfigModal edits across source sync, saves per-source config, and discards stale modal previews', async () => {
     apiMocks.fetchUpstreamSources.mockResolvedValue({
       sources: [

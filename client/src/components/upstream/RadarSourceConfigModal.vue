@@ -64,11 +64,19 @@
             </div>
             <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.68rem] text-muted">
               <span>{{ src.activeDomain ? `域名：${src.activeDomain}` : '未配置域名' }}</span>
-              <span>· 订阅 {{ src.subscriptionCount }} 位</span>
-              <span v-if="src.lastSyncedAt">· 上次检查 {{ formatTime(src.lastSyncedAt) }}</span>
+              <span>· 订阅 {{ src.subscriptionCount }} 条</span>
+              <span
+                v-if="src.circuitOpenCount > 0 || src.lastSyncStatus === 'circuit_open'"
+                :class="{ 'font-semibold text-amber-700 dark:text-amber-300': src.circuitOpenCount > 0 }"
+              >
+                · 当前熔断 {{ src.circuitOpenCount }} 条
+              </span>
+            </div>
+            <div v-if="src.lastSyncedAt || src.lastSyncStatus" class="text-[0.68rem] text-muted">
+              上次站点巡检<span v-if="src.lastSyncedAt"> {{ formatTime(src.lastSyncedAt) }}</span>
               <span
                 v-if="src.lastSyncStatus === 'partial' || src.lastSyncStatus === 'circuit_open' || src.lastSyncStatus === 'error'"
-                class="font-semibold text-amber-700 dark:text-amber-300"
+                :class="{ 'font-semibold text-amber-700 dark:text-amber-300': src.lastSyncStatus !== 'circuit_open' }"
               >
                 · {{ syncStatusLabel(src.lastSyncStatus) }}
               </span>
@@ -85,13 +93,13 @@
           <div class="min-w-0 flex-1 space-y-0.5">
             <div class="flex flex-wrap items-center gap-2">
               <span class="font-medium">{{ currentEditingSource.displayName }}（{{ currentEditingSource.source }}）</span>
-              <span class="text-muted">订阅 {{ currentEditingSource.subscriptionCount }} 位</span>
-              <span v-if="currentEditingSource.circuitOpenCount > 0" class="font-semibold text-amber-700 dark:text-amber-300">
-                熔断 {{ currentEditingSource.circuitOpenCount }} 篇
+              <span class="text-muted">订阅 {{ currentEditingSource.subscriptionCount }} 条</span>
+              <span :class="currentEditingSource.circuitOpenCount > 0 ? 'font-semibold text-amber-700 dark:text-amber-300' : 'text-muted'">
+                当前熔断 {{ currentEditingSource.circuitOpenCount }} 条
               </span>
             </div>
             <div v-if="currentEditingSource.lastSyncError" class="text-[0.7rem] text-amber-800 dark:text-amber-200">
-              最近告警：{{ currentEditingSource.lastSyncError }}
+              上次站点巡检告警 {{ currentEditingSource.lastSyncError }}
             </div>
             <div
               v-if="currentEditingSource.supportsAutomatedStaging === false"
@@ -279,7 +287,7 @@ watch(
 
 function syncStatusLabel(status: string | null): string {
   if (status === 'partial') return '部分同步';
-  if (status === 'circuit_open') return '解析熔断';
+  if (status === 'circuit_open') return '曾触发解析熔断';
   if (status === 'error') return '同步失败';
   return status ?? '';
 }

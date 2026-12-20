@@ -22,7 +22,7 @@
         @change="$emit('change-source', ($event.target as HTMLSelectElement).value)"
       >
         <option v-for="src in sources" :key="src.source" :value="src.source">
-          {{ src.displayName || src.source }}（{{ src.source }} · 订阅 {{ src.subscriptionCount }}）
+          {{ src.displayName || src.source }}（{{ src.source }} · 订阅 {{ src.subscriptionCount }} 条）
         </option>
       </select>
       <button
