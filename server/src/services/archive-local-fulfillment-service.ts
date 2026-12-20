@@ -163,11 +163,15 @@ export const localRelativePathSql = (l: string) => `COALESCE(
   FROM archive_catalog_local_creator_folders version_folder WHERE version_folder.id=${l}.local_creator_folder_id),
  trim(replace(${l}.relative_path,char(92),'/'),'/'))`;
 // Reuse the existing media-index evidence, not another filesystem hash pass.
-// Ordering is explicit; scan/thumbnail timestamps and host-specific absolute root prefixes are deliberately excluded.
+// Feed the aggregate in post_items index order so it need not sort a second copy of each JSON row.
+// Scan/thumbnail timestamps and host-specific absolute root prefixes are deliberately excluded.
 export const localVersionSql = (l: string) => `json_object('workId',${l}.work_id,'path',${localRelativePathSql(l)},'images',${l}.image_count,'videos',${l}.video_count,'bytes',${l}.total_bytes,
  'post',(SELECT json_array(version_post.id,version_post.source_path,version_post.is_deleted,version_post.is_trashed) FROM posts version_post WHERE version_post.id=${l}.post_id),
- 'media',(SELECT json_group_array(json_array(version_item.position,version_image.id,version_image.relative_path,version_image.media_type,version_image.file_size,version_image.checksum_or_fingerprint,version_image.mtime_ms,version_image.is_deleted,version_image.is_trashed) ORDER BY version_item.position,version_image.id)
- FROM post_items version_item CROSS JOIN images version_image ON version_image.id=version_item.image_id WHERE version_item.post_id=${l}.post_id))`;
+ 'media',(SELECT json_group_array(json_array(position,id,relative_path,media_type,file_size,checksum_or_fingerprint,mtime_ms,is_deleted,is_trashed))
+ FROM (SELECT version_item.position,version_image.id,version_image.relative_path,version_image.media_type,
+              version_image.file_size,version_image.checksum_or_fingerprint,version_image.mtime_ms,version_image.is_deleted,version_image.is_trashed
+       FROM post_items version_item CROSS JOIN images version_image ON version_image.id=version_item.image_id
+       WHERE version_item.post_id=${l}.post_id ORDER BY version_item.position,version_image.id)))`;
 const authorizedLocalVersionSql = (f: string) => `COALESCE((SELECT adjustment.after_snapshot_json
  FROM media_fulfillment_adjustments adjustment WHERE adjustment.fulfillment_id=${f}.id
  ORDER BY adjustment.id DESC LIMIT 1),${f}.local_snapshot_json)`;
@@ -176,24 +180,24 @@ const authorizedLocalVersionSql = (f: string) => `COALESCE((SELECT adjustment.af
  * `$.path` resolves to the same creator/work relative path after a valid library relocation.
  */
 export const localVersionMatchesSql = (snapshotExpr: string, l: string) => {
- const snapPath = `rtrim(replace(CAST(json_extract(${snapshotExpr},'$.path') AS TEXT),char(92),'/'),'/')`;
+ const snapPath = `rtrim(replace(CAST(json_extract(saved_snapshot,'$.path') AS TEXT),char(92),'/'),'/')`;
  const relPath = localRelativePathSql(l);
  const relSuffix = `('/' || ${relPath})`;
- // Evaluate localVersionSql(l) at most once: if $.path already matches the current relative path,
- // compare the full JSON verbatim; otherwise verify relocated path match before computing localVersionSql(l).
- return `(json_valid(${snapshotExpr}) AND (
-  CASE
-   WHEN json_extract(${snapshotExpr},'$.path')=${relPath} THEN ${snapshotExpr}=${localVersionSql(l)}
+ // Bind the latest authorized and live snapshots once. An exact match with the
+ // generated JSON needs no parsing. Only a different path can use relocation rules.
+ return `(SELECT CASE
+   WHEN saved_snapshot=live_snapshot THEN 1
+   WHEN NOT json_valid(saved_snapshot) THEN 0
+   WHEN json_extract(saved_snapshot,'$.path')=${relPath} THEN 0
    ELSE (
-    json_type(${snapshotExpr},'$.path')='text'
+    json_type(saved_snapshot,'$.path')='text'
     AND (${pathFoldSql(snapPath)}=${pathFoldSql(relPath)}
      OR ${pathFoldSql(snapPath)}=${pathFoldSql(`rtrim(replace(${l}.absolute_path,char(92),'/'),'/')`)}
      OR (${relPath}<>'' AND length(${snapPath})>=length(${relSuffix})
       AND ${pathFoldSql(`substr(${snapPath},length(${snapPath})-length(${relSuffix})+1)`)}=${pathFoldSql(relSuffix)}))
-    AND json_remove(${snapshotExpr},'$.path')=json_remove(${localVersionSql(l)},'$.path')
+    AND json_remove(saved_snapshot,'$.path')=json_remove(live_snapshot,'$.path')
    )
-  END
- ))`;
+  END FROM (SELECT ${snapshotExpr} AS saved_snapshot, ${localVersionSql(l)} AS live_snapshot))`;
 };
 export const fulfillmentValidSql = (s: string) => `EXISTS (SELECT 1 FROM archive_catalog_local_fulfillments fulfilled
  JOIN archive_catalog_work_decisions accepted ON accepted.id=fulfilled.decision_id

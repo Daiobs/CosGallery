@@ -224,11 +224,13 @@ export function createUpstreamRadarRouter(
       typeof req.query.recentDays === 'string' && req.query.recentDays.trim()
         ? recentDaysParam.parse(req.query.recentDays.trim())
         : undefined;
+    const refresh = req.query.refresh === undefined ? false : booleanQueryParam.parse(req.query.refresh);
     res.json(
       current().getPendingFeed({
         source: src,
         onlyNew,
         recentDays,
+        refresh,
         excludeInFlight
       })
     );

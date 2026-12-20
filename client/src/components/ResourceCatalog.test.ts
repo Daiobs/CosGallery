@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ResourceCatalog from './ResourceCatalog.vue';
 import * as api from '../api/resource-catalog';
 import { RequestError } from '../api/http';
+import { useAuthStore } from '../stores/auth';
 import { useCreatorReadingStore } from '../stores/creator-reading';
 import { refreshLibraryAfterRemoval } from '../utils/refresh-library';
 
@@ -171,9 +172,11 @@ describe('resource catalog', () => {
     const bulk = deferred<Awaited<ReturnType<typeof api.exportResourceCatalog>>>();
     const single = deferred<api.ResourceDetail>();
     vi.mocked(api.exportResourceCatalog).mockReturnValueOnce(bulk.promise);
-    vi.mocked(api.fetchResourceDetail).mockReturnValueOnce(single.promise);
     const w = mount(ResourceCatalog, { props: { creatorId: 1 } });
     await flushPromises();
+    await w.get('.catalog-row').trigger('click'); await flushPromises();
+    expect(api.fetchResourceDetail).toHaveBeenCalledTimes(1);
+    vi.mocked(api.fetchResourceDetail).mockClear().mockReturnValueOnce(single.promise);
     await button(w, '复制目录').trigger('click');
     expect(button(w, '复制单条').attributes('disabled')).toBeDefined();
     await button(w, '复制单条').trigger('click');
@@ -235,6 +238,7 @@ describe('resource catalog', () => {
     await button(w, '重试').trigger('click');
     await flushPromises();
     expect(api.fetchResourceCatalog).toHaveBeenLastCalledWith(1, expect.any(Object), 1, undefined);
+    await w.get('.catalog-row').trigger('click'); await flushPromises();
     const late = deferred<Awaited<ReturnType<typeof api.exportResourceCatalog>>>();
     vi.mocked(api.exportResourceCatalog).mockReturnValueOnce(late.promise);
     await w.get('[data-test=export-scope]').setValue('filtered');
@@ -264,6 +268,7 @@ describe('resource catalog', () => {
     vi.mocked(api.fetchResourceCatalog).mockResolvedValueOnce({ ...page(), page: 3 });
     const w = mount(ResourceCatalog, { props: { creatorId: 1 }, global: { stubs: { WorkRemovalDialog: true } } });
     await flushPromises();
+    await w.get('.catalog-row').trigger('click'); await flushPromises();
     await button(w, '移入回收站').trigger('click');
     expect(w.emitted('changed')).toBeUndefined();
     w.getComponent({ name: 'WorkRemovalDialog' }).vm.$emit('changed');
@@ -479,6 +484,7 @@ describe('resource catalog', () => {
     const w = mount(ResourceCatalog, { props: { creatorId: 1 } });
     await flushPromises();
     expect(w.text()).toContain('容量未知');
+    await w.get('.catalog-row').trigger('click'); await flushPromises();
     await button(w, '复制单条').trigger('click');
     await flushPromises();
     expect(api.fetchResourceDetail).toHaveBeenCalledWith(1, 22, 'r1', undefined);
@@ -706,9 +712,10 @@ describe('resource catalog', () => {
     expect(rowElement.get('.detail-indicator').text()).toBe('›');
     w.get('.row-actions a').element.addEventListener('click', event => event.preventDefault());
     await w.get('.row-actions a').trigger('click');
-    await button(w, '复制单条').trigger('click'); await flushPromises();
+    expect(w.text()).not.toContain('复制单条');
+    expect(w.text()).not.toContain('移入回收站');
     expect(rowElement.attributes('aria-expanded')).toBe('false');
-    expect(api.fetchResourceDetail).toHaveBeenCalledTimes(1);
+    expect(api.fetchResourceDetail).not.toHaveBeenCalled();
     const selection = vi.spyOn(window, 'getSelection').mockReturnValue({ toString: () => 'selected title' } as Selection);
     await rowElement.trigger('click'); expect(rowElement.attributes('aria-expanded')).toBe('false');
     selection.mockRestore();
@@ -716,10 +723,80 @@ describe('resource catalog', () => {
     expect(rowElement.attributes('aria-expanded')).toBe('true');
     expect(rowElement.get('.detail-indicator').text()).toBe('⌄');
     expect(w.get(`#${rowElement.attributes('aria-controls')}`).exists()).toBe(true);
+    expect(w.get('.detail').text()).toContain('移入回收站');
+    expect(api.fetchResourceDetail).toHaveBeenCalledTimes(1);
+    await button(w, '复制单条').trigger('click'); await flushPromises();
+    expect(rowElement.attributes('aria-expanded')).toBe('true');
     expect(api.fetchResourceDetail).toHaveBeenCalledTimes(2);
     await rowElement.trigger('keydown', { key: ' ' });
     expect(rowElement.attributes('aria-expanded')).toBe('false');
     expect(w.get('.catalog-row').text()).not.toContain('0V');
+  });
+  it('restores only reading state, loading the same filters and page against the current revision', async () => {
+    const props = { creatorId: 1, permissionContext: 'manager' };
+    const w = mount(ResourceCatalog, { props }); await flushPromises();
+    await w.get('.filters input').setValue('同名');
+    await w.get('.filters select').setValue('newest'); await flushPromises();
+    await w.get('[data-test=source-filter]').setValue('unlinked'); await flushPromises();
+    vi.mocked(api.fetchResourceCatalog).mockResolvedValueOnce({ ...page(), page: 2 });
+    await button(w, '下一页').trigger('click'); await flushPromises();
+    await w.get('.catalog-row').trigger('click'); await flushPromises();
+    w.unmount();
+    vi.mocked(api.fetchResourceCatalog).mockResolvedValueOnce({
+      ...page(), page: 2, revision: 'fresh', items: [{ ...row, title: '同名作品·更新' }]
+    });
+    const back = mount(ResourceCatalog, { props }); await flushPromises();
+    expect(api.fetchResourceCatalog).toHaveBeenLastCalledWith(1,
+      { q: '同名', localState: 'all', source: 'unlinked', order: 'newest' }, 2, undefined);
+    expect(back.get('.catalog-row').text()).toContain('同名作品·更新');
+    expect(back.find('.detail').exists()).toBe(false);
+    back.unmount();
+    vi.mocked(api.fetchResourceCatalog).mockResolvedValueOnce({ ...page(), page: 2, items: [], total: 1 });
+    const shorter = mount(ResourceCatalog, { props }); await flushPromises();
+    expect(api.fetchResourceCatalog).toHaveBeenLastCalledWith(1, expect.objectContaining({ q: '同名' }), 1, undefined);
+    expect(shorter.get('.catalog-row').text()).toContain('同名作品');
+  });
+  it.each(['scope', 'permission', 'invalidate'])('drops saved catalog filters on %s change', async change => {
+    const props = { creatorId: 1, permissionContext: 'manager' };
+    const w = mount(ResourceCatalog, { props }); await flushPromises();
+    await w.get('[data-test=local-state]').setValue('indexed'); await flushPromises();
+    w.unmount();
+    if (change === 'invalidate') useCreatorReadingStore().invalidate();
+    const id = change === 'scope' ? 2 : 1;
+    mount(ResourceCatalog, { props: { creatorId: id, permissionContext: change === 'permission' ? 'viewer' : 'manager' } });
+    await flushPromises();
+    expect(api.fetchResourceCatalog).toHaveBeenLastCalledWith(id, expect.objectContaining({ localState: 'all' }), 1, undefined);
+  });
+  it('does not put invalidated filters back when the workspace unmounts synchronously', async () => {
+    const w = mount(ResourceCatalog, { props: { creatorId: 1 } }); await flushPromises();
+    await w.get('[data-test=local-state]').setValue('indexed'); await flushPromises();
+    const reading = useCreatorReadingStore();
+    reading.invalidate();
+    w.unmount();
+    expect(reading.resourcePage).toBeNull();
+  });
+  it('rejects a late result if the library changes while restoring the last page', async () => {
+    const props = { creatorId: 1 };
+    const w = mount(ResourceCatalog, { props }); await flushPromises();
+    await w.get('[data-test=local-state]').setValue('indexed'); await flushPromises();
+    w.unmount();
+    const late = deferred<api.ResourcePage>();
+    vi.mocked(api.fetchResourceCatalog).mockReturnValueOnce(late.promise);
+    const back = mount(ResourceCatalog, { props });
+    expect(api.fetchResourceCatalog).toHaveBeenLastCalledWith(1, expect.objectContaining({ localState: 'indexed' }), 1, undefined);
+    useCreatorReadingStore().invalidate();
+    late.resolve(page()); await flushPromises();
+    expect(back.find('.catalog-row').exists()).toBe(false);
+    expect(back.get('[role=alert]').text()).toContain('更新');
+    await button(back, '重试').trigger('click'); await flushPromises();
+    expect(back.get('.catalog-row').text()).toContain('同名作品');
+  });
+  it('has no trash action without permission, including after expanding', async () => {
+    useAuthStore().capabilities.canDeleteMedia = false;
+    const w = mount(ResourceCatalog, { props: { creatorId: 1 } }); await flushPromises();
+    await w.get('.catalog-row').trigger('click'); await flushPromises();
+    expect(w.get('.detail').text()).toContain('复制单条');
+    expect(w.text()).not.toContain('移入回收站');
   });
   it('invalid explicit scope never reads all and a late export cannot download into a new page', async () => {
     const invalid = mount(ResourceCatalog, { props: { creatorId: null, globalScope: false, scopeError: '无效博主链接' } });
@@ -737,6 +814,7 @@ describe('resource catalog', () => {
   it('opens whole-work trash by the row identity in global scope and disables stale confirmation', async () => {
     const w = mount(ResourceCatalog, { props: { creatorId: null }, global: { stubs: { WorkRemovalDialog: true } } });
     await flushPromises();
+    await w.get('.catalog-row').trigger('click'); await flushPromises();
     await button(w, '移入回收站').trigger('click');
     const dialog = w.getComponent({ name: 'WorkRemovalDialog' });
     expect(dialog.props()).toMatchObject({ workId: 22, creatorId: 1, mode: 'trash', revision: 'r1', revisionScope: 'all' });

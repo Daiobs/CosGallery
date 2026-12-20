@@ -9,6 +9,7 @@ import {
   acquisitionHeldSql,
   captureMediaAdjustment,
   fulfillmentValidSql,
+  localVersionMatchesSql,
   recordMediaAdjustment,
   sourceNeedsAcquisitionSql
 } from '../src/services/archive-local-fulfillment-service.js';
@@ -50,6 +51,46 @@ function fixture() {
 }
 
 describe('explicit local acquisition satisfaction', () => {
+  it('preserves the accepted byte format, media order, and relocation-only fallback', () => {
+    const f = fixture();
+    try {
+      f.db.exec(`UPDATE post_items SET position=2 WHERE post_id=1;
+        INSERT INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
+        SELECT 2,folder_id,'b.jpg',extension,'b.jpg','/fixture/b.jpg',file_size,width,height,mime_type,'second',mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path FROM images WHERE id=1;
+        INSERT INTO post_items(post_id,image_id,position) VALUES(1,2,1);`);
+      f.accept();
+      const row = f.db.prepare(`SELECT local_snapshot_json, json_extract(local_snapshot_json,'$.media') AS media
+        FROM archive_catalog_local_fulfillments`).get()!;
+      const stored = String(row.local_snapshot_json);
+      // SQLite versions differ in how scalar subqueries carry the JSON subtype.
+      // Compare every byte with the previous ordered aggregate on this same engine.
+      const original = f.db.prepare(`SELECT json_object(
+        'workId',1,'path','Synthetic/NO.032','images',1,'videos',0,'bytes',1,
+        'post',(SELECT json_array(id,source_path,is_deleted,is_trashed) FROM posts WHERE id=1),
+        'media',(SELECT json_group_array(json_array(i.position,m.id,m.relative_path,m.media_type,m.file_size,
+          m.checksum_or_fingerprint,m.mtime_ms,m.is_deleted,m.is_trashed) ORDER BY i.position,m.id)
+          FROM post_items i CROSS JOIN images m ON m.id=i.image_id WHERE i.post_id=1)) AS snapshot`).get()!;
+      expect(stored).toBe(original.snapshot);
+      expect(JSON.parse(String(row.media))).toEqual([
+        [1,2,'b.jpg','image',1,'second',1,0,0], [2,1,'a.jpg','image',1,'fixture',1,0,0]
+      ]);
+      f.db.exec('PRAGMA reverse_unordered_selects=ON');
+      const check = f.db.prepare(`SELECT ${localVersionMatchesSql('$snapshot', 'l')} AS ok FROM archive_catalog_local_works l WHERE l.id=1`);
+      const matches = (snapshot: string) => check.get({ $snapshot: snapshot })!.ok;
+      expect(matches(stored)).toBe(1);
+      expect(matches(' ' + stored)).toBe(0);
+      expect(matches('{broken')).toBe(0);
+      // Alter only the path. JS JSON re-serialization would also change SQLite's numeric representation.
+      const withPath = (value: string) => String(f.db.prepare("SELECT json_set(?, '$.path', ?) AS value").get(stored, value)!.value);
+      const legacy = withPath('X:/previous/' + JSON.parse(stored).path);
+      expect(matches(legacy)).toBe(1);
+      expect(matches(withPath('X:/other'))).toBe(0);
+      f.db.exec("UPDATE images SET checksum_or_fingerprint='edited' WHERE id=2");
+      expect(matches(stored)).toBe(0);
+      expect(matches(legacy)).toBe(0);
+    } finally { f.clean(); }
+  });
+
   it('records manual media adjustments without changing accepted history and rejects unrelated subsequent changes', () => {
     const f = fixture();
     try {

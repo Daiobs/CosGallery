@@ -1,107 +1,23 @@
 <template>
-  <section class="upstream-radar space-y-5" data-test="upstream-radar-view" @click="handleDocumentClick">
-    <!-- Top Compact Summary & Toolbar -->
-    <div class="card space-y-3 p-4 sm:p-5">
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <div class="min-w-0 flex-1 space-y-1.5">
-          <div class="flex flex-wrap items-center gap-2">
-            <h2 class="m-0 text-lg font-semibold">追更雷达</h2>
-            <template v-if="headerDomainSources.length === 1">
-              <span
-                class="rounded-full border border-border px-2.5 py-0.5 text-xs text-muted"
-                data-test="active-domain-pill"
-              >
-                {{ headerDomainSources[0]!.activeDomain ? `镜像：${headerDomainSources[0]!.activeDomain}` : '未配置镜像域名' }}
-              </span>
-            </template>
-            <template v-else-if="headerDomainSources.length > 1">
-              <span
-                v-for="src in headerDomainSources"
-                :key="src.source"
-                class="rounded-full border border-border px-2.5 py-0.5 text-xs text-muted"
-                :data-test="src.source === headerDomainSources[0]!.source ? 'active-domain-pill' : `active-domain-pill-${src.source}`"
-              >
-                {{ src.source }}：{{ src.activeDomain || '未配置' }}
-              </span>
-            </template>
-            <span
-              v-if="summary && summary.circuitOpenCount > 0"
-              class="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-semibold text-amber-700 dark:text-amber-300"
-              data-test="circuit-open-pill"
-            >
-              熔断告警：{{ summary.circuitOpenCount }} 位博主已保留旧快照
-            </span>
-            <button
-              type="button"
-              class="inline-flex h-5 w-5 items-center justify-center rounded-full border border-border text-[0.7rem] text-muted hover:bg-surface-hover"
-              title="查看追更雷达工作原理说明"
-              aria-label="查看追更雷达说明"
-              data-test="radar-help-btn"
-              @click="showHelpModal = true"
-            >
-              ?
-            </button>
-          </div>
-
-          <!-- 1-Row Lightweight Stat Strip -->
-          <div v-if="summary" class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted" data-test="radar-stat-strip">
-            <span>
-              追更
-              <strong class="text-foreground" data-test="metric-subscribed">{{ summary.ownedSubscribedCreators }}</strong> 位
-              <template v-if="(summary.rosterOnlySubscribedCreators ?? 0) > 0">
-                （另 0 套名单 {{ summary.rosterOnlySubscribedCreators }} 位）
-              </template>
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              待补新图
-              <strong
-                class="text-red-600 dark:text-red-400"
-                :title="
-                  visibleSources.length >= 2 && !loadedSourceFilterParam
-                    ? '按各站订阅汇总的原始待补条数；顶部导航红点为跨站去重后的实际待补套数'
-                    : undefined
-                "
-                data-test="metric-net-missing"
-              >
-                {{ summary.ownedNetMissing }}
-              </strong> 套
-              （{{ summary.ownedCreatorsWithNetMissing }} 位博主）
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>
-              疑似已有
-              <strong class="text-amber-600 dark:text-amber-400" data-test="metric-likely-owned">{{ summary.totalLikelyOwned }}</strong> 套
-              <template v-if="summary.totalLikelyOwnedConfirmable > 0">
-                （可一键核销 {{ summary.totalLikelyOwnedConfirmable }}）
-              </template>
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>上次检查 {{ formatTime(summary.lastSyncedAt) }}</span>
-          </div>
-        </div>
-
+  <section ref="radarRoot" class="upstream-radar space-y-3" data-test="upstream-radar-view" @click="handleDocumentClick">
+    <div class="card space-y-2.5 p-3 sm:p-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="m-0 shrink-0 text-base font-semibold sm:text-lg">追更雷达</h2>
         <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            class="btn-primary text-xs"
+            class="btn-primary px-3 py-1.5 text-xs"
             :disabled="viewActionsBlocked || !hasConfiguredDomain || overview.length === 0"
             data-test="sync-now-btn"
+            title="访问上游网站，检查是否有更新"
             @click="runSync()"
           >
-            {{ syncing ? '正在检查更新...' : '检查新更新' }}
+            {{ syncing ? '检查中…' : '检查上游' }}
           </button>
-          <RouterLink
-            :to="{ name: 'upstream-staging' }"
-            class="btn-ghost text-xs no-underline"
-            data-test="open-staging-unpack-btn"
-          >
-            转存与解包 →
-          </RouterLink>
           <div ref="maintenanceMenuContainerRef" class="relative">
             <button
               type="button"
-              class="btn-ghost text-xs"
+              class="btn-ghost px-2.5 py-1.5 text-xs"
               :disabled="busy"
               aria-haspopup="menu"
               :aria-expanded="showMaintenanceMenu"
@@ -114,8 +30,19 @@
               v-if="showMaintenanceMenu"
               role="menu"
               data-test="radar-maintenance-menu"
-              class="absolute right-0 z-30 mt-1.5 w-60 rounded-lg border border-border bg-surface p-1.5 text-xs shadow-lg"
+              class="absolute right-0 z-30 mt-1.5 w-60 max-w-[80vw] rounded-lg border border-border bg-surface p-1.5 text-xs shadow-lg"
             >
+              <button
+                type="button"
+                role="menuitem"
+                class="flex w-full rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
+                :disabled="busy"
+                data-test="feed-refresh-btn"
+                title="只读取本地记录，不访问上游网站"
+                @click="showMaintenanceMenu = false; loadAll(true)"
+              >
+                重读本地列表
+              </button>
               <button
                 type="button"
                 role="menuitem"
@@ -156,22 +83,60 @@
               >
                 <span>清理历史旧账与批量核销</span>
                 <span
-                  v-if="summary && (summary.ownedLikelyOwnedConfirmable ?? 0) > 0"
+                  v-if="summary && !sourceMismatch && (summary.ownedLikelyOwnedConfirmable ?? 0) > 0"
                   class="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[0.68rem] font-semibold text-amber-700 dark:text-amber-300"
                 >
                   {{ summary.ownedLikelyOwnedConfirmable }}
                 </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="flex w-full rounded-md px-2.5 py-2 text-left hover:bg-surface-hover"
+                data-test="radar-help-btn"
+                @click="showMaintenanceMenu = false; showHelpModal = true"
+              >
+                追更雷达说明
               </button>
             </div>
           </div>
         </div>
       </div>
 
+      <div
+        v-if="summary && !sourceMismatch && summary.circuitOpenCount > 0"
+        class="text-xs font-semibold text-amber-700 dark:text-amber-300"
+        data-test="circuit-open-pill"
+      >
+        熔断告警：{{ summary.circuitOpenCount }} 位博主已保留旧快照
+      </div>
+      <details v-if="summary && !sourceMismatch" class="text-xs text-muted" data-test="radar-stat-strip">
+        <summary class="cursor-pointer leading-5">
+          待补来源 <strong class="text-foreground" data-test="metric-net-missing">{{ summary.ownedNetMissing }}</strong> 条
+          · {{ summary.ownedCreatorsWithNetMissing }} 位博主
+          <span class="ml-1 text-accent">详情</span>
+        </summary>
+        <div class="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 leading-5">
+          <span>追更 <strong data-test="metric-subscribed">{{ summary.ownedSubscribedCreators }}</strong> 位</span>
+          <span v-if="summary.rosterOnlySubscribedCreators">观察名单 {{ summary.rosterOnlySubscribedCreators }} 位</span>
+          <span>疑似已有 <strong data-test="metric-likely-owned">{{ summary.totalLikelyOwned }}</strong> 条
+            <template v-if="summary.totalLikelyOwnedConfirmable > 0">（可核销 {{ summary.totalLikelyOwnedConfirmable }} 条）</template>
+          </span>
+          <span>上次检查 {{ formatTime(summary.lastSyncedAt) }}</span>
+          <span
+            v-for="(src, index) in headerDomainSources"
+            :key="src.source"
+            class="break-all"
+            :data-test="index === 0 ? 'active-domain-pill' : `active-domain-pill-${src.source}`"
+          >{{ src.source }} · {{ src.activeDomain || '未配置镜像域名' }}</span>
+        </div>
+      </details>
+
       <!-- Dual View Mode Switcher + Peer Multi-Source Filter Bar -->
-      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5">
         <div class="flex flex-wrap items-center gap-2">
           <div
-            class="inline-flex rounded-lg border border-border bg-bg/60 p-0.5 text-xs"
+            class="inline-flex flex-wrap rounded-lg border border-border bg-bg/60 p-0.5 text-xs"
             role="tablist"
             aria-label="追更雷达视图切换"
             data-test="radar-view-mode-switcher"
@@ -185,7 +150,7 @@
               data-test="radar-view-mode-feed"
               @click="setViewMode('feed')"
             >
-              待补新更总览<template v-if="pendingFeed">（{{ pendingFeed.totalEntries }}）</template>
+              待补列表<template v-if="pendingFeed && !pendingFeedStale">（{{ pendingFeed.totalEntries }} 条）</template>
             </button>
             <button
               type="button"
@@ -196,7 +161,7 @@
               data-test="radar-view-mode-creators"
               @click="setViewMode('creators')"
             >
-              按博主浏览（{{ ownedUniqueCreatorCount }}）
+              按博主<template v-if="hasLoadedOnce && !sourceMismatch">（{{ ownedUniqueCreatorCount }} 位）</template>
             </button>
           </div>
 
@@ -216,7 +181,7 @@
               data-test="radar-source-filter-all"
               @click="setSourceFilter('all')"
             >
-              全部站点（{{ visibleSources.length }}）
+              全部站点
             </button>
             <button
               v-for="src in visibleSources"
@@ -241,7 +206,7 @@
           class="rounded-full bg-accent/15 px-2.5 py-0.5 text-xs font-semibold text-accent"
           data-test="radar-cart-pill"
         >
-          购物车已选 {{ cartCreatorCount }} 位博主 · {{ cartItems.length }} 套
+          购物车已选 {{ cartCreatorCount }} 位博主 · {{ cartItems.length }} 条
         </span>
       </div>
 
@@ -313,13 +278,13 @@
         </button>
       </div>
       <div
-        v-if="error || sourceMismatch || sourceLoadFailed"
+        v-if="error || showSourceFailure"
         class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
         role="alert"
         data-test="radar-error"
       >
         <div class="space-y-0.5">
-          <span>{{ error || sourceLoadError || '站点数据尚未加载成功，请重试加载。' }}</span>
+          <span>{{ error || sourceLoadError || '读取本地站点数据失败，请重试。' }}</span>
           <div
             v-if="pendingPeerDuplicateRetry && lastPeerSkipEntries.length > 0"
             class="text-[0.72rem] opacity-90"
@@ -330,12 +295,12 @@
         </div>
         <div class="flex shrink-0 items-center gap-2">
           <button
-            v-if="sourceMismatch || sourceLoadFailed"
+            v-if="showSourceFailure"
             type="button"
             class="btn-ghost shrink-0 border-red-500/40 px-2.5 py-0.5 text-xs font-semibold text-red-800 hover:bg-red-500/15 dark:text-red-200"
             :disabled="loading"
             data-test="radar-error-retry-btn"
-            @click="loadAll()"
+            @click="loadAll(true)"
           >
             重试加载
           </button>
@@ -356,6 +321,8 @@
     <!-- View A (Default): Cross-Creator Pending New Releases Feed + Shared Cart -->
     <RadarPendingFeedView
       v-if="viewMode === 'feed'"
+      :initial-controls="feedControls"
+      @remember-controls="feedControls = $event"
       :feed="pendingFeed"
       :feed-error="pendingFeedError"
       :stale="pendingFeedStale"
@@ -363,7 +330,6 @@
       :busy="viewActionsBlocked"
       :has-configured-domain="hasConfiguredDomain"
       :has-subscriptions="overview.length > 0"
-      :in-flight-count="activeStagingInFlightCount"
       :cart-entry-ids="cartEntryIdSet"
       :cart-items="cartItems"
       :open-staging-batches="openStagingBatches"
@@ -371,7 +337,7 @@
       :any-modal-open="anyModalOpen"
       :ambiguous-skip-targets="lastAmbiguousSkipTargets"
       :unsupported-staging-sources="unsupportedStagingSources"
-      @refresh="loadAll"
+      @refresh="loadAll(true)"
       @open-config="openConfigModal"
       @open-cold-start="openColdStartWizard"
       @inspect-creator="inspectCreatorFromFeed"
@@ -390,7 +356,7 @@
         class="card p-8 text-center text-xs text-muted"
         data-test="creators-loading-state"
       >
-        正在加载追更博主列表...
+        正在读取本地追更博主列表…
       </div>
 
       <div
@@ -405,7 +371,7 @@
           class="btn-primary text-xs"
           :disabled="loading"
           data-test="creators-initial-retry-btn"
-          @click="loadAll()"
+          @click="loadAll(true)"
         >
           重试加载
         </button>
@@ -423,7 +389,7 @@
           class="btn-primary text-xs"
           :disabled="loading"
           data-test="creators-stale-retry-btn"
-          @click="loadAll()"
+          @click="loadAll(true)"
         >
           重试加载当前站点
         </button>
@@ -452,7 +418,7 @@
           v-model:creator-only-liked="creatorOnlyLiked"
           v-model:creator-only-confirmable="creatorOnlyConfirmable"
           v-model:confirming-batch-remove-roster="confirmingBatchRemoveRoster"
-          @refresh="loadAll"
+          @refresh="loadAll(true)"
           @select-creator="(id) => selectCreator(id)"
           @batch-remove-roster="batchRemoveRosterSubscriptions"
           @open-config="openConfigModal"
@@ -580,7 +546,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 
 import { RequestError } from '../api/http';
@@ -620,7 +586,7 @@ import RadarBacklogModal, { type SelectedGlobalManualGroup } from '../components
 import RadarColdStartModal, { type ColdStartBindingSubmission } from '../components/upstream/RadarColdStartModal.vue';
 import RadarCreatorDetailPanel from '../components/upstream/RadarCreatorDetailPanel.vue';
 import RadarCreatorSidebar, { type CreatorGroupMode, type CreatorSortMode } from '../components/upstream/RadarCreatorSidebar.vue';
-import RadarPendingFeedView from '../components/upstream/RadarPendingFeedView.vue';
+import RadarPendingFeedView, { type RadarFeedControls } from '../components/upstream/RadarPendingFeedView.vue';
 import RadarSourceConfigModal from '../components/upstream/RadarSourceConfigModal.vue';
 import RadarStagingCartBar from '../components/upstream/RadarStagingCartBar.vue';
 import UpstreamModalShell from '../components/upstream/UpstreamModalShell.vue';
@@ -628,7 +594,8 @@ import { useStagingBatchCopy } from '../composables/useStagingBatchCopy';
 import { useAdmissionRoute } from '../utils/admission-route';
 import {
   getAdmissionPipelineDirtyVersion,
-  notifyAdmissionPipelineUpdated
+  notifyAdmissionPipelineUpdated,
+  UPSTREAM_RADAR_UPDATED_EVENT
 } from '../utils/admission-pipeline-events';
 import {
   findDuplicateLocalWorkIds,
@@ -668,6 +635,9 @@ function emitRadarUpdated(actionableBadgeCount?: number) {
 }
 
 const viewMode = ref<RadarViewMode>(readStoredRadarViewMode());
+const radarRoot = ref<HTMLElement | null>(null);
+const feedControls = ref<RadarFeedControls>();
+let returnToSubscription: number | undefined;
 const selectedSourceFilter = ref<string>('all');
 const loadedSourceFilter = ref<string>('all');
 const loadedPendingFeedSource = ref<string | null>(null);
@@ -763,6 +733,8 @@ const loadedSourceFilterParam = computed<string | undefined>(() =>
 const sourceMismatch = computed(
   () => hasLoadedOnce.value && (selectedSourceFilter.value !== loadedSourceFilter.value || sourceLoadFailed.value)
 );
+// A switch must hide the previous list immediately, even before the new request settles.
+const showSourceFailure = computed(() => sourceLoadFailed.value && !loading.value);
 const pendingFeedStale = computed(
   () =>
     sourceMismatch.value ||
@@ -867,12 +839,6 @@ function hasMultipleSameSourceSubscriptions(creatorId: number, source: string): 
 }
 
 const openStagingBatches = computed(() => stagingBatches.value.filter((b) => isStagingBatchAppendable(b)));
-const activeStagingInFlightCount = computed(() =>
-  stagingBatches.value.reduce((acc, b) => {
-    if (b.status === 'cancelled' || b.status === 'completed') return acc;
-    return acc + b.counts.pending + b.counts.claimed + b.counts.staged + b.counts.downloaded + b.counts.unpacking + b.counts.failed;
-  }, 0)
-);
 const anyModalOpen = computed(
   () => showConfig.value || showColdStart.value || showGlobalBacklog.value || showHelpModal.value
 );
@@ -903,12 +869,13 @@ function clearPendingPeerDuplicateState() {
 }
 
 async function setSourceFilter(nextSource: string) {
-  if (selectedSourceFilter.value === nextSource && !sourceLoadFailed.value && loadedSourceFilter.value === nextSource) {
+  const sameSource = selectedSourceFilter.value === nextSource;
+  if (sameSource && !sourceLoadFailed.value && loadedSourceFilter.value === nextSource) {
     return;
   }
   clearPendingPeerDuplicateState();
   selectedSourceFilter.value = nextSource;
-  await loadAll();
+  await loadAll(sameSource && sourceLoadFailed.value);
 }
 
 function setViewMode(mode: RadarViewMode, options?: { skipAutoSelect?: boolean }) {
@@ -916,6 +883,17 @@ function setViewMode(mode: RadarViewMode, options?: { skipAutoSelect?: boolean }
     clearPendingPeerDuplicateState();
   }
   viewMode.value = mode;
+  if (mode === 'feed' && returnToSubscription !== undefined) {
+    const id = returnToSubscription;
+    returnToSubscription = undefined;
+    void nextTick(() => {
+      const trigger = radarRoot.value?.querySelector<HTMLButtonElement>(
+        `[data-subscription-id="${id}"] [data-test^="feed-inspect-creator-"]`
+      );
+      trigger?.focus({ preventScroll: true });
+      trigger?.scrollIntoView?.({ block: 'center' });
+    });
+  }
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(RADAR_VIEW_MODE_STORAGE_KEY, mode);
@@ -1053,7 +1031,9 @@ function inspectCreatorFromFeed(
     suppressNextGroupAutoSelect = true;
     activeCreatorGroup.value = 'owned';
   }
+  returnToSubscription = subscriptionId;
   setViewMode('creators', { skipAutoSelect: true });
+  void nextTick(() => radarRoot.value?.scrollIntoView?.({ block: 'start' }));
   void selectCreator(creatorId, { source, subscriptionId });
 }
 
@@ -1260,16 +1240,19 @@ async function loadStagingBatchesQuiet() {
 }
 
 async function fetchPendingFeedOutcome(
-  filterSrc: string | undefined
+  filterSrc: string | undefined,
+  refresh: boolean
 ): Promise<{ ok: true; data: UpstreamPendingFeedResult | null } | { ok: false; error: string }> {
   try {
     const res = await fetchUpstreamPendingFeed({
       ...(filterSrc ? { source: filterSrc } : {}),
+      ...(refresh ? { refresh: true } : {}),
       excludeInFlight: true
     });
     if (res && Array.isArray(res.creators)) {
       return { ok: true, data: res };
     }
+    if (refresh) return { ok: false, error: '本地待补列表格式无效，请重试加载。' };
     return { ok: true, data: null };
   } catch (cause) {
     return {
@@ -1279,7 +1262,7 @@ async function fetchPendingFeedOutcome(
   }
 }
 
-async function loadAll() {
+async function loadAll(refresh = false) {
   const seq = ++loadAllSeq;
   // Invalidate any in-flight per-creator reconciliation request so stale failures cannot write back after loadAll starts.
   selectCreatorSeq += 1;
@@ -1296,11 +1279,14 @@ async function loadAll() {
     const filterSrc = activeSourceFilterParam.value;
     const targetFilterKey = filterSrc ?? 'all';
     const [feedOutcome, srcRes, ovRes] = await Promise.all([
-      fetchPendingFeedOutcome(filterSrc),
+      fetchPendingFeedOutcome(filterSrc, refresh),
       fetchUpstreamSources(),
       fetchUpstreamOverview(filterSrc)
     ]);
     if (seq !== loadAllSeq) return;
+    if (refresh && !feedOutcome.ok) throw new Error(feedOutcome.error);
+    // A read updates the badges without marking staging or admission dirty.
+    if (refresh) window.dispatchEvent(new CustomEvent(UPSTREAM_RADAR_UPDATED_EVENT));
     sources.value = srcRes.sources;
     if (
       selectedSourceFilter.value !== 'all' &&

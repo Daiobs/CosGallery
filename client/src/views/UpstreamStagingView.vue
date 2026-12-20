@@ -6,10 +6,10 @@
         <div>
           <h2 class="m-0 text-lg font-semibold">转存与解包</h2>
           <p class="mt-1 mb-0 text-xs text-muted">
-            按批次跟踪网盘转存与客户端下载进度，一键串行安全解包至本地入库等待区，并独立回收原压缩包。
+            转存后用网盘客户端下载原包，扫描并解包到等待区，再确认入库。
           </p>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="ml-auto flex flex-wrap items-center gap-2">
           <button
             type="button"
             class="btn-ghost text-xs"
@@ -19,29 +19,6 @@
           >
             {{ loading ? '刷新中...' : '刷新状态' }}
           </button>
-          <button
-            type="button"
-            class="btn-ghost text-xs"
-            :disabled="working"
-            data-test="open-staging-env-btn"
-            @click="openEnvModal"
-          >
-            设置与密码本（{{ passwords.length }}）
-          </button>
-          <RouterLink
-            :to="{ name: 'settings', hash: '#archive-bridge-token' }"
-            class="btn-ghost text-xs no-underline"
-            data-test="goto-bridge-token-settings-link"
-          >
-            插件密钥设置 ↗
-          </RouterLink>
-          <RouterLink
-            :to="{ name: 'local-admission-workspace', query: { from: 'unpack' } }"
-            class="btn-ghost text-xs no-underline"
-            data-test="goto-local-admission-link"
-          >
-            前往本地入库 ↗
-          </RouterLink>
           <div ref="moreMenuContainerRef" class="relative">
             <button
               type="button"
@@ -51,7 +28,7 @@
               data-test="staging-more-menu-btn"
               @click="showMoreMenu = !showMoreMenu"
             >
-              更多 ▾
+              更多设置 ▾
             </button>
             <div
               v-if="showMoreMenu"
@@ -59,6 +36,26 @@
               data-test="staging-more-menu"
               class="absolute right-0 z-30 mt-1.5 w-52 rounded-lg border border-border bg-surface p-1.5 text-xs shadow-lg"
             >
+              <button
+                v-if="!needsSetup"
+                type="button"
+                role="menuitem"
+                class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover"
+                :disabled="working"
+                data-test="open-staging-env-btn"
+                @click="openEnvModal"
+              >
+                设置与密码本（{{ passwords.length }}）
+              </button>
+              <RouterLink
+                :to="{ name: 'settings', hash: '#archive-bridge-token' }"
+                role="menuitem"
+                class="block rounded-md px-2.5 py-2 no-underline hover:bg-surface-hover"
+                data-test="goto-bridge-token-settings-link"
+                @click="showMoreMenu = false"
+              >
+                插件密钥设置 ↗
+              </RouterLink>
               <button
                 type="button"
                 role="menuitem"
@@ -121,13 +118,13 @@
 
       <!-- First-run Setup Guidance when no password configured yet -->
       <div
-        v-if="initialLoaded && (!settings?.unpackInboxRoot || passwords.length === 0)"
+        v-if="needsSetup"
         class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
         data-test="staging-first-run-hint"
       >
-        <span>首次解包前请确认原始包目录并录入常用解压密码（加密保存，后续自动匹配）。</span>
-        <button type="button" class="btn-ghost px-2 py-0.5 text-xs font-semibold" @click="openEnvModal">
-          立即配置 →
+        <span>{{ settings?.unpackInboxRoot ? '如需解压加密包，可先添加常用密码。' : '首次解包前请先配置原始包目录。' }}</span>
+        <button type="button" class="btn-ghost px-2 py-0.5 text-xs font-semibold" :disabled="working" data-test="open-staging-env-btn" @click="openEnvModal">
+          设置与密码本 →
         </button>
       </div>
 
@@ -206,7 +203,6 @@
         :working="working"
         :scanning="scanning"
         @scan-inbox="handleScanInbox"
-        @unpack-all="() => handleUnpackAllStaging()"
         @unpack-single="handleUnpackSingleStaging"
         @unpack-manual="handleUnpackManual"
         @retry-cleanup="handleRetryCleanup"
@@ -292,7 +288,8 @@ import { pinia } from '../stores/pinia';
 import { useAdmissionRoute } from '../utils/admission-route';
 import {
   getAdmissionPipelineDirtyVersion,
-  notifyAdmissionPipelineUpdated
+  notifyAdmissionPipelineUpdated,
+  sharedAdmissionPipelineState
 } from '../utils/admission-pipeline-events';
 import {
   formatJobFailureReason,
@@ -330,6 +327,7 @@ const deliveries = ref<UpstreamDeliveryCacheView[]>([]);
 const settings = ref<UpstreamUnpackSettingsView | null>(null);
 const validation = ref<UpstreamUnpackValidationView | null>(null);
 const passwords = ref<UpstreamPasswordEntryView[]>([]);
+const needsSetup = computed(() => initialLoaded.value && (!settings.value?.unpackInboxRoot || !passwords.value.length));
 const scanResult = ref<UpstreamUnpackScanResult | null>(null);
 const jobs = ref<UpstreamUnpackJobView[]>([]);
 const registeredSources = ref<string[]>([]);
@@ -494,18 +492,10 @@ const unprocessedStagingItems = computed(() =>
 );
 
 const pendingScanCount = computed(
-  () =>
-    liveStagingItems.value.filter((item) => !item.isProcessed).length +
-    liveManualItems.value.filter((item) => !item.isProcessed).length
+  () => unprocessedStagingItems.value.length + liveManualItems.value.filter(item => !item.isProcessed && !item.isUnpacking).length
 );
 
 const unpackedCount = computed(() => {
-  if (scanResult.value) {
-    return (
-      liveStagingItems.value.filter((item) => item.isProcessed).length +
-      liveManualItems.value.filter((item) => item.isProcessed).length
-    );
-  }
   const latestByKey = new Map<string, UpstreamUnpackJobView>();
   for (const job of jobs.value) {
     const key =
@@ -517,13 +507,16 @@ const unpackedCount = computed(() => {
       latestByKey.set(key, job);
     }
   }
-  let count = 0;
-  for (const job of latestByKey.values()) {
-    if (job.status === 'unpacked' || job.status === 'ingested') {
-      count += 1;
-    }
+  // Scanned receipts can outlive the 200 most recent jobs. Ingested archives are history.
+  const ready = new Set<number>();
+  for (const job of latestByKey.values()) if (job.status === 'unpacked') ready.add(job.id);
+  for (const item of [...liveStagingItems.value, ...liveManualItems.value]) {
+    if (!item.liveJob && item.liveStatus === 'unpacked' && item.existingJobId != null) ready.add(item.existingJobId);
   }
-  return count;
+  // A full history page can omit older waiting jobs. The shared badge may lag newer local receipts.
+  return jobs.value.length >= 200 && sharedAdmissionPipelineState.hasSummary
+    ? Math.max(ready.size, sharedAdmissionPipelineState.unpackedReadyCount)
+    : ready.size;
 });
 
 async function ensureManualCreatorOptionsLoaded() {
@@ -1010,12 +1003,17 @@ async function handleUnpackSingleStaging(item: LiveStagingArchiveItem) {
   }
 }
 
-async function handleUnpackAllStaging(batchId?: string) {
-  const normalizedBatchId = typeof batchId === 'string' && batchId.trim().length > 0 ? batchId.trim() : null;
-  const targets = normalizedBatchId
-    ? unprocessedStagingItems.value.filter((item) => item.batchId === normalizedBatchId)
-    : [...unprocessedStagingItems.value];
-  if (targets.length === 0 || working.value) return;
+async function handleUnpackAllStaging(targets: LiveStagingArchiveItem[]) {
+  if (working.value || !targets.length) return;
+  const counts = new Map<string, number>();
+  for (const item of targets) {
+    if (!item.batchId?.trim() || item.isUnpacking || item.isProcessed) return;
+    counts.set(item.batchId, (counts.get(item.batchId) ?? 0) + 1);
+  }
+  if (counts.size > 1) {
+    const scope = Array.from(counts, ([id, n]) => `${id} · ${n} 个`).join('\n');
+    if (!window.confirm(`确认解包全部 ${counts.size} 批，共 ${targets.length} 个？\n${scope}\n只处理上述批次包，手工放入包需单独确认。`)) return;
+  }
 
   working.value = true;
   error.value = '';
@@ -1028,7 +1026,7 @@ async function handleUnpackAllStaging(batchId?: string) {
 
   batchUnpackProgress.value = {
     active: true,
-    batchId: normalizedBatchId,
+    batchId: targets[0]!.batchId,
     currentIndex: 0,
     total: targets.length,
     currentCreatorName: '',
@@ -1047,7 +1045,7 @@ async function handleUnpackAllStaging(batchId?: string) {
       const item = targets[i]!;
       batchUnpackProgress.value = {
         active: true,
-        batchId: normalizedBatchId ?? item.batchId,
+        batchId: item.batchId,
         currentIndex: i + 1,
         total: targets.length,
         currentCreatorName: item.creatorName,

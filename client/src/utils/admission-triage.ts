@@ -111,6 +111,32 @@ export function nonGalleryAdmissionDirSelection(directories: readonly AdmissionD
   return directories.filter(canSelectNonGalleryDirectory).map((dir) => dir.name);
 }
 
+export function retainMissingDirectories(items: readonly AdmissionDirectory[], selected: readonly string[]): AdmissionDirectory[] {
+  const names = new Set(items.map(item => item.name));
+  return [...items, ...selected.filter(name => !names.has(name)).map(name => ({
+    name, selectable: false, reason: '原目录已不存在，请取消并选择整理后的目录。',
+    matchedCreatorIds: [], matchesSelectedCreator: false
+  }))];
+}
+
+export function admissionDirectoryRange(
+  items: readonly AdmissionDirectory[], selected: readonly string[], filter: AdmissionDirStatusFilter, search: string
+) {
+  const query = search.trim().toLocaleLowerCase();
+  const visible = items.filter(dir => {
+    if (filter === 'attention' && !isAttentionAdmissionDirectory(dir)) return false;
+    if (filter === 'new' && !isUnseenAdmissionDirectory(dir)) return false;
+    if (filter === 'in_gallery_disk' && dir.galleryStatus !== 'in_gallery_disk') return false;
+    if (filter === 'title_match' && dir.galleryStatus !== 'title_exact' && dir.galleryStatus !== 'title_similar') return false;
+    return !query || dir.name.toLocaleLowerCase().includes(query);
+  });
+  const chosen = new Set(selected);
+  const selectable = visible.filter(dir => dir.selectable).map(dir => dir.name);
+  const hidden = items.filter(dir => dir.selectable).length - selectable.length;
+  const hiddenSelected = chosen.size - visible.filter(dir => chosen.has(dir.name)).length;
+  return { visible, selectable, hidden, hiddenSelected };
+}
+
 export function defaultAdmissionDirStatusFilter(
   directories: readonly AdmissionDirectory[],
   preservedSelectedNames?: readonly string[]
@@ -407,6 +433,10 @@ function hasDirectStrongPeerEdge(a: AdmissionItem, b: AdmissionItem): boolean {
   );
 }
 
+export function isUndecidedAdmissionAction(action: AdmissionAction): boolean {
+  return action.action === 'defer' && action.selectionOrigin !== 'manual' && action.selectionOrigin !== 'scope-review';
+}
+
 /**
  * Guarded manual batch op 1: Skip deferred target-path conflict items.
  * Never deletes files; only marks unsubmitted draft choice as `skip`.
@@ -415,8 +445,7 @@ function isSkipTargetConflictEligible(row: TriageRowRef): boolean {
   if (isAdmissionCompletedLater(row.item)) return false;
   if (isReadErrorItem(row.item)) return false;
   if (!isTargetConflictItem(row.item)) return false;
-  const prev = row.getAction();
-  return prev.action === 'defer' && prev.selectionOrigin !== 'manual' && prev.selectionOrigin !== 'scope-review';
+  return isUndecidedAdmissionAction(row.getAction());
 }
 
 export function batchSkipTargetConflicts(rows: readonly TriageRowRef[]): BatchDraftOpResult {
@@ -488,8 +517,7 @@ function isSkipExactMatchEligible(row: TriageRowRef): boolean {
   if (isReadErrorItem(row.item)) return false;
   if (row.item.candidates.length === 0 || row.item.candidatesTruncated) return false;
   if (!row.item.reviewIssues?.includes('title_exact')) return false;
-  const prev = row.getAction();
-  return prev.action === 'defer' && prev.selectionOrigin !== 'manual' && prev.selectionOrigin !== 'scope-review';
+  return isUndecidedAdmissionAction(row.getAction());
 }
 
 export function countSkipExactExistingMatchesEligible(rows: readonly TriageRowRef[]): number {
@@ -530,8 +558,7 @@ export function batchAcceptCleanStructuralItems(rows: readonly TriageRowRef[]): 
 
 function isAcceptCleanStructuralEligible(row: TriageRowRef): boolean {
   if (!isCleanStructuralItem(row.item)) return false;
-  const prev = row.getAction();
-  return prev.action === 'defer' && prev.selectionOrigin !== 'manual' && prev.selectionOrigin !== 'scope-review';
+  return isUndecidedAdmissionAction(row.getAction());
 }
 
 export function countAcceptCleanStructuralEligible(rows: readonly TriageRowRef[]): number {
@@ -818,8 +845,12 @@ export function keepItemAndSkipPeers(target: TriageRowRef, batchRows: readonly T
   }
 
   const prevTarget = target.getAction();
+  if ((!isUndecidedAdmissionAction(prevTarget) && !['new', 'existing'].includes(prevTarget.action)) ||
+      peerRows.some(row => row.getAction().action !== 'skip' && !isUndecidedAdmissionAction(row.getAction()))) {
+    return { changed: 0, snapshots, message: '同组含已决定或待确认范围的目录，请逐项核对。本次未改动草稿。' };
+  }
   const targetCanAutoPromoteToNew =
-    prevTarget.action === 'defer' &&
+    isUndecidedAdmissionAction(prevTarget) &&
     !target.item.scopeReviewRequired &&
     !target.item.currentDisposition &&
     !target.item.peerCandidatesTruncated &&
@@ -850,7 +881,7 @@ export function keepItemAndSkipPeers(target: TriageRowRef, batchRows: readonly T
   let skippedCount = 0;
   for (const peer of peerRows) {
     const prevPeer = peer.getAction();
-    if (prevPeer.action === 'skip' && prevPeer.selectionOrigin === 'manual') continue;
+    if (prevPeer.action === 'skip') continue;
     snapshots.push({
       batchId: peer.batchId,
       key: peer.item.key,
@@ -873,6 +904,16 @@ export function keepItemAndSkipPeers(target: TriageRowRef, batchRows: readonly T
       ? `已保留“${target.item.sourceRelativePath}”为新独立作品，并跳过 ${skippedCount} 个同组相关目录。`
       : `已跳过 ${skippedCount} 个同组相关目录；“${target.item.sourceRelativePath}”保留当前状态供继续核对。`
   };
+}
+
+/** A later manual choice supersedes every older batch edit of that row. */
+export function forgetItemUndo(stack: { snapshots: BatchDraftSnapshot[] }[], batchId: string, key: string): void {
+  for (let i = stack.length - 1; i >= 0; i--) {
+    const entry = stack[i]!;
+    const retained = entry.snapshots.filter(s => s.batchId !== batchId || s.key !== key);
+    if (!retained.length) stack.splice(i, 1);
+    else if (retained.length !== entry.snapshots.length) entry.snapshots = retained;
+  }
 }
 
 export function applyBatchUndo(snapshots: readonly BatchDraftSnapshot[], rows: readonly TriageRowRef[]): number {

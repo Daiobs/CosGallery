@@ -168,6 +168,7 @@ describe('creator admission container', () => {
 
     // 1. Initial 3-badge token transfer state (uses pipeline.unscheduledOwnedNetMissing=3, NOT actionableBadgeCount=7)
     expect(wrapper.get('[data-test="radar-net-missing-badge"]').text()).toBe('3');
+    expect(wrapper.get('[data-test="radar-unscheduled-summary"]').text()).toContain('全站去重后待安排 3 套');
     expect(wrapper.get('[data-test="radar-net-missing-badge"]').attributes('title')).toContain('3 套待安排新图');
     expect(wrapper.get('[data-test="radar-net-missing-badge"]').attributes('title')).toContain('4 套已在转存/解包中');
     expect(wrapper.get('[data-test="radar-net-missing-badge"]').attributes('title')).toContain('总未入库 7 套');
@@ -187,6 +188,7 @@ describe('creator admission container', () => {
     await flushPromises();
     expect(radarApi.fetchUpstreamRadarSummary).toHaveBeenCalledTimes(2);
     expect(wrapper.get('[data-test="radar-net-missing-badge"]').text()).toBe('2');
+    expect(wrapper.get('[data-test="radar-unscheduled-summary"]').text()).toContain('全站去重后待安排 2 套');
     expect(wrapper.find('[data-test="staging-in-flight-badge"]').exists()).toBe(false);
     // Recycle failure alone still shows alert dot on Tab 2!
     expect(wrapper.find('[data-test="staging-alert-dot"]').exists()).toBe(true);
@@ -281,6 +283,7 @@ describe('creator admission container', () => {
     const title = radarBadge.attributes('title') ?? '';
     expect(title).toContain('ecytt');
     expect(title).toContain('synth-beta');
+    expect(title).toMatch(/ecytt \d+ 条.*synth-beta \d+ 条/);
     wrapper.unmount();
   });
 });

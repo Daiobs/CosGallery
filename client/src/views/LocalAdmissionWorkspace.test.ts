@@ -194,6 +194,7 @@ describe('independent multi-creator admission workspace',()=>{
     const {wrapper}=await render('?collection=collection-one',false);
     expect(wrapper.get('.overview').text()).toContain('预览草稿 · 未执行');expect(wrapper.get('.overview').text()).toContain('后续已完成 77 项 · 当前仍需核对 0 项');expect(wrapper.get('[data-test=review-creator]').text()).toContain('0 待处理');
     expect(wrapper.text()).toContain('0 接纳 · 0 跳过 · 0 暂缓');expect(wrapper.get('[data-test=collection-confirm]').attributes('disabled')).toBeDefined();expect(wrapper.find('[data-ad-filename]').exists()).toBe(false);
+    await wrapper.get('[data-test=review-issue-filter]').setValue('read_error');
     await wrapper.get('[data-test=view-later-completed]').trigger('click');expect(wrapper.findAll('.review-row')).toHaveLength(20);await editItem(wrapper,'old-0');expect(wrapper.find('.item-card fieldset').exists()).toBe(false);
     const evidence=wrapper.get('[data-test=completed-later]');expect(evidence.text()).toContain('Work #201 · LocalWork #301');expect(evidence.text()).toContain('后续批次完成时间');expect(evidence.findAll('a').map(link=>link.attributes('href'))).toEqual(['/local-admission?collection=later-collection','/library/17/works/401']);
     await closeReviewDialog(wrapper);await wrapper.get('[data-test=collection-confirm]').trigger('click');expect(api.executeAdmissionCollection).not.toHaveBeenCalled();expect(api.resumeAdmissionCollection).not.toHaveBeenCalled();expect(api.refreshAdmissionCollectionDirectories).not.toHaveBeenCalled();
@@ -1209,6 +1210,11 @@ describe('independent multi-creator admission workspace',()=>{
     expect(api.fetchAdmissionWorkspace).toHaveBeenLastCalledWith(2);
 
     // Edit scope ("1 选择图集") on a draft collection with targetVolumeId=2 restores Vol 2
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValueOnce({
+      ...collection('draft'),
+      totals: { creators: 1, total: 1, selected: 0, completed: 0, skipped: 0, deferred: 1, failedCreators: 0 },
+      batches: [{ ...batch('a', 17), parent: '大目录博主', inputRoot: 'Z:\\WaitingB\\大目录博主' }]
+    });
     const draftRender=await render('?collection=collection-one',false);
     await draftRender.wrapper.get('[data-test=admission-step-select]').trigger('click');await flushPromises();
     expect(api.fetchAdmissionWorkspace).toHaveBeenLastCalledWith(2);
@@ -1308,6 +1314,8 @@ describe('independent multi-creator admission workspace',()=>{
     expect(api.fetchAdmissionDirectories).toHaveBeenCalledExactlyOnceWith(17, '样本甲目录');
     const folderA = wrapper.get('[data-folder="样本甲目录"]');
     expect((folderA.get('input[type=checkbox]').element as HTMLInputElement).checked).toBe(true);
+    expect(folderA.find('[data-test=folder-gallery-summary]').exists()).toBe(false);
+    expect(folderA.get('[data-test=folder-scope-bar]').text()).toContain('标题待核对 1');
     expect(folderA.text()).toContain('1 / 3 个目录已选');
     expect(folderA.get('.directory-grid input:checked').attributes('value')).toBe('003 全新新作');
     // PR-C C2: defaults to 'attention' view hiding 'in_gallery_disk' when both exist
@@ -1329,6 +1337,26 @@ describe('independent multi-creator admission workspace',()=>{
     await folderA.get('[data-test=dir-filter-new]').trigger('click');
     expect(folderA.findAll('.directory-grid label')).toHaveLength(1);
     expect(api.previewAdmissionCollection).not.toHaveBeenCalled();
+  });
+
+  it('does not undo a later manual choice or discard undo for the same item key in another batch',async()=>{
+    const conflict={...item('same','D'),conflicts:['target exists'],reviewIssues:['target_conflict' as const]};
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:[conflict],total:1,page:1,pageSize:100});
+    const {wrapper}=await render('?collection=collection-one',false);
+    await wrapper.get('[data-test=batch-skip-conflicts]').trigger('click');
+    await wrapper.get('[data-test=review-status-all]').trigger('click');
+    const choice=()=>wrapper.get<HTMLSelectElement>('[data-test=admission-item-same] select');
+    await wrapper.get('[data-test=review-creator]').setValue('a');
+    expect(choice().element.value).toBe('skip');
+    await choice().setValue('defer');
+    await wrapper.get('[data-test=undo-batch-op]').trigger('click');
+    expect(wrapper.find('[data-test=batch-skip-conflicts]').exists()).toBe(false);
+    await wrapper.get('[data-test=review-creator]').setValue('b');
+    expect(choice().element.value).toBe('defer');
+    await wrapper.get('[data-test=batch-skip-conflicts]').trigger('click');
+    await wrapper.get('[data-test=review-creator]').setValue('a');
+    expect(choice().element.value).toBe('defer');
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
   });
 
   it('PR-A A3: triage-sorts conflicts to bottom, runs guarded batch draft ops + undo, and jumps to duplicate peer', async () => {
@@ -1575,6 +1603,34 @@ describe('independent multi-creator admission workspace',()=>{
     expect((wrapper.get('[data-test=admission-item-turns-ads-only] select').element as HTMLSelectElement).value).toBe('defer');
   });
 
+  it.each([{waitingRoot:'R:/另一等待区'},{activeVolumeId:2}])('does not restore relative selections after a workspace change %o',async change=>{
+    vi.mocked(api.fetchAdmissionWorkspace).mockResolvedValueOnce(workspace).mockResolvedValueOnce({...workspace,...change});
+    const {wrapper}=await render('',false);
+    const parent=()=>wrapper.get<HTMLInputElement>('[data-folder="甲别名"] .folder-name input');
+    await parent().setValue(true);await flushPromises();
+    await wrapper.get('[data-folder="甲别名"] .directory-grid input').setValue(false);
+    expect(wrapper.text()).toContain('1 / 2 个目录已选');
+    await button(wrapper,'重新读取等待区').trigger('click');await flushPromises();
+    expect(parent().element.checked).toBe(false);
+    expect(wrapper.text()).toContain('等待区或目标卷已变化');
+    expect(api.fetchAdmissionDirectories).toHaveBeenCalledTimes(1);
+    expect(wrapper.get('[data-test=collection-preview]').attributes('disabled')).toBeDefined();
+    expect(api.previewAdmissionCollection).not.toHaveBeenCalled();
+  });
+
+  it.each([{root:'R:/其他等待区'},{parent:'另一父目录'},{creator:{id:88,name:'博主乙'}},{targetVolumeId:2}])('rejects mismatched folder response %o',async change=>{
+    vi.mocked(api.fetchAdmissionWorkspace).mockResolvedValue({...workspace,activeVolumeId:1});
+    vi.mocked(api.fetchAdmissionDirectories).mockResolvedValue({
+      creator:{id:17,name:'博主甲'},root:workspace.waitingRoot,parent:'甲别名',targetVolumeId:1,
+      items:[{name:'第一套',selectable:true,matchedCreatorIds:[],matchesSelectedCreator:false}],...change
+    });
+    const {wrapper}=await render('',false);
+    await wrapper.get('[data-folder="甲别名"] .folder-name input').setValue(true);await flushPromises();
+    expect(wrapper.text()).toContain('与当前等待区或博主不符');
+    expect(wrapper.get('[data-test=collection-preview]').attributes('disabled')).toBeDefined();
+    expect(api.previewAdmissionCollection).not.toHaveBeenCalled();
+  });
+
   it('leaves vanished selections visible to uncheck without counting them as new or selectable', async () => {
     const base = { selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false };
     const existing = { ...base, name: '旧目录', galleryStatus: 'in_gallery_disk' as const };
@@ -1596,6 +1652,40 @@ describe('independent multi-creator admission workspace',()=>{
     await card.get('.directory-grid input:checked').setValue(false);
     expect(card.text()).toContain('0 / 2 个目录已选');
     expect(card.get('[data-test=folder-all-in-gallery-notice]').text()).toContain('可选的 1 个目录');
+  });
+
+  it('shows the sole review candidate only after the parent is selected, without automatic previews', async () => {
+    const base = { selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false };
+    vi.mocked(api.fetchAdmissionWorkspace).mockResolvedValue({ ...workspace, items: [{
+      ...workspace.items[0]!, gallerySummary: { totalSubdirs:77, existingDirCount:76, titleMatchCount:1, likelyNewCount:0 }
+    }] });
+    vi.mocked(api.fetchAdmissionDirectories).mockResolvedValue({
+      creator: { id: 17, name: '博主甲' }, root: workspace.waitingRoot, parent: '甲别名',
+      items: [
+        ...Array.from({ length: 76 }, (_, n) => ({ ...base, name: '已有' + n, galleryStatus: 'in_gallery_disk' as const })),
+        { ...base, name: '先核对', galleryStatus: 'title_exact' }
+      ]
+    });
+    const {wrapper}=await render('',false);
+    expect(wrapper.find('[data-test=select-matched-creators]').exists()).toBe(false);
+    expect(wrapper.find('.creator-filter-pills').exists()).toBe(false);
+    expect(api.fetchAdmissionDirectories).not.toHaveBeenCalled();
+    await wrapper.get('.folder-name input').setValue(true);
+    await flushPromises();
+    expect(api.fetchAdmissionDirectories).toHaveBeenCalledTimes(1);
+    expect(wrapper.get('.scope-details').attributes('open')).toBeDefined();
+    expect(wrapper.findAll('.directory-grid input')).toHaveLength(1);
+    expect(wrapper.find('.directory-grid input:checked').exists()).toBe(false);
+    expect(wrapper.find('[data-test=quick-select-non-gallery]').exists()).toBe(false);
+    expect(wrapper.find('[data-test=select-not-in-gallery]').exists()).toBe(false);
+    expect(wrapper.find('[data-test=select-strict-new]').exists()).toBe(false);
+    expect(wrapper.get('[data-test=folder-select-all]').text()).toContain('含隐藏 76');
+    expect(wrapper.get('[data-test=collection-preview]').attributes('disabled')).toBeDefined();
+    await wrapper.get('.directory-grid input').setValue(true);
+    await wrapper.get('[data-test=dir-filter-all]').trigger('click');
+    expect(wrapper.findAll('.directory-grid input')).toHaveLength(77);
+    expect(wrapper.findAll('.directory-grid input:checked')).toHaveLength(1);
+    expect(api.previewAdmissionCollection).not.toHaveBeenCalled();
   });
 
   it('keeps title matches out of the default preview and preserves a manual choice after refresh', async () => {
@@ -1711,6 +1801,13 @@ describe('independent multi-creator admission workspace',()=>{
     // Expand/collapse summary label switches accurately with open state
     await mixedCard.get('[data-test=folder-scope-summary]').trigger('click');
     expect(mixedCard.get('[data-test=folder-scope-summary]').text()).toBe('收起作品目录列表');
+    expect(mixedCard.find('[data-test=quick-select-all]').exists()).toBe(false);
+    await mixedCard.get('[data-test=dir-filter-in_gallery_disk]').trigger('click');
+    expect(mixedCard.get('[data-test=folder-select-all]').text()).toContain('含隐藏 2');
+    await mixedCard.get('[data-test=folder-select-visible]').trigger('click');
+    expect(mixedCard.text()).toContain('4 / 4 个目录已选');
+    expect(mixedCard.text()).toContain('含隐藏已选 2 个');
+    await mixedCard.get('[data-test=dir-filter-attention]').trigger('click');
     await mixedCard.get('[data-test=folder-scope-summary]').trigger('click');
     expect(mixedCard.get('[data-test=folder-scope-summary]').text()).toBe('展开调整作品目录');
 
@@ -2216,5 +2313,171 @@ describe('independent multi-creator admission workspace',()=>{
     const landing = await render('', false);
     expect(landing.wrapper.text()).toContain('选择这次要入库的图集');
     landing.wrapper.unmount();
+  });
+
+  it('P1-1a: allows editScope on a volume-2 draft after selecting a volume-1 creator on Step 1', async () => {
+    const vols: AdmissionVolumeOption[] = [
+      { id: 1, key: 'primary', displayName: '主卷', online: true, isDefaultIngestTarget: true, canDirectWebIngest: true, localAdmissionReady: true },
+      { id: 2, key: 'vol2', displayName: '副卷二', online: true, isDefaultIngestTarget: false, canDirectWebIngest: true, localAdmissionReady: true }
+    ];
+    const vol1Ws: AdmissionWorkspace = {
+      waitingRoot: 'R:/卷1待入库',
+      galleryRoot: 'R:/卷1图库',
+      archiveInboxRoot: 'R:/压缩包',
+      activeVolumeId: 1,
+      volumes: vols,
+      items: [
+        { name: '甲别名', selectable: true, matches: [{ creatorId: 17, creatorName: '博主甲', matchedName: '甲别名', matchKind: 'alias', owningVolumeId: 1, owningVolumeName: '主卷', owningVolumeCanDirectWebIngest: true }] }
+      ]
+    };
+    const vol2Ws: AdmissionWorkspace = {
+      waitingRoot: 'S:/卷2待入库',
+      galleryRoot: 'S:/卷2图库',
+      archiveInboxRoot: 'S:/压缩包',
+      activeVolumeId: 2,
+      volumes: vols,
+      items: [
+        { name: '博主乙', selectable: true, matches: [{ creatorId: 88, creatorName: '博主乙', matchedName: '博主乙', matchKind: 'canonical', owningVolumeId: 2, owningVolumeName: '副卷二', owningVolumeCanDirectWebIngest: true }] }
+      ]
+    };
+    const vol2Batch: AdmissionBatch & { parent: string } = {
+      ...batch('vol2-b', 88),
+      collectionId: 'vol2-collection',
+      parent: '博主乙',
+      inputRoot: 'S:/卷2待入库/博主乙'
+    };
+    const vol2Draft: AdmissionCollection = {
+      ...collection('draft'),
+      id: 'vol2-collection',
+      totals: { creators: 1, total: 1, selected: 0, completed: 0, skipped: 0, deferred: 1, failedCreators: 0 },
+      batches: [vol2Batch]
+    };
+
+    vi.mocked(api.fetchAdmissionWorkspace).mockImplementation(async (volumeId) => (volumeId === 2 ? vol2Ws : vol1Ws));
+    vi.mocked(api.fetchAdmissionCollections).mockResolvedValue({ items: [vol2Draft], page: 1, pageSize: 20, total: 1 });
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValue(vol2Draft);
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({ items: [item('v2-item')], total: 1, page: 1, pageSize: 100 });
+    vi.mocked(api.fetchAdmissionCollectionScope).mockResolvedValue({
+      scopes: [{ creatorId: 88, parent: '博主乙', directories: ['卷2套图'], acceptExistingVersion: true, targetVolumeId: 2 }]
+    });
+    vi.mocked(api.fetchAdmissionDirectories).mockImplementation(async (creatorId, parent) => {
+      if (creatorId === 88) {
+        return {
+          creator: { id: 88, name: '博主乙' },
+          root: 'S:/卷2待入库',
+          parent: parent ?? '博主乙',
+          targetVolumeId: 2,
+          items: [
+            { name: '卷2套图', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false },
+            { name: '卷2其他', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false }
+          ]
+        };
+      }
+      return {
+        creator: { id: 17, name: '博主甲' },
+        root: 'R:/卷1待入库',
+        parent: parent ?? '甲别名',
+        targetVolumeId: 1,
+        items: [{ name: '卷1套图', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false }]
+      };
+    });
+
+    const { wrapper } = await render('', false);
+    // Select creator on Volume 1 Step 1 first
+    await wrapper.get('[data-folder="甲别名"] .folder-name input').setValue(true);
+    await flushPromises();
+    expect(wrapper.text()).toContain('1 / 1 个目录已选');
+
+    // Open Volume 2 draft from history, then click editScope ("1 选择图集")
+    await wrapper.get('[data-test=admission-history-open]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test=admission-history-dialog] li button').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test=collection-confirm]').exists()).toBe(true);
+
+    await wrapper.get('[data-test=admission-step-select]').trigger('click');
+    await flushPromises();
+
+    expect(api.fetchAdmissionWorkspace).toHaveBeenLastCalledWith(2);
+    expect(wrapper.text()).not.toContain('等待区或目标卷已变化');
+    expect(wrapper.text()).toContain('调整本批导入范围');
+    expect(wrapper.find('[data-folder="甲别名"]').exists()).toBe(false);
+    const vol2Card = wrapper.get('[data-folder="博主乙"]');
+    expect((vol2Card.get('.folder-name input').element as HTMLInputElement).checked).toBe(true);
+    expect(vol2Card.findAll('.directory-grid input').map((el) => (el.element as HTMLInputElement).checked)).toEqual([true, false]);
+  });
+
+  it.each([
+    { label: 'changed root', batchInputRoot: 'R:/旧待入库/甲别名', liveWaitingRoot: 'R:/新待入库' },
+    { label: 'prefix collision', batchInputRoot: 'R:/待入库2/甲别名', liveWaitingRoot: 'R:/待入库' }
+  ])('P1-1b: rejects editScope on direct draft link when waiting root differs ($label) and stays on draft review', async ({ batchInputRoot, liveWaitingRoot }) => {
+    const draftWithOrigin: AdmissionCollection = {
+      ...collection('draft'),
+      totals: { creators: 1, total: 1, selected: 0, completed: 0, skipped: 0, deferred: 1, failedCreators: 0 },
+      batches: [{ ...batch('a', 17), inputRoot: batchInputRoot }]
+    };
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValue(draftWithOrigin);
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({ items: [item('a-first')], total: 1, page: 1, pageSize: 100 });
+    vi.mocked(api.fetchAdmissionCollectionScope).mockResolvedValue({
+      scopes: [{ creatorId: 17, parent: '甲别名', directories: ['第一套'], acceptExistingVersion: true, targetVolumeId: 1 }]
+    });
+    vi.mocked(api.fetchAdmissionWorkspace).mockResolvedValue({
+      ...workspace,
+      activeVolumeId: 1,
+      waitingRoot: liveWaitingRoot
+    });
+
+    const { wrapper } = await render('?collection=collection-one', false);
+    expect(wrapper.find('[data-test=collection-confirm]').exists()).toBe(true);
+
+    await wrapper.get('[data-test=admission-step-select]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('等待区或目标卷已变化');
+    expect(wrapper.text()).toContain('停留在原草稿核对页');
+    expect(api.fetchAdmissionDirectories).not.toHaveBeenCalled();
+    expect(wrapper.text()).not.toContain('调整本批导入范围');
+    expect(wrapper.find('[data-test=collection-confirm]').exists()).toBe(true);
+  });
+
+  it('P2-1: forgets batch undo snapshots for items edited via AdmissionAdsPicker so undo preserves manual ad cancellations', async () => {
+    const structWithAd: AdmissionItem = {
+      ...item('struct-with-ad', 'D'),
+      structureWarnings: ['包含需要确认的子目录边界'],
+      needsBoundaryReview: true,
+      reviewIssues: ['structure'],
+      ads: [{ relativePath: '附件/推广.txt', size: 20 }]
+    };
+    const structNoAd: AdmissionItem = {
+      ...item('struct-no-ad', 'D'),
+      structureWarnings: ['包含需要确认的子目录边界'],
+      needsBoundaryReview: true,
+      reviewIssues: ['structure'],
+      ads: []
+    };
+    const singleCreatorDraft: AdmissionCollection = {
+      ...collection('draft'),
+      totals: { creators: 1, total: 2, selected: 0, completed: 0, skipped: 0, deferred: 2, failedCreators: 0 },
+      batches: [batch('a', 17)]
+    };
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValue(singleCreatorDraft);
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({ items: [structWithAd, structNoAd], total: 2, page: 1, pageSize: 100 });
+
+    const { wrapper } = await render('?collection=collection-one', true);
+    await wrapper.get('[data-test=batch-accept-structure]').trigger('click');
+    expect(wrapper.find('[data-test=undo-batch-op]').exists()).toBe(true);
+    expect((wrapper.get('[data-test=admission-item-struct-with-ad] select').element as HTMLSelectElement).value).toBe('new');
+    expect((wrapper.get('[data-test=admission-item-struct-no-ad] select').element as HTMLSelectElement).value).toBe('new');
+
+    // Manually uncheck 推广.txt via AdmissionAdsPicker dialog
+    const adsDialog = await openAds(wrapper);
+    await adsDialog.get('[data-ad-filename="推广.txt"] input').setValue(false);
+    await closeReviewDialog(wrapper);
+
+    // Undo the batch structure acceptance: struct-no-ad reverts to defer, struct-with-ad keeps 'new' & cancelled ad!
+    await wrapper.get('[data-test=undo-batch-op]').trigger('click');
+    expect((wrapper.get('[data-test=admission-item-struct-no-ad] select').element as HTMLSelectElement).value).toBe('defer');
+    expect((wrapper.get('[data-test=admission-item-struct-with-ad] select').element as HTMLSelectElement).value).toBe('new');
+    expect((wrapper.get('[data-test=admission-item-struct-with-ad] .item-ads input[value="附件/推广.txt"]').element as HTMLInputElement).checked).toBe(false);
   });
 });

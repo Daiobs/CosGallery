@@ -1,6 +1,7 @@
 import { markRaw } from 'vue';
 import { defineStore } from 'pinia';
 import type { CosGalleryCreator, CanonicalWorkSummary } from '../types/api';
+import type { ResourceFilters } from '../api/resource-catalog';
 export interface CreatorReadingState {
   creator: CosGalleryCreator; items: CanonicalWorkSummary[]; total: number; nextPage: number; hasMore: boolean; scrollY: number;
 }
@@ -16,11 +17,15 @@ export const useCreatorReadingStore = defineStore('creator-reading', {
     libraryResetVersion: 0,
     libraryNavigationIntent: null as 'reset' | null,
     lastCaptionUpdate: null as CreatorReadingCaptionUpdate | null,
+    resourcePage: null as null | {
+      creatorId: number | null; permission: string; filters: Required<ResourceFilters>;
+      page: number; scrollY: number; revision: string;
+    },
     pages: {} as Record<string, CreatorReadingState>,
     libraryPages: {} as Record<string, { items: CosGalleryCreator[]; total: number; scrollY: number }>
   }),
   actions: {
-    invalidate() { this.pages = {}; this.libraryPages = {}; this.lastCaptionUpdate = null; this.generation += 1; },
+    invalidate() { this.pages = {}; this.libraryPages = {}; this.resourcePage = null; this.lastCaptionUpdate = null; this.generation += 1; },
     updateImageCaption(id: number, caption: string | null) {
       for (const state of Object.values(this.pages)) {
         if (state.items.some((item) => item.id === id)) {

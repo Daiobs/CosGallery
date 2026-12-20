@@ -26,6 +26,22 @@ describe('radar read order', () => {
     expect(http).toHaveBeenCalledTimes(5);
   });
 
+  it('opts into a forced local read explicitly and lets it warm the selected overview first', async () => {
+    let release!: () => void;
+    http.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ creators: [] }); }));
+    const fresh = fetchUpstreamPendingFeed({ source: 'first', excludeInFlight: true, refresh: true });
+    const overview = fetchUpstreamOverview('first');
+    expect(http.mock.calls).toEqual([['/api/admin/upstream-radar/pending-feed?source=first&excludeInFlight=true&refresh=1']]);
+    release();
+    await Promise.all([fresh, overview]);
+    await fetchUpstreamPendingFeed({ source: 'first' });
+    expect(http.mock.calls.map(([url]) => url)).toEqual([
+      '/api/admin/upstream-radar/pending-feed?source=first&excludeInFlight=true&refresh=1',
+      '/api/admin/upstream-radar/overview?source=first',
+      '/api/admin/upstream-radar/pending-feed?source=first'
+    ]);
+  });
+
   it('keeps failures local to the feed and does not serialize unrelated sources', async () => {
     let fail!: () => void;
     http.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('offline')); }));

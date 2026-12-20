@@ -1,87 +1,72 @@
 <template>
-  <div class="space-y-4" data-test="radar-pending-feed-view">
-    <!-- Top Filter & Quick Select Toolbar -->
-    <div class="card space-y-2.5 p-3.5 sm:p-4" data-test="pending-feed-toolbar">
-      <div class="flex flex-wrap items-center justify-between gap-2.5">
-        <div class="flex flex-wrap items-center gap-2">
-          <input
-            v-model="searchQuery"
-            type="search"
-            placeholder="搜索博主名 / 作品标题 / 编号..."
-            class="w-56 max-w-full rounded-lg border border-border bg-bg px-2.5 py-1.5 text-xs"
-            data-test="feed-search-input"
-          />
-          <label class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-bg/50 px-2.5 py-1 text-xs">
-            <input v-model="onlyNew" type="checkbox" data-test="feed-filter-only-new" />
-            <span>仅真新更</span>
-          </label>
-          <label class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-bg/50 px-2.5 py-1 text-xs">
-            <input v-model="onlyRecent7d" type="checkbox" data-test="feed-filter-recent-7d" />
-            <span>近7天更新</span>
-          </label>
-          <label class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-bg/50 px-2.5 py-1 text-xs">
-            <input v-model="onlyWithVideo" type="checkbox" data-test="feed-filter-with-video" />
-            <span>含视频</span>
-          </label>
-          <label class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-bg/50 px-2.5 py-1 text-xs text-muted">
-            <input v-model="hidePlaceholders" type="checkbox" data-test="feed-filter-hide-placeholders" />
-            <span>
-              隐藏缺档占位<template v-if="totalPlaceholderCount > 0">（{{ totalPlaceholderCount }}）</template>
-            </span>
-          </label>
-          <label
-            v-if="totalPeerInFlightCount > 0"
-            class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-sky-500/35 bg-sky-500/5 px-2.5 py-1 text-xs text-sky-800 dark:text-sky-200"
-          >
-            <input v-model="hidePeerInFlight" type="checkbox" data-test="feed-filter-hide-peer-inflight" />
-            <span>隐藏他站已在途（{{ totalPeerInFlightCount }}）</span>
-          </label>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            class="btn-ghost px-2.5 py-1 text-xs font-medium"
-            :disabled="busy || visibleAutoSelectableItems.length === 0"
-            data-test="feed-select-all-visible-btn"
-            @click="toggleSelectAllVisible"
-          >
-            {{
-              allVisibleAutoSelected
-                ? `取消全选当前展开可见（${visibleAutoSelectableItems.length}）`
-                : `全选当前展开可见（${visibleAutoSelectableItems.length}）`
-            }}
-          </button>
-          <button
-            type="button"
-            class="btn-ghost px-2.5 py-1 text-xs"
-            :disabled="busy || loading"
-            data-test="feed-refresh-btn"
-            @click="$emit('refresh')"
-          >
-            刷新
-          </button>
-        </div>
+  <div class="space-y-3" data-test="radar-pending-feed-view">
+    <div class="card space-y-2 p-3 sm:p-4" data-test="pending-feed-toolbar">
+      <div class="flex flex-wrap items-center gap-2">
+        <input
+          v-model="searchQuery"
+          type="search"
+          aria-label="搜索博主、作品或编号"
+          placeholder="搜索博主、作品或编号"
+          class="min-w-0 flex-1 basis-40 rounded-lg border border-border bg-bg px-2.5 py-1.5 text-xs"
+          data-test="feed-search-input"
+        />
+        <button
+          type="button"
+          class="btn-ghost shrink-0 px-2.5 py-1.5 text-xs"
+          :aria-expanded="filtersOpen"
+          data-test="feed-filter-toggle"
+          @click="filtersOpen = !filtersOpen"
+        >
+          {{ filterCount ? `筛选 ${filterCount}` : '筛选' }}
+          <span aria-hidden="true">{{ filtersOpen ? ' ▴' : ' ▾' }}</span>
+        </button>
       </div>
-
-      <div class="flex flex-wrap items-center justify-between gap-2 text-[0.72rem] text-muted">
-        <span>
-          当前展示 {{ visibleUniqueCreatorCount }} 位博主 · {{ visibleEntryTotal }} 条待补新图
-          <template v-if="totalPlaceholderCount > 0 && !hidePlaceholders">
-            （含 {{ totalPlaceholderCount }} 条上游缺档占位，已灰显且批量勾选自动跳过）
-          </template>
-          <template v-if="!onlyNew && visibleDisplayedHistoricalCount > 0">
-            <span class="text-amber-700 dark:text-amber-300" data-test="feed-includes-historical-hint">
-              · 当前展开含 {{ visibleDisplayedHistoricalCount }} 条历史旧账（勾选「仅真新更」可排除）
-            </span>
-          </template>
-        </span>
-        <span v-if="inFlightBannerCount > 0">
-          另有 {{ inFlightBannerCount }} 条已在转存/解包流程中
-        </span>
+      <div v-show="filtersOpen" class="flex flex-wrap items-center gap-x-3 gap-y-2 py-1 text-xs" data-test="feed-filters">
+        <label class="inline-flex cursor-pointer items-center gap-1.5">
+          <input v-model="onlyNew" type="checkbox" data-test="feed-filter-only-new" />
+          仅真新更
+        </label>
+        <label class="inline-flex cursor-pointer items-center gap-1.5">
+          <input v-model="onlyRecent7d" type="checkbox" data-test="feed-filter-recent-7d" />
+          近 7 天更新
+        </label>
+        <label class="inline-flex cursor-pointer items-center gap-1.5">
+          <input v-model="onlyWithVideo" type="checkbox" data-test="feed-filter-with-video" />
+          含视频
+        </label>
+        <label class="inline-flex cursor-pointer items-center gap-1.5">
+          <input v-model="hidePlaceholders" type="checkbox" data-test="feed-filter-hide-placeholders" />
+          隐藏缺档占位
+        </label>
+        <label v-if="totalPeerInFlightCount > 0 || hidePeerInFlight" class="inline-flex cursor-pointer items-center gap-1.5">
+          <input v-model="hidePeerInFlight" type="checkbox" data-test="feed-filter-hide-peer-inflight" />
+          隐藏他站已在途（{{ totalPeerInFlightCount }}）
+        </label>
       </div>
+      <div v-if="feed && !stale" class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+        <span>筛选结果 {{ visibleUniqueCreatorCount }} 位博主 · {{ visibleEntryTotal }} 条</span>
+        <span v-if="selectionLimitWarning" class="order-last w-full text-amber-700 dark:text-amber-300 lg:order-none lg:ml-auto lg:w-auto" data-test="feed-selection-limit">
+          全选后本批共 {{ selectionLimitWarning.projectedCreatorCount }} 位博主，上限 {{ selectionLimitWarning.limit }} 位。建议缩小范围或分批。
+        </span>
+        <button
+          v-if="visibleEntryTotal"
+          type="button"
+          class="btn-ghost px-2 py-1 text-xs font-medium"
+          :disabled="busy || visibleAutoSelectableItems.length === 0"
+          data-test="feed-select-all-visible-btn"
+          @click="toggleSelectAllVisible"
+        >
+          {{ allVisibleAutoSelected ? '取消展开项' : '全选展开项' }}（{{ visibleAutoSelectableItems.length }}）
+        </button>
+      </div>
+      <div v-if="visiblePlaceholderCount" class="text-xs text-muted">
+        {{ visiblePlaceholderCount }} 条缺档占位，批量勾选自动跳过
+      </div>
+      <div v-if="!onlyNew && visibleDisplayedHistoricalCount > 0" class="text-xs text-amber-700 dark:text-amber-300" data-test="feed-includes-historical-hint">
+        展开项含 {{ visibleDisplayedHistoricalCount }} 条历史旧账，可筛选「仅真新更」
+      </div>
+      <div v-if="!stale && feed?.totalEntries && inFlightBannerCount > 0" class="text-xs text-muted">另有 {{ inFlightBannerCount }} 条已在转存/解包流程中</div>
     </div>
-
     <div
       v-if="feed && feedError"
       class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
@@ -102,7 +87,7 @@
 
     <!-- Loading / Error / Stale / Empty States -->
     <div v-if="loading && (!feed || stale)" class="card p-8 text-center text-xs text-muted" data-test="feed-loading-state">
-      正在加载跨博主待补新更总览...
+      正在读取本地待补列表…
     </div>
 
     <div
@@ -166,14 +151,14 @@
     >
       <template v-if="inFlightBannerCount > 0">
         <p class="m-0 font-medium text-foreground">
-          全部待补新图均已在转存/解包流程中（当前在途 {{ inFlightBannerCount }} 条）。
+          当前范围有 {{ inFlightBannerCount }} 条已在转存/解包流程中，暂无其他待安排条目。
         </p>
         <RouterLink :to="{ name: 'upstream-staging' }" class="btn-primary inline-block text-xs no-underline">
           前往转存与解包 →
         </RouterLink>
       </template>
       <template v-else>
-        <p class="m-0">当前所有追更博主均已齐平，暂无待补新图。</p>
+        <p class="m-0">当前范围暂无可安排的待补条目。</p>
       </template>
     </div>
 
@@ -198,7 +183,7 @@
       <article
         v-for="group in visibleGroups"
         :key="group.subscriptionId"
-        class="card space-y-2.5 p-3.5 sm:p-4"
+        class="card space-y-2.5 p-3 sm:p-4"
         :data-test="
           duplicateFeedCreatorIds.has(group.creatorId)
             ? `feed-creator-card-${group.creatorId}-${group.subscriptionId}`
@@ -209,7 +194,7 @@
       >
         <!-- Creator Card Header -->
         <div class="flex flex-wrap items-start justify-between gap-2 border-b border-border/70 pb-2.5">
-          <div class="min-w-0 flex-1 space-y-1">
+          <div class="min-w-0 flex-1 basis-64 space-y-1 break-words">
             <div class="flex flex-wrap items-center gap-2">
               <h3 class="m-0 text-sm font-semibold">{{ group.creatorName }}</h3>
               <span class="rounded border border-border px-1.5 py-0.5 font-mono text-[0.68rem] text-muted">{{ group.source }}</span>
@@ -225,7 +210,7 @@
                 本地 {{ group.localWorkCount }} 套
               </span>
               <span class="rounded bg-red-500/15 px-1.5 py-0.5 text-[0.7rem] font-semibold text-red-700 dark:text-red-300">
-                待补 {{ group.entries.length }} 套
+                待补 {{ group.entries.length }} 条
               </span>
               <span v-if="group.lastModifiedGmt" class="text-[0.72rem] text-muted">
                 更新于 {{ formatDateShort(group.lastModifiedGmt) }}
@@ -258,7 +243,7 @@
             </div>
           </div>
 
-          <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+          <div class="flex max-w-full flex-wrap items-center gap-1.5">
             <button
               type="button"
               class="btn-ghost px-2 py-1 text-xs"
@@ -271,11 +256,8 @@
               "
               @click="toggleSelectCreator(group)"
             >
-              {{
-                isCreatorAllAutoSelected(group)
-                  ? `取消本博主（${creatorAutoSelectableEntries(group).length}）`
-                  : `全选本博主（${creatorAutoSelectableEntries(group).length}）`
-              }}
+              {{ isCreatorAllAutoSelected(group) ? '取消本组勾选' : '全选本组' }}（{{ creatorAutoSelectableEntries(group).length }}）
+              <span v-if="hasHiddenSelectableEntries(group)">含折叠</span>
             </button>
             <button
               type="button"
@@ -452,7 +434,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue';
+import { computed, onBeforeUnmount, reactive, toRefs } from 'vue';
 import { RouterLink } from 'vue-router';
 import type {
   SkippedAmbiguousStagingTarget,
@@ -463,6 +445,7 @@ import type {
   UpstreamStagingBatchView
 } from '../../api/upstream-radar';
 import {
+  computeProjectedBatchCreatorCount,
   formatDateShort,
   formatUpstreamMediaBadge,
   isEntryUnnumbered,
@@ -477,8 +460,20 @@ import RadarStagingCartBar from './RadarStagingCartBar.vue';
 
 const DEFAULT_VISIBLE_LIMIT = 5;
 
+export interface RadarFeedControls {
+  searchQuery: string;
+  onlyNew: boolean;
+  onlyRecent7d: boolean;
+  onlyWithVideo: boolean;
+  hidePlaceholders: boolean;
+  hidePeerInFlight: boolean;
+  filtersOpen: boolean;
+  expandedSubscriptions: Record<number, boolean>;
+}
+
 const props = withDefaults(
   defineProps<{
+    initialControls?: RadarFeedControls;
     feed: UpstreamPendingFeedResult | null;
     feedError?: string;
     stale?: boolean;
@@ -486,7 +481,6 @@ const props = withDefaults(
     busy: boolean;
     hasConfiguredDomain: boolean;
     hasSubscriptions: boolean;
-    inFlightCount?: number;
     cartEntryIds: ReadonlySet<number>;
     cartItems: readonly RadarCartItem[];
     openStagingBatches: readonly UpstreamStagingBatchView[];
@@ -499,7 +493,6 @@ const props = withDefaults(
   {
     feedError: '',
     stale: false,
-    inFlightCount: 0,
     showCartBar: true,
     ambiguousSkipTargets: () => [],
     unsupportedStagingSources: () => new Set<string>()
@@ -507,6 +500,7 @@ const props = withDefaults(
 );
 
 const emit = defineEmits<{
+  (e: 'remember-controls', controls: RadarFeedControls): void;
   (e: 'refresh'): void;
   (e: 'open-config'): void;
   (e: 'open-cold-start'): void;
@@ -520,13 +514,19 @@ const emit = defineEmits<{
   (e: 'switch-to-new-batch'): void;
 }>();
 
-const searchQuery = ref('');
-const onlyNew = ref(false);
-const onlyRecent7d = ref(false);
-const onlyWithVideo = ref(false);
-const hidePlaceholders = ref(false);
-const hidePeerInFlight = ref(false);
-const expandedSubscriptions = reactive<Record<number, boolean>>({});
+// Keep only the user's controls between views, not the rendered feed or stale API rows.
+const controls = reactive<RadarFeedControls>({
+  searchQuery: '', onlyNew: false, onlyRecent7d: false, onlyWithVideo: false,
+  hidePlaceholders: false, hidePeerInFlight: false, filtersOpen: false,
+  ...props.initialControls,
+  expandedSubscriptions: { ...props.initialControls?.expandedSubscriptions }
+});
+const { searchQuery, onlyNew, onlyRecent7d, onlyWithVideo, hidePlaceholders, hidePeerInFlight, filtersOpen } = toRefs(controls);
+const expandedSubscriptions = controls.expandedSubscriptions;
+const filterCount = computed(() =>
+  [onlyNew.value, onlyRecent7d.value, onlyWithVideo.value, hidePlaceholders.value, hidePeerInFlight.value].filter(Boolean).length
+);
+onBeforeUnmount(() => emit('remember-controls', controls));
 
 function isSourceStagingUnsupported(source: string): boolean {
   return props.unsupportedStagingSources.has(source);
@@ -609,10 +609,9 @@ function toCartItem(group: UpstreamPendingFeedCreatorGroup, entry: UpstreamPendi
   };
 }
 
-const totalPlaceholderCount = computed(() => {
-  if (!props.feed) return 0;
+const visiblePlaceholderCount = computed(() => {
   let count = 0;
-  for (const group of props.feed.creators) {
+  for (const group of visibleGroups.value) {
     for (const entry of group.entries) {
       if (isEntryPlaceholder(entry)) count += 1;
     }
@@ -621,7 +620,7 @@ const totalPlaceholderCount = computed(() => {
 });
 
 const totalPeerInFlightCount = computed(() => {
-  if (!props.feed) return 0;
+  if (!props.feed || props.stale) return 0;
   let count = 0;
   for (const group of props.feed.creators) {
     for (const entry of group.entries) {
@@ -631,12 +630,10 @@ const totalPeerInFlightCount = computed(() => {
   return count;
 });
 
-const inFlightBannerCount = computed(() =>
-  Math.max(props.feed?.inFlightExcludedCount ?? 0, props.inFlightCount ?? 0)
-);
+const inFlightBannerCount = computed(() => props.feed?.inFlightExcludedCount ?? 0);
 
 const visibleGroups = computed<UpstreamPendingFeedCreatorGroup[]>(() => {
-  if (!props.feed) return [];
+  if (!props.feed || props.stale) return [];
   const query = searchQuery.value.trim().toLowerCase();
   const sevenDaysAgoMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
   const result: UpstreamPendingFeedCreatorGroup[] = [];
@@ -694,30 +691,31 @@ function displayedEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendi
   return group.entries.slice(0, DEFAULT_VISIBLE_LIMIT);
 }
 
+function isAutoSelectable(entry: UpstreamPendingFeedEntry): boolean {
+  return (
+    !entry.stagingStatus &&
+    !isEntryUnpackOccupied(entry) &&
+    !isEntryUnnumbered(entry) &&
+    !isEntryPlaceholder(entry) &&
+    !entry.orderCollision &&
+    !entry.hasInFlightPeerStaging
+  );
+}
+
+function hasHiddenSelectableEntries(group: UpstreamPendingFeedCreatorGroup): boolean {
+  if (expandedSubscriptions[group.subscriptionId] || group.entries.length <= DEFAULT_VISIBLE_LIMIT) return false;
+  if (isSourceStagingUnsupported(group.source)) return false;
+  return group.entries.some((entry, index) => index >= DEFAULT_VISIBLE_LIMIT && isAutoSelectable(entry));
+}
+
 function displayedAutoSelectableEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendingFeedEntry[] {
   if (isSourceStagingUnsupported(group.source)) return [];
-  return displayedEntries(group).filter(
-    (entry) =>
-      !entry.stagingStatus &&
-      !isEntryUnpackOccupied(entry) &&
-      !isEntryUnnumbered(entry) &&
-      !isEntryPlaceholder(entry) &&
-      !entry.orderCollision &&
-      !entry.hasInFlightPeerStaging
-  );
+  return displayedEntries(group).filter(isAutoSelectable);
 }
 
 function creatorAutoSelectableEntries(group: UpstreamPendingFeedCreatorGroup): UpstreamPendingFeedEntry[] {
   if (isSourceStagingUnsupported(group.source)) return [];
-  return group.entries.filter(
-    (entry) =>
-      !entry.stagingStatus &&
-      !isEntryUnpackOccupied(entry) &&
-      !isEntryUnnumbered(entry) &&
-      !isEntryPlaceholder(entry) &&
-      !entry.orderCollision &&
-      !entry.hasInFlightPeerStaging
-  );
+  return group.entries.filter(isAutoSelectable);
 }
 
 const visibleAutoSelectableItems = computed<RadarCartItem[]>(() => {
@@ -743,6 +741,13 @@ const visibleDisplayedHistoricalCount = computed(() => {
 const allVisibleAutoSelected = computed(() => {
   const items = visibleAutoSelectableItems.value;
   return items.length > 0 && items.every((item) => props.cartEntryIds.has(item.entryId));
+});
+
+const selectionLimitWarning = computed(() => {
+  if (props.stale || !visibleAutoSelectableItems.value.length || allVisibleAutoSelected.value) return null;
+  const batch = props.openStagingBatches.find(item => item.id === props.targetStagingBatchId);
+  const projected = computeProjectedBatchCreatorCount(batch, [...props.cartItems, ...visibleAutoSelectableItems.value]);
+  return projected.exceedsLimit ? projected : null;
 });
 
 function isCreatorAllAutoSelected(group: UpstreamPendingFeedCreatorGroup): boolean {

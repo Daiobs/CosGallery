@@ -1,4 +1,4 @@
-import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
+import { enableAutoUnmount, flushPromises, mount, RouterLinkStub } from '@vue/test-utils';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { setActivePinia } from 'pinia';
 import { createMemoryHistory, createRouter } from 'vue-router';
@@ -56,7 +56,7 @@ it('refreshes the real roster from changed backend facts while retaining its pag
   vi.mocked(gallery.fetchArchiveCatalogCreator).mockResolvedValue(creator);
   vi.mocked(managed.fetchManagedCreatorEditingState).mockResolvedValue(editingState(creator));
 
-  const wrapper = mount(ArchiveCatalogView, { global: { plugins: [pinia] } });
+  const wrapper = mount(ArchiveCatalogView, { global: { plugins: [pinia], stubs: { RouterLink: RouterLinkStub } } });
   await flushPromises();
   expect(gallery.fetchArchiveCatalog).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ page: 1, limit: 50 }));
   expect(wrapper.get('[aria-label="账本概览"]').text()).toContain('待收录 2');
@@ -66,6 +66,7 @@ it('refreshes the real roster from changed backend facts while retaining its pag
   await roster.findAll('button').find(button => button.text() === '下一页')!.trigger('click');
   await flushPromises();
   expect(roster.get('.creator-card').text()).toContain('尚未入库');
+  expect(roster.get('.creator-card .missing').text()).toContain('待收录 2');
   // Costuan now has a separate route. The roster still supports scoped refresh
   // of changed backend facts without replacing the edit model or running jobs.
   expect(wrapper.find('[data-test="workspace-ingest"]').exists()).toBe(false);
@@ -84,7 +85,8 @@ it('refreshes the real roster from changed backend facts while retaining its pag
   expect(roster.get('.creator-card').text()).toContain('暂无已知待收录');
   expect(roster.text()).not.toContain('已完整关联');
   expect(wrapper.get('[aria-label="账本概览"]').text()).toContain('待收录 0');
-  expect(roster.findAll('.card-metric strong').map(item => item.text())).toEqual(['2', '2', '2', '0']);
+  expect(roster.findAll('.card-metric strong').map(item => item.text())).toEqual(['2', '2', '2']);
+  expect(roster.find('.creator-card .missing').exists()).toBe(false);
   expect(gallery.fetchArchiveCatalog).toHaveBeenCalledWith(expect.objectContaining({ page: 2, preference: 'liked', limit: 50 }));
   const listRequests = vi.mocked(gallery.fetchArchiveCatalog).mock.calls.filter(([params]) => params?.limit === 50);
   expect(listRequests.at(-1)?.[0]).toMatchObject({ page: 2, preference: 'liked' });
@@ -126,7 +128,7 @@ it('uses one paginated read after profile save and only refreshes a retained ros
   expect(wrapper.get('.creator-card').text()).toContain('Beta');
   await wrapper.get('[aria-label="关闭管理面板"]').trigger('click');
   await flushPromises();
-  await wrapper.get('.card-actions button').trigger('click');
+  await wrapper.get('.catalog-entry').trigger('click');
   await flushPromises();
   expect(gallery.fetchArchiveCatalog).toHaveBeenCalledTimes(2);
   vi.mocked(gallery.fetchArchiveCatalog).mockResolvedValue({
