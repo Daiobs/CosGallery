@@ -296,4 +296,82 @@ describe('ArchiveCatalogView', () => {
     expect(rawFetchUrls).toEqual([]);
     expect(rawFetchUrls.some(url => /\/(?:local-ingest|download-tasks|metadata-tasks|creator-sync|source-reuse)\b/.test(url))).toBe(false);
   });
+
+  it('P2-2: avoids polluting rosterScrollY when opening resources directly and guards scrollTo after unmount', async () => {
+    let currentScrollY = 480;
+    const originalScrollY = Object.getOwnPropertyDescriptor(window, 'scrollY');
+    Object.defineProperty(window, 'scrollY', {
+      configurable: true,
+      get: () => currentScrollY
+    });
+    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(((_x: number, y?: number) => {
+      if (typeof y === 'number') currentScrollY = y;
+    }) as typeof window.scrollTo);
+
+    try {
+      const router = createRouter({
+        history: createMemoryHistory(),
+        routes: [{ path: '/archive-catalog', name: 'archive-catalog', component: ArchiveCatalogView }]
+      });
+      await router.push('/archive-catalog?workspace=resources');
+      await router.isReady();
+      const wrapper = mount(ArchiveCatalogView, {
+        global: {
+          plugins: [router],
+          stubs: {
+            ResourceCatalog: {
+              props: ['creatorId', 'globalScope'],
+              template: '<section data-test="resource-stub">res</section>'
+            }
+          }
+        }
+      });
+      await flushPromises();
+
+      // Direct arrival on ?workspace=resources must NOT trigger scrollTo or capture prior route scrollY as rosterScrollY
+      expect(scrollToSpy).not.toHaveBeenCalled();
+
+      // Switching to roster for the first time scrolls cleanly to top (0), NOT 480
+      await wrapper.get('[data-test="workspace-roster"]').trigger('click');
+      await flushPromises();
+      expect(scrollToSpy).toHaveBeenCalledWith(0, 0);
+
+      // Scrolling on roster then leaving and returning restores rosterScrollY (320)
+      scrollToSpy.mockClear();
+      currentScrollY = 320;
+      await wrapper.get('[data-test="workspace-resources"]').trigger('click');
+      await flushPromises();
+      expect(scrollToSpy).toHaveBeenCalledWith(0, 0);
+
+      scrollToSpy.mockClear();
+      await wrapper.get('[data-test="workspace-roster"]').trigger('click');
+      await flushPromises();
+      expect(scrollToSpy).toHaveBeenCalledWith(0, 320);
+      wrapper.unmount();
+
+      // Unmounting while watch(workspace) is suspended at await nextTick() skips deferred window.scrollTo
+      scrollToSpy.mockClear();
+      currentScrollY = 210;
+      const standalone = mount(ArchiveCatalogView, {
+        global: {
+          stubs: {
+            ResourceCatalog: {
+              props: ['creatorId', 'globalScope'],
+              template: '<section data-test="resource-stub">res</section>'
+            }
+          }
+        }
+      });
+      await flushPromises();
+      standalone.get('[data-test="workspace-resources"]').element.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+      standalone.unmount();
+      await flushPromises();
+      expect(scrollToSpy).not.toHaveBeenCalled();
+    } finally {
+      scrollToSpy.mockRestore();
+      if (originalScrollY) Object.defineProperty(window, 'scrollY', originalScrollY);
+      else delete (window as { scrollY?: number }).scrollY;
+    }
+  });
 });

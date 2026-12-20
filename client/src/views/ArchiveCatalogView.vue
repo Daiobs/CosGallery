@@ -20,7 +20,7 @@
   </section>
 </template>
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import ResourceCatalog from '../components/ResourceCatalog.vue';
 import ManagedCreatorRoster from '../components/ManagedCreatorRoster.vue';
@@ -35,11 +35,9 @@ const router = useRouter();
 const workspace = ref<Workspace>('roster');
 const rosterVisited = ref(false);
 let rosterScrollY = 0;
-watch(workspace, async (next, previous) => {
-  if (previous === 'roster') rosterScrollY = window.scrollY;
-  await nextTick();
-  const top = next === 'roster' ? rosterScrollY : 0;
-  if (workspace.value === next && window.scrollY !== top) window.scrollTo(0, top);
+let disposed = false;
+onBeforeUnmount(() => {
+  disposed = true;
 });
 const resourceCreatorId = ref<number | null>(null);
 const resourceGlobalScope = ref(false);
@@ -98,6 +96,14 @@ watch(
   },
   { immediate: true }
 );
+watch(workspace, async (next, previous) => {
+  if (disposed) return;
+  if (previous === 'roster' && rosterVisited.value) rosterScrollY = window.scrollY;
+  await nextTick();
+  if (disposed) return;
+  const top = next === 'roster' ? rosterScrollY : 0;
+  if (workspace.value === next && window.scrollY !== top) window.scrollTo(0, top);
+});
 function selectWorkspace(value:Workspace) {
   if (value===workspace.value) return;
   if (router && route) void router.push({query:{...closedManagementQuery(),workspace:value},hash:route.hash});

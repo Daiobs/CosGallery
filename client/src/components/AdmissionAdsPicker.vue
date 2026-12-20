@@ -192,7 +192,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import * as api from '../api/local-admission';
 import { vAdmissionDialog } from '../utils/admission-dialog';
 import { notifyAdvertisementRulesMutated } from '../utils/advertisement-rules-sync';
-import { admissionAdSummary, mediaSize, selectAdmissionAds, type AdmissionAdSummaryRow, type AdmissionEntry } from '../utils/admission-ui';
+import { admissionAdSummary, isAdmissionCompletedLater, isAdmissionSelected, mediaSize, selectAdmissionAds, type AdmissionAdSummaryRow, type AdmissionEntry } from '../utils/admission-ui';
 import type { SuspectedAdvertisementCandidate } from '../types/local-admission';
 
 const props = defineProps<{
@@ -203,7 +203,7 @@ const props = defineProps<{
   collectionId?: string;
   batchId?: string;
 }>();
-const emit = defineEmits<{ change: []; 'rules-changed': [message: string] }>();
+const emit = defineEmits<{ change: [affected: Array<{ batchId?: string; key: string }>]; 'rules-changed': [message: string] }>();
 
 const rows = computed(() => admissionAdSummary(props.entries));
 const count = computed(() => rows.value.reduce((n, row) => n + row.selected, 0));
@@ -250,8 +250,18 @@ function closeLightbox() {
 
 function choose(selected: boolean, filename?: string) {
   if (props.locked) return;
+  const affected: Array<{ batchId?: string; key: string }> = [];
+  for (const entry of props.entries) {
+    if (isAdmissionCompletedLater(entry.item) || !isAdmissionSelected(entry.action)) continue;
+    const hasTargetAd = entry.item.ads.some(
+      (ad) => !filename || (ad.relativePath.split(/[\\/]/).at(-1) ?? ad.relativePath) === filename
+    );
+    if (hasTargetAd) {
+      affected.push({ batchId: entry.batchId ?? props.batchId, key: entry.item.key });
+    }
+  }
   selectAdmissionAds(props.entries, selected, filename);
-  emit('change');
+  emit('change', affected);
 }
 
 async function loadSuspectedAds() {

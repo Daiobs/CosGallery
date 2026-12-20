@@ -228,4 +228,38 @@ describe('managed roster UI',()=>{
     const w=mountRoster();await flushPromises();await w.get('.roster-filters').findAll('select')[2]!.setValue('inactive');await flushPromises();await w.get('.creator-name').trigger('click');await flushPromises();await button(w,'资料').trigger('click');await flushPromises();await w.get('[data-test=preview-creator-deletion]').trigger('click');await flushPromises();vi.mocked(fetchArchiveCatalog).mockResolvedValue({...payload,items:[],total:0,hasMore:false});await w.get('[data-test=confirm-creator-deletion]').trigger('click');await flushPromises();
     expect(w.find('.creator-panel').exists()).toBe(false);expect(w.findAll('.creator-card')).toHaveLength(0);expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({active:'inactive'}));expect(w.text()).toContain('未删除本地文件');expect(w.emitted('changed')).toHaveLength(1);expect(api.deleteUnusedManagedCreator).toHaveBeenCalledExactlyOnceWith(1,'approved');expect(api.unlinkManagedFolder).not.toHaveBeenCalled();
   });
+
+  it('P3-1/P3-2: omits aria-pressed on dialog trigger and formats four-digit creator counts consistently', async () => {
+    vi.mocked(fetchArchiveCatalog).mockResolvedValue({
+      ...payload,
+      total: 1025,
+      hasMore: true,
+      summary: {
+        ...payload.summary,
+        creators: 1234,
+        activeCreators: 1200,
+        inactiveCreators: 34,
+        creatorsWithLocalWorks: 1050,
+        creatorsWithoutLocalWorks: 184,
+        creatorsWithSources: 1100
+      }
+    });
+    const w = mountRoster();
+    await flushPromises();
+
+    const trigger = w.get('.creator-name');
+    expect(trigger.attributes('aria-haspopup')).toBe('dialog');
+    expect(trigger.attributes('aria-pressed')).toBeUndefined();
+
+    expect(w.get('.roster-heading').text()).toContain('全库 1,234 位');
+    expect(w.get('.roster-heading').text()).toContain('启用 1,200');
+    expect(w.get('.roster-counts').text()).toContain('筛选结果 1,025 位');
+    expect(w.get('.roster-paging').text()).toContain('筛选结果 1,025 位');
+
+    await button(w, '全库概览').trigger('click');
+    const overviewText = w.get('[aria-label="账本概览"]').text();
+    expect(overviewText).toContain('全部 1,234 位博主');
+    expect(overviewText).toContain('1,050 位');
+    expect(overviewText).toContain('1,100 位');
+  });
 });

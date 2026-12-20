@@ -309,7 +309,7 @@
 
     <div v-if="reviewPanel&&collection" class="overlay"><section class="dialog" role="dialog" v-admission-dialog="{ close: closeReviewPanel, locked: busy }" aria-modal="true" :aria-label="reviewPanel==='ads'?'广告附件':reviewPanel==='help'?'核对说明':'批次详情'" :data-test="reviewPanel==='details'?'collection-details-dialog':`review-${reviewPanel}-dialog`">
       <div class="heading"><h2>{{ reviewPanel==='ads'?'广告附件':reviewPanel==='help'?'核对说明':'批次详情' }}</h2><button :disabled="busy" @click="closeReviewPanel">关闭</button></div>
-      <AdmissionAdsPicker v-if="reviewPanel==='ads'" expanded :entries="allEntries" :locked="locked" :recycle-ads="!pending" :collection-id="collection.state==='draft'?collection.id:undefined" @change="invalidateConfirmation" @rules-changed="handleAdRulesChanged" />
+      <AdmissionAdsPicker v-if="reviewPanel==='ads'" expanded :entries="allEntries" :locked="locked" :recycle-ads="!pending" :collection-id="collection.state==='draft'?collection.id:undefined" @change="changeBatchAds" @rules-changed="handleAdRulesChanged" />
       <template v-else-if="reviewPanel==='help'"><h3>文件整理与选择</h3><p>未发现候选且无目录问题的作品已预选，不代表内容已查重；人工暂缓、跳过及广告取消保持。可切到“已选入库”逐项检查。</p><p>在本批已选博主父目录内新增、改名或拆分作品目录后，使用“重新读取并核对”。会盘点并保存新预览；新增范围仍须明确核对。更换博主或父目录时，关闭说明后点击步骤条“1 选择图集”，调整后点击“下一步：检查所选图集”。原草稿和已确认计划保留。</p><p>边界提示不代表文件损坏。确认整组属于一套，可逐项选择整套接纳；确为多套时先在等待区整理。不覆盖已有作品，也不用改名掩盖冲突。</p><p>未提交选择仅保存在当前浏览器标签页；后台确认与执行记录由服务端保存。</p><AdmissionAcquisitionPolicy expanded :retry="!!pending" /></template>
       <template v-else><dl><dt>批次</dt><dd>{{ collection.id }}</dd><dt>更新时间</dt><dd>{{ time(collection.updatedAt) }}</dd><dt>历史状态</dt><dd>{{ stateLabel(collection) }}</dd></dl><p>查看记录不会重新执行入库，原确认计划与历史状态保留。</p><button v-if="collection.state==='draft'" :disabled="busy||itemsLoading||refreshing" @click="refreshCollection()">读取已保存状态</button></template>
     </section></div>
@@ -531,6 +531,12 @@ watch(showConfirm,open=>{if(!open)expandedConfirmation.clear();});
 function closeReviewPanel(){reviewPanel.value=null;}
 function changeReviewItem(row:ReviewRow){
   forgetItemUndo(undoStack.value,row.context.batch.id,row.item.key);
+  invalidateConfirmation();
+}
+function changeBatchAds(affected:Array<{batchId?:string;key:string}>){
+  for(const target of affected){
+    if(target.batchId)forgetItemUndo(undoStack.value,target.batchId,target.key);
+  }
   invalidateConfirmation();
 }
 const recentLoading=ref(false),recentError=ref(''),workspaceReadError=ref('');let recentRequest=0,workspaceRequest=0;
@@ -992,7 +998,7 @@ function schedulePoll(){
 }
 async function openCollection(id:string,previous?:RepreviewEntry[],prefetched?:AdmissionCollection){
   showCompletedResults.value=false;showHistory.value=false;reviewPanel.value=null;showDuplicateBatchConfirm.value=false;pendingFromUnpackSwitch.value=false;undoStack.value=[];focusedItemKey.value='';
-  saveDraft();resetProgress();const current=++generation;busy.value=false;previewing.value=false;stopPoll();collection.value=null;editingScope.value=false;pending.value=null;showConfirm.value=false;showResume.value=false;confirmed.value=false;adsConfirmed.value=false;error.value='';notice.value='';page.value=1;group.value='all';issueFilter.value='all';sortMode.value='triage';reviewFilter.value='pending';reviewSearch.value='';for(const key of Object.keys(contexts))delete contexts[key];
+  saveDraft();resetProgress();const current=++generation;busy.value=false;previewing.value=false;stopPoll();collection.value=null;editingScope.value=false;pending.value=null;showConfirm.value=false;showResume.value=false;confirmed.value=false;adsConfirmed.value=false;error.value='';notice.value='';page.value=1;group.value='all';issueFilter.value='all';sortMode.value='triage';reviewFilter.value='pending';reviewSearch.value='';for(const key of Object.keys(contexts))delete contexts[key];for(const key of Object.keys(choices))delete choices[key];
   try {
     const result=prefetched??await api.fetchAdmissionCollection(id);if(current!==generation||disposed)return;
     collection.value=result;activeBatchId.value='all';
@@ -1065,17 +1071,51 @@ async function refreshCollection(poll=false){
     if(current===generation&&!disposed){refreshing.value=false;schedulePoll();}
   }
 }
-async function restoreScope(scopes:AdmissionPreviewInput[],current:number,expandScopes=false){
-  const targetVolumeId=scopes[0]?.targetVolumeId??selectedVolumeId.value??undefined;
-  const previousChoices=new Map(chosenFolders.value);
-  const previousRoot=workspace.value?.waitingRoot;
-  const previousVolume=workspace.value?.activeVolumeId??selectedVolumeId.value;
-  await loadWorkspace(targetVolumeId);if(current!==generation||disposed||workspaceReadError.value)return;
+type RestoreScopeOrigin=
+  | {mode:'step1'}
+  | {mode:'collection';batches:readonly (AdmissionBatch & {parent:string})[]};
+function normalizeAdmissionPath(raw:string):{value:string;caseInsensitive:boolean}{
+  const trimmed=raw.trim().replace(/\\/g,'/');
+  if(!trimmed)return {value:'',caseInsensitive:false};
+  const isWindowsPath=/^[a-z]:/i.test(trimmed)||trimmed.startsWith('//');
+  const stripped=trimmed==='/'?'/':trimmed.replace(/\/+$/u,'');
+  return {value:isWindowsPath?stripped.toLowerCase():stripped,caseInsensitive:isWindowsPath};
+}
+function matchesBatchWaitingRoot(batchInputRoot:string,batchParent:string,liveWaitingRoot:string):boolean{
+  const live=normalizeAdmissionPath(liveWaitingRoot);
+  const input=normalizeAdmissionPath(batchInputRoot);
+  if(!live.value||!input.value)return false;
+  if(input.value===live.value)return true;
+  const trimmedParent=batchParent.trim().replace(/\\/g,'/').replace(/^\/+|\/+$/gu,'');
+  if(!trimmedParent)return false;
+  const normalizedParent=live.caseInsensitive||input.caseInsensitive?trimmedParent.toLowerCase():trimmedParent;
+  const expectedChild=live.value==='/'?`/${normalizedParent}`:`${live.value}/${normalizedParent}`;
+  return input.value===expectedChild;
+}
+async function restoreScope(scopes:AdmissionPreviewInput[],current:number,expandScopes=false,origin:RestoreScopeOrigin={mode:'step1'}):Promise<boolean>{
+  const scopeVolumeIds=Array.from(new Set(scopes.map(s=>s.targetVolumeId).filter((v):v is number=>v!=null)));
+  if(origin.mode==='collection'&&scopeVolumeIds.length>1){
+    error.value='原草稿包含多个目标卷范围，无法在单卷编辑视图带入，请新建批次分别核对。';
+    return false;
+  }
+  const targetVolumeId=origin.mode==='collection'?scopeVolumeIds[0]:(scopes[0]?.targetVolumeId??selectedVolumeId.value??undefined);
+  const previousChoices=origin.mode==='step1'?new Map(chosenFolders.value):new Map<string,FolderChoice>();
+  const previousRoot=origin.mode==='step1'?workspace.value?.waitingRoot:undefined;
+  const previousVolume=origin.mode==='step1'?(workspace.value?.activeVolumeId??selectedVolumeId.value):undefined;
+  await loadWorkspace(targetVolumeId);if(current!==generation||disposed||workspaceReadError.value)return false;
   const volume=workspace.value?.activeVolumeId??selectedVolumeId.value;
-  if(scopes.length && ((previousChoices.size && (previousRoot!==workspace.value?.waitingRoot || previousVolume!==volume)) ||
+  const liveWaitingRoot=workspace.value?.waitingRoot??'';
+  if(origin.mode==='collection'){
+    const volumeMismatch=scopes.length>0&&targetVolumeId!=null&&targetVolumeId!==volume;
+    const rootMismatch=scopes.length>0&&origin.batches.some(batch=>typeof batch.inputRoot==='string'&&batch.inputRoot.trim().length>0&&!matchesBatchWaitingRoot(batch.inputRoot,batch.parent,liveWaitingRoot));
+    if(volumeMismatch||rootMismatch){
+      error.value='等待区或目标卷已变化，原草稿范围未带入。当前仍停留在原草稿核对页，请新建批次重新选择博主和目录。';
+      return false;
+    }
+  }else if(scopes.length && ((previousChoices.size && (previousRoot!==liveWaitingRoot || previousVolume!==volume)) ||
      (targetVolumeId!=null && targetVolumeId!==volume))){
     error.value='等待区或目标卷已变化，原选择未带入。请重新选择博主和目录。';
-    return;
+    return false;
   }
   await readFolderBatch(scopes,current,async scope=>{
     const entry=collection.value?.batches.find(row=>row.creatorId===scope.creatorId&&row.parent===scope.parent);
@@ -1095,18 +1135,19 @@ async function restoreScope(scopes:AdmissionPreviewInput[],current:number,expand
     if(current!==generation||disposed||choice.error)return;
     if(expandScopes)choice.scopeExpanded=true;
   });
+  return current===generation&&!disposed;
 }
 async function editScope(){
   if(locked.value||collection.value?.state!=='draft')return;
-  saveDraft();const current=generation,id=collection.value.id;busy.value=true;error.value='';
-  try{const result=await api.fetchAdmissionCollectionScope(id);if(current!==generation||disposed)return;await restoreScope(result.scopes,current,true);if(current===generation&&!disposed&&!workspaceReadError.value)editingScope.value=true;}
+  saveDraft();const current=generation,id=collection.value.id,batches=collection.value.batches;busy.value=true;error.value='';
+  try{const result=await api.fetchAdmissionCollectionScope(id);if(current!==generation||disposed)return;const restored=await restoreScope(result.scopes,current,true,{mode:'collection',batches});if(current===generation&&!disposed&&restored)editingScope.value=true;}
   catch(cause){if(current===generation)error.value=cause instanceof Error?cause.message:'原导入范围读取失败';}
   finally{if(current===generation)busy.value=false;}
 }
 function cancelScopeEdit(){if(!busy.value)editingScope.value=false;}
 async function refreshScope(){
   if(busy.value||loading.value||loadingFolderCount.value)return;const current=generation,scopes=chosenScopes();busy.value=true;
-  try{await restoreScope(scopes,current,editingScope.value);}finally{if(current===generation)busy.value=false;}
+  try{await restoreScope(scopes,current,editingScope.value,{mode:'step1'});}finally{if(current===generation)busy.value=false;}
 }
 async function preview(){
   if(busy.value||scopeError.value||!directoryCount.value)return;let current=generation;const prior=editingScope.value&&collection.value?.state==='draft'?{id:collection.value.id,entries:repreviewEntries()}:null;

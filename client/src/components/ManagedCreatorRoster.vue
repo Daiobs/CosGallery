@@ -3,9 +3,9 @@
     <header class="roster-heading">
       <h2>博主库</h2>
       <p v-if="summary" class="roster-total">
-        <span>全库 {{ summary.creators.toLocaleString('zh-CN') }} 位</span>
-        <span>启用 {{ summary.activeCreators }}</span>
-        <span>停用 {{ summary.inactiveCreators }}</span>
+        <span>全库 {{ formatCount(summary.creators) }} 位</span>
+        <span>启用 {{ formatCount(summary.activeCreators) }}</span>
+        <span>停用 {{ formatCount(summary.inactiveCreators) }}</span>
       </p>
       <button v-if="summary" type="button" class="overview-link" aria-haspopup="dialog"
         @click="overviewDialog?.showModal()">全库概览</button>
@@ -20,7 +20,7 @@
             <span class="i-fluent-dismiss-20-regular" aria-hidden="true" />
           </button>
         </header>
-        <p>全部 {{ summary.creators.toLocaleString('zh-CN') }} 位博主 · 不受筛选影响</p>
+        <p>全部 {{ formatCount(summary.creators) }} 位博主 · 不受筛选影响</p>
         <div class="summary-grid">
           <section v-for="group in overviewGroups" :key="group.title">
             <h4>{{ group.title }}</h4>
@@ -48,13 +48,13 @@
     <p v-if="error" role="alert" class="error">{{ error }} <button type="button" @click="load()">重试</button></p>
     <p v-if="notice" role="status">{{ notice }}</p>
     <p v-if="loading || filtering" role="status" class="roster-counts">正在读取博主库…</p>
-    <p v-else-if="payload" role="status" class="roster-counts">筛选结果 {{ payload.total }} 位 · 第 {{ page }} / {{ Math.max(1, Math.ceil(payload.total / payload.limit)) }} 页</p>
+    <p v-else-if="payload" role="status" class="roster-counts">筛选结果 {{ formatCount(payload.total) }} 位 · 第 {{ formatCount(page) }} / {{ formatCount(Math.max(1, Math.ceil(payload.total / payload.limit))) }} 页</p>
     <div ref="listTop" class="creator-cards" aria-label="博主账本列表" :inert="loading || filtering">
       <article v-for="creator in payload?.items" :key="creator.id" class="creator-card">
         <div class="card-identity">
           <div class="card-name">
             <button type="button" class="creator-name" title="管理资料"
-              :aria-label="`管理 ${creator.name}`" :aria-pressed="panelSelection === String(creator.id)"
+              :aria-label="`管理 ${creator.name}`"
               aria-haspopup="dialog" @click="openCreator(creator.id)">
               {{ creator.name }}
             </button>
@@ -81,7 +81,7 @@
     <p v-if="payload && !payload.items.length && !loading && !filtering">没有符合条件的博主。</p>
     <footer class="roster-paging">
       <button :disabled="!payload || page <= 1 || loading" @click="goPage(page - 1)">上一页</button>
-      <span v-if="payload && !loading && !filtering">第 {{ page }} 页 · 筛选结果 {{ payload.total }} 位 · 每页 50 位</span>
+      <span v-if="payload && !loading && !filtering">第 {{ formatCount(page) }} 页 · 筛选结果 {{ formatCount(payload.total) }} 位 · 每页 50 位</span>
       <button :disabled="!payload?.hasMore || loading" @click="goPage(page + 1)">下一页</button>
     </footer>
 
@@ -107,6 +107,7 @@ const advancedOpen=ref(false);
 const advancedCount=computed(()=>[filters.hasLocal, filters.hasSource, filters.state].filter(Boolean).length);
 const summary=computed(()=>payload.value?.summary);
 const overviewDialog = ref<HTMLDialogElement | null>(null);
+const formatCount = (value: number) => value.toLocaleString('zh-CN');
 const overviewGroups = computed(() => {
   const s = summary.value;
   if (!s) return [];
@@ -114,11 +115,11 @@ const overviewGroups = computed(() => {
     { title: '博主偏好', stats: { 喜欢: s.liked, 保留: s.kept, 未设置: s.unsetPreference } },
     { title: '内容分级', stats: { R15: s.r15, R18: s.r18, 待分类: s.unclassified } },
     { title: '本地图库', stats: {
-      有本地作品: s.creatorsWithLocalWorks + ' 位', 无本地作品: s.creatorsWithoutLocalWorks + ' 位',
+      有本地作品: `${formatCount(s.creatorsWithLocalWorks)} 位`, 无本地作品: `${formatCount(s.creatorsWithoutLocalWorks)} 位`,
       未关联目录: s.unlinkedLocalFolders, 本地副本: s.localWorks, 待核查副本: s.unresolvedLocalWorks
     } },
     { title: '来源与对账', stats: {
-      有来源合集: s.creatorsWithSources + ' 位', 来源合集: s.sourceCollections, 平台作品: s.remoteWorks,
+      有来源合集: `${formatCount(s.creatorsWithSources)} 位`, 来源合集: s.sourceCollections, 平台作品: s.remoteWorks,
       已关联作品: s.matchedWorks, 待收录: s.missingWorks
     } }
   ];

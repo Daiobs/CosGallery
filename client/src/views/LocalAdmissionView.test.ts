@@ -1136,4 +1136,56 @@ describe('web local admission without CLI or raw identity inputs',()=>{
       vi.useRealTimers();
     }
   });
+
+  it('P2-1: forgets single-creator undo snapshots and resets confirmChecked when ads are edited via AdmissionAdsPicker', async () => {
+    const structAd: AdmissionItem = {
+      ...item('struct-ad', 'D'),
+      structureWarnings: ['包含需要确认的子目录边界'],
+      needsBoundaryReview: true,
+      reviewIssues: ['structure'],
+      ads: [{ relativePath: '广告.txt', size: 12 }]
+    };
+    const structPlain: AdmissionItem = {
+      ...item('struct-plain', 'D'),
+      structureWarnings: ['包含需要确认的子目录边界'],
+      needsBoundaryReview: true,
+      reviewIssues: ['structure'],
+      ads: []
+    };
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({ items: [structAd, structPlain], total: 2, page: 1, pageSize: 100 });
+
+    const { wrapper } = await render('?batch=batch-synthetic');
+    await wrapper.get('[data-test=single-batch-accept-structure]').trigger('click');
+    expect(wrapper.find('[data-test=single-undo-batch-op]').exists()).toBe(true);
+
+    // Check confirmation checkbox in modal, then return and uncheck ad in AdmissionAdsPicker
+    await button(wrapper, '查看入库确认').trigger('click');
+    const confirmInput = () => wrapper.get('[aria-label="确认本批接纳"] input[type=checkbox]');
+    await confirmInput().setValue(true);
+    expect((confirmInput().element as HTMLInputElement).checked).toBe(true);
+    await button(wrapper, '返回修改').trigger('click');
+
+    await wrapper.get('[data-ad-filename="广告.txt"] input').setValue(false);
+
+    // Re-open confirmation dialog -> confirmChecked must have been reset to false
+    await button(wrapper, '查看入库确认').trigger('click');
+    expect((confirmInput().element as HTMLInputElement).checked).toBe(false);
+    await button(wrapper, '返回修改').trigger('click');
+
+    // Undo batch op -> struct-plain reverts to defer, struct-ad keeps 'new' & manual ad cancellation!
+    await wrapper.get('[data-test=single-undo-batch-op]').trigger('click');
+    expect((wrapper.get('[data-test=admission-item-struct-plain] select').element as HTMLSelectElement).value).toBe('defer');
+    expect((wrapper.get('[data-test=admission-item-struct-ad] select').element as HTMLSelectElement).value).toBe('new');
+    expect((wrapper.get('[data-test=admission-item-struct-ad] .item-ads input[value="广告.txt"]').element as HTMLInputElement).checked).toBe(false);
+
+    // Clearing all ads when only ad-bearing items are in undo stack clears the undo button cleanly
+    wrapper.unmount();
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({ items: [structAd], total: 1, page: 1, pageSize: 100 });
+    const second = await render('?batch=batch-synthetic');
+    await second.wrapper.get('[data-test=single-batch-accept-structure]').trigger('click');
+    expect(second.wrapper.find('[data-test=single-undo-batch-op]').exists()).toBe(true);
+    await second.wrapper.get('[data-test=ads-clear-all]').trigger('click');
+    expect(second.wrapper.find('[data-test=single-undo-batch-op]').exists()).toBe(false);
+    expect((second.wrapper.get('[data-test=admission-item-struct-ad] .item-ads input[value="广告.txt"]').element as HTMLInputElement).checked).toBe(false);
+  });
 });

@@ -89,7 +89,7 @@
           </div>
           <small class="hint">跨页处理本批符合项。共 {{ items.length }} 个目录，含筛选外 {{ items.length-filteredItems.length }} 个。仅更新草稿，可撤销，不删除文件或自动合并作品。</small>
         </div>
-        <AdmissionAdsPicker :entries="entries" :locked="draftLocked" :recycle-ads="recycleAds" :batch-id="batch.state==='draft'?batch.id:undefined" @change="adsChecked=false" @rules-changed="handleAdRulesChanged" />
+        <AdmissionAdsPicker :entries="entries" :locked="draftLocked" :recycle-ads="recycleAds" :batch-id="batch.state==='draft'?batch.id:undefined" @change="changeBatchAds" @rules-changed="handleAdRulesChanged" />
         <p v-if="itemsLoading">正在读取预览摘要…</p>
         <details v-for="item in visibleItems" :key="item.key" class="review-row" :class="{'focused-peer':focusedItemKey===item.key}" :open="needsAttention(item)||focusedItemKey===item.key"><summary><strong>{{ item.sourceRelativePath }}</strong><span>{{ groups[item.group] }} · {{ actionLabels[actionFor(item).action] }}</span></summary><AdmissionItemEditor v-model="actions[item.key]" :item="item" :creator-id="creatorId" :batch-id="batch.id" :peers="entries" :locked="draftLocked" :accept-existing-version="acceptExistingVersion" :recycle-ads="recycleAds" :selected-work="selectedWorks[item.key]" @select-work="selectedWorks[item.key]=$event" @change="changeReviewItem(item)" @keep-skip-peers="handleKeepSkipPeers(item)" @focus-peer="handleFocusPeer($event)" /></details>
         <div class="actions"><button :disabled="page <= 1" @click="page--">上一页目录</button><span>共 {{ filteredItems.length }} 目录 · 第 {{ page }} / {{ Math.max(1, Math.ceil(filteredItems.length / pageSize)) }} 页</span><button :disabled="page * pageSize >= filteredItems.length" @click="page++">下一页目录</button></div>
@@ -374,6 +374,15 @@ function handleFocusPeer(peerKey: string) {
 function changeReviewItem(item: AdmissionItem) {
   if (batch.value) forgetItemUndo(undoStack.value, batch.value.id, item.key);
   confirmChecked.value = adsChecked.value = false;
+}
+function changeBatchAds(affected: Array<{ batchId?: string; key: string }>) {
+  if (batch.value) {
+    for (const target of affected) {
+      forgetItemUndo(undoStack.value, target.batchId ?? batch.value.id, target.key);
+    }
+  }
+  confirmChecked.value = false;
+  adsChecked.value = false;
 }
 function undoLastBatchOp() {
   if (draftLocked.value || !undoStack.value.length) return;
