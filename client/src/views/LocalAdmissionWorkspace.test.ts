@@ -1302,13 +1302,14 @@ describe('independent multi-creator admission workspace',()=>{
     expect(wrapper.find('[data-folder="样本乙全旧目录"]').exists()).toBe(false);
     expect(wrapper.find('[data-folder="未匹配目录"]').exists()).toBe(false);
 
-    // Click incremental "仅选未在图库的新目录": selects creator 17 excluding '001 已在图库'
+    // Incremental selection leaves title matches visible for review.
     await wrapper.get('[data-test=select-new-only-creators]').trigger('click');
     await flushPromises();
     expect(api.fetchAdmissionDirectories).toHaveBeenCalledExactlyOnceWith(17, '样本甲目录');
     const folderA = wrapper.get('[data-folder="样本甲目录"]');
     expect((folderA.get('input[type=checkbox]').element as HTMLInputElement).checked).toBe(true);
-    expect(folderA.text()).toContain('2 / 3 个目录已选');
+    expect(folderA.text()).toContain('1 / 3 个目录已选');
+    expect(folderA.get('.directory-grid input:checked').attributes('value')).toBe('003 全新新作');
     // PR-C C2: defaults to 'attention' view hiding 'in_gallery_disk' when both exist
     expect(folderA.get('[data-test=dir-filter-attention]').attributes('aria-pressed')).toBe('true');
     expect(folderA.find('[data-test=dir-status-in_gallery_disk]').exists()).toBe(false);
@@ -1318,6 +1319,8 @@ describe('independent multi-creator admission workspace',()=>{
     expect(folderA.find('[data-test=dir-status-in_gallery_disk]').text()).toBe('图库已有目录');
     await folderA.get('[data-test=dir-filter-all]').trigger('click');
 
+    await folderA.get('[data-test=select-not-in-gallery]').trigger('click');
+    expect(folderA.text()).toContain('2 / 3 个目录已选');
     // Click strict-new button inside folder -> keeps only '003 全新新作'
     await folderA.get('[data-test=select-strict-new]').trigger('click');
     expect(folderA.text()).toContain('1 / 3 个目录已选');
@@ -1572,7 +1575,58 @@ describe('independent multi-creator admission workspace',()=>{
     expect((wrapper.get('[data-test=admission-item-turns-ads-only] select').element as HTMLSelectElement).value).toBe('defer');
   });
 
-  it('PR-C C1/C2: shows clean loading feedback without 0/0, defaults to non-gallery & attention view, handles all-in-gallery gracefully, and preserves editScope/refreshScope choices', async () => {
+  it('leaves vanished selections visible to uncheck without counting them as new or selectable', async () => {
+    const base = { selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false };
+    const existing = { ...base, name: '旧目录', galleryStatus: 'in_gallery_disk' as const };
+    const result = { creator: { id: 17, name: '博主甲' }, root: workspace.waitingRoot, parent: '甲别名' };
+    vi.mocked(api.fetchAdmissionDirectories)
+      .mockResolvedValueOnce({ ...result, items: [existing, { ...base, name: '已移走', galleryStatus: 'new' }] })
+      .mockResolvedValueOnce({ ...result, items: [existing] });
+    const { wrapper } = await render('', false);
+    await wrapper.get('[data-folder="甲别名"] .folder-name input').setValue(true);
+    await flushPromises();
+    await button(wrapper, '重新读取等待区').trigger('click');
+    await flushPromises();
+    const card = wrapper.get('[data-folder="甲别名"]');
+    expect(card.get('[data-test=folder-scope-bar]').text()).toContain('未见 0');
+    expect(card.get('[data-test=dir-filter-new]').text()).toContain('(0)');
+    expect(card.find('[data-test=quick-select-non-gallery]').exists()).toBe(false);
+    expect(card.text()).toContain('原目录已不存在');
+    expect(wrapper.get('[data-test=collection-preview]').attributes('disabled')).toBeDefined();
+    await card.get('.directory-grid input:checked').setValue(false);
+    expect(card.text()).toContain('0 / 2 个目录已选');
+    expect(card.get('[data-test=folder-all-in-gallery-notice]').text()).toContain('可选的 1 个目录');
+  });
+
+  it('keeps title matches out of the default preview and preserves a manual choice after refresh', async () => {
+    const base = { selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false };
+    vi.mocked(api.fetchAdmissionDirectories).mockResolvedValue({
+      creator: { id: 17, name: '博主甲' }, root: workspace.waitingRoot, parent: '甲别名',
+      items: [
+        ...Array.from({ length: 76 }, (_, n) => ({ ...base, name: '已收录' + n, galleryStatus: 'in_gallery_disk' as const })),
+        { ...base, name: '待核对', galleryStatus: 'title_exact' }
+      ]
+    });
+    const { wrapper } = await render('', false);
+    const folder = () => wrapper.get('[data-folder="甲别名"]');
+    await folder().get('.folder-name input').setValue(true);
+    await flushPromises();
+    expect(folder().text()).toContain('0 / 77 个目录已选');
+    expect(folder().text()).toContain('标题待核对 1');
+    expect(wrapper.get('[data-test=collection-preview]').attributes('disabled')).toBeDefined();
+    await folder().get('[data-test=folder-scope-summary]').trigger('click');
+    expect(folder().findAll('.directory-grid input')).toHaveLength(1);
+    await folder().get('.directory-grid input').setValue(true);
+    await button(wrapper, '重新读取等待区').trigger('click');
+    await flushPromises();
+    expect(folder().text()).toContain('1 / 77 个目录已选');
+    await wrapper.get('[data-test=collection-preview]').trigger('click');
+    expect(api.previewAdmissionCollection).toHaveBeenCalledWith([
+      expect.objectContaining({ creatorId: 17, directories: ['待核对'] })
+    ]);
+  });
+
+  it('PR-C C1/C2: shows clean loading feedback without 0/0, selects unseen items in the attention view, handles all-in-gallery gracefully, and preserves editScope/refreshScope choices', async () => {
     vi.mocked(api.fetchAdmissionWorkspace).mockResolvedValue({
       waitingRoot: 'R:/待入库',
       galleryRoot: 'R:/图库',
@@ -1639,14 +1693,15 @@ describe('independent multi-creator admission workspace',()=>{
     });
     await flushPromises();
 
-    // 2. C2 default selection = non-gallery (2/4: title_exact + new), default filter = 'attention' (2 cards visible, no redundant .dir-hint)
+    // 2. Only the unseen item is selected. Both it and the title match remain visible.
     expect(mixedCard.find('[data-test=folder-dirs-loading]').exists()).toBe(false);
-    expect(mixedCard.get('[data-test=folder-scope-bar]').text()).toContain('2 / 4 个目录已选');
+    expect(mixedCard.get('[data-test=folder-scope-bar]').text()).toContain('1 / 4 个目录已选');
+    expect(mixedCard.get('[data-test=quick-select-non-gallery]').attributes('aria-pressed')).toBe('false');
     expect(mixedCard.get('[data-test=dir-filter-attention]').attributes('aria-pressed')).toBe('true');
     expect(mixedCard.findAll('[data-test=folder-directory-grid] label')).toHaveLength(2);
     expect(mixedCard.find('.dir-hint').exists()).toBe(false);
 
-    // Collapsed summary row quick toggle switches between 全选全部 and 仅选未见/命中 without expanding
+    // Explicitly opt into the full scope or the unseen and title candidates without expanding.
     expect(mixedCard.get('[data-test=folder-scope-summary]').text()).toBe('展开调整作品目录');
     await mixedCard.get('[data-test=quick-select-all]').trigger('click');
     expect(mixedCard.get('[data-test=folder-scope-bar]').text()).toContain('4 / 4 个目录已选');

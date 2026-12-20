@@ -35,16 +35,17 @@
           <span v-if="directories.galleryCounts.titleSimilarCount>0" class="pill-similar">标题相近 {{ directories.galleryCounts.titleSimilarCount }}</span>
         </div>
         <div v-if="isSingleAllInGallery&&selectedNames.length===0" class="all-in-gallery-notice" role="status" data-test="single-all-in-gallery-notice">
-          <span>当前博主等待区的 {{ directories.items.length }} 个目录均已在正式图库存在同名目录，已自动跳过以节省盘点时间。</span>
+          <span>可选的 {{ singleSelectableCount }} 个目录均已在正式图库存在同名目录，默认跳过。</span>
           <button type="button" data-test="single-force-select-all" :disabled="busy" @click="selectAll">全选全部强制检查 ({{ singleSelectableCount }})</button>
         </div>
         <div class="actions">
           <button :disabled="busy" @click="selectAll">全选当前可接纳目录</button>
-          <button v-if="hasSingleInGallery" type="button" data-test="single-select-not-in-gallery" :disabled="busy" @click="selectNotInGallery">仅选不在图库目录</button>
+          <button v-if="hasSingleInGallery && directories.items.some(canSelectNonGalleryDirectory)" type="button" data-test="single-select-not-in-gallery" :disabled="busy" @click="selectNotInGallery">仅选未见和标题候选</button>
           <button v-if="hasSingleGalleryMatches" type="button" data-test="single-select-strict-new" title="跳过正式图库已有目录与标题精确命中项；保留未见与标题相近目录供下一步人工比对，避免漏收新作" :disabled="busy" @click="selectStrictNew">跳过图库已有与精确命中</button>
           <button :disabled="busy" @click="selectedNames = []">取消选择</button>
           <span>已选 {{ selectedNames.length }} / {{ directories.items.length }} 个目录</span>
         </div>
+        <p v-if="countSingleDirStatus('title_match')" class="hint">默认仅勾选未见目录。标题命中或相近的目录请核对后手动勾选。</p>
         <div v-if="hasSingleGalleryStatus||directories.items.length>8" class="actions dir-filter-bar">
           <div v-if="hasSingleGalleryStatus" class="dir-status-pills" role="group" aria-label="按图库状态筛选作品目录">
             <button v-if="hasSingleInGallery" type="button" data-test="single-dir-filter-attention" :aria-pressed="dirStatusFilter==='attention'" @click="dirStatusFilter='attention'">待关注 ({{ countSingleDirStatus('attention') }})</button>
@@ -133,8 +134,11 @@ import {
   countSkipExactExistingMatchesEligible,
   countSkipTargetConflictsEligible,
   defaultAdmissionDirSelection,
+  nonGalleryAdmissionDirSelection,
+  canSelectNonGalleryDirectory,
   defaultAdmissionDirStatusFilter,
   isAttentionAdmissionDirectory,
+  isUnseenAdmissionDirectory,
   keepItemAndSkipPeers,
   matchesIssueFilter,
   planCleanDuplicateClusterResolutions,
@@ -226,7 +230,7 @@ function countSingleDirStatus(key: AdmissionDirStatusFilter) {
   const list = directories.value?.items ?? [];
   if (key === 'all') return list.length;
   if (key === 'attention') return list.filter(isAttentionAdmissionDirectory).length;
-  if (key === 'new') return list.filter(d => d.galleryStatus === 'new' || !d.galleryStatus).length;
+  if (key === 'new') return list.filter(isUnseenAdmissionDirectory).length;
   if (key === 'in_gallery_disk') return list.filter(d => d.galleryStatus === 'in_gallery_disk').length;
   return list.filter(d => d.galleryStatus === 'title_exact' || d.galleryStatus === 'title_similar').length;
 }
@@ -235,7 +239,7 @@ const filteredDirectories = computed(() => {
   const q = dirSearch.value.trim().toLocaleLowerCase();
   return list.filter(dir => {
     if (dirStatusFilter.value === 'attention' && !isAttentionAdmissionDirectory(dir)) return false;
-    if (dirStatusFilter.value === 'new' && dir.galleryStatus && dir.galleryStatus !== 'new') return false;
+    if (dirStatusFilter.value === 'new' && !isUnseenAdmissionDirectory(dir)) return false;
     if (dirStatusFilter.value === 'in_gallery_disk' && dir.galleryStatus !== 'in_gallery_disk') return false;
     if (dirStatusFilter.value === 'title_match' && dir.galleryStatus !== 'title_exact' && dir.galleryStatus !== 'title_similar') return false;
     if (q && !dir.name.toLocaleLowerCase().includes(q)) return false;
@@ -457,7 +461,7 @@ async function loadRecent() { const id=creatorId.value,request=++recentRequest;r
 async function browse(next?: string, options?: { omitVolumeId?: boolean }) { if(busy.value)return; directoryLoading.value=true; directoryError.value=''; error.value=''; dirSearch.value=''; dirStatusFilter.value='all'; const current=generation, request=++directoryRequest; try { const targetVolId = options?.omitVolumeId ? null : (creatorOwningVolumeId.value ?? selectedVolumeId.value); const result=targetVolId != null ? await api.fetchAdmissionDirectories(creatorId.value,next,targetVolId) : await api.fetchAdmissionDirectories(creatorId.value,next); if(current!==generation||request!==directoryRequest||disposed)return; directories.value=result; creatorName.value=result.creator.name; if(result.targetVolumeId != null) selectedVolumeId.value = result.targetVolumeId; if(result.root) waitingRoot.value = result.root; parent.value=next??''; if(next){selectedNames.value=defaultAdmissionDirSelection(result.items);dirStatusFilter.value=defaultAdmissionDirStatusFilter(result.items);}else{selectedNames.value=[];dirStatusFilter.value='all';} } catch(cause) { if(current===generation&&request===directoryRequest){directoryError.value=cause instanceof Error?cause.message:'目录读取失败';error.value=directoryError.value;} } finally { if(current===generation&&request===directoryRequest)directoryLoading.value=false; } }
 async function onTargetVolumeChange() { if(busy.value)return; userSelectedVolume.value=true; ++directoryRequest; directoryLoading.value=false; directories.value=null; directoryError.value=''; error.value=''; parent.value=''; selectedNames.value=[]; dirSearch.value=''; dirStatusFilter.value='all'; waitingRoot.value=effectiveVolume.value&&!effectiveVolume.value.isPrimary?'':(settings.value?.waitingRoot??''); if(effectiveVolume.value&&!(effectiveVolume.value.localAdmissionReady??effectiveVolume.value.canDirectWebIngest))return; await browse(); }
 function selectAll() { selectedNames.value=directories.value?.items.filter(dir=>dir.selectable).map(dir=>dir.name)??[]; }
-function selectNotInGallery() { selectedNames.value=defaultAdmissionDirSelection(directories.value?.items??[]); }
+function selectNotInGallery() { selectedNames.value=nonGalleryAdmissionDirSelection(directories.value?.items??[]); }
 function selectStrictNew() { selectedNames.value=directories.value?.items.filter(dir=>dir.selectable&&dir.galleryStatus!=='in_gallery_disk'&&dir.galleryStatus!=='title_exact').map(dir=>dir.name)??[]; }
 async function saveRoot() {
   const nextRoot=waitingRoot.value.trim();

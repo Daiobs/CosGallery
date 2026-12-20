@@ -94,10 +94,21 @@ export function isAttentionAdmissionDirectory(dir: Pick<AdmissionDirectory, 'gal
   return dir.galleryStatus !== 'in_gallery_disk';
 }
 
+export function isUnseenAdmissionDirectory(dir: AdmissionDirectory): boolean {
+  // Older directory responses omit galleryStatus. Keep their original selection behavior.
+  return dir.selectable && (!dir.galleryStatus || dir.galleryStatus === 'new');
+}
+
 export function defaultAdmissionDirSelection(directories: readonly AdmissionDirectory[]): string[] {
-  return directories
-    .filter((dir) => dir.selectable && isAttentionAdmissionDirectory(dir))
-    .map((dir) => dir.name);
+  return directories.filter(isUnseenAdmissionDirectory).map((dir) => dir.name);
+}
+
+export function canSelectNonGalleryDirectory(dir: AdmissionDirectory): boolean {
+  return dir.selectable && isAttentionAdmissionDirectory(dir);
+}
+
+export function nonGalleryAdmissionDirSelection(directories: readonly AdmissionDirectory[]): string[] {
+  return directories.filter(canSelectNonGalleryDirectory).map((dir) => dir.name);
 }
 
 export function defaultAdmissionDirStatusFilter(

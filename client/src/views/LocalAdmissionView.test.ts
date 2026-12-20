@@ -861,7 +861,7 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     expect(api.executeAdmission).not.toHaveBeenCalled();
   });
 
-  it('PR-C C1/C2: single-creator view defaults to non-gallery & attention view, shows loading state cleanly, and handles all-in-gallery folders', async () => {
+  it('PR-C C1/C2: single-creator view selects only unseen items, shows title matches and handles loading and all-in-gallery folders', async () => {
     const delayedSubdirs = deferred<AdmissionDirectories>();
     vi.mocked(api.fetchAdmissionDirectories).mockImplementation((_id, parent) => {
       if (!parent) {
@@ -898,19 +898,24 @@ describe('web local admission without CLI or raw identity inputs',()=>{
       root: 'R:/等待区',
       parent: '混合目录',
       creator: { id: 17, name: '测试博主' },
-      galleryCounts: { total: 3, selectable: 3, newCount: 1, inGalleryCount: 1, titleExactCount: 1, titleSimilarCount: 0 },
+      galleryCounts: { total: 4, selectable: 4, newCount: 1, inGalleryCount: 1, titleExactCount: 1, titleSimilarCount: 1 },
       items: [
         { name: '001 图库已有', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'in_gallery_disk', galleryHint: '正式图库已有同名目录' },
         { name: '002 标题命中', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'title_exact', galleryHint: '命中已有作品标题' },
+        { name: '002 标题相近', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'title_similar' },
         { name: '003 全新新作', selectable: true, matchedCreatorIds: [], matchesSelectedCreator: false, galleryStatus: 'new' }
       ]
     });
     await flushPromises();
 
-    // Auto-selected non-gallery (2/3), focused on 'attention' (2 rows), no redundant .dir-hint
-    expect(wrapper.text()).toContain('已选 2 / 3 个目录');
+    expect(wrapper.text()).toContain('已选 1 / 4 个目录');
+    expect(wrapper.get('[data-test=single-directory-list] input:checked').attributes('value')).toBe('003 全新新作');
     expect(wrapper.get('[data-test=single-dir-filter-attention]').attributes('aria-pressed')).toBe('true');
-    expect(wrapper.findAll('[data-test=single-directory-list] label')).toHaveLength(2);
+    expect(wrapper.findAll('[data-test=single-directory-list] label')).toHaveLength(3);
+    await wrapper.get('[data-test=single-select-not-in-gallery]').trigger('click');
+    expect(wrapper.text()).toContain('已选 3 / 4 个目录');
+    await wrapper.get('[data-test=single-select-strict-new]').trigger('click');
+    expect(wrapper.text()).toContain('已选 2 / 4 个目录');
     expect(wrapper.find('.dir-hint').exists()).toBe(false);
 
     // Navigate back and enter 全旧目录 -> friendly notice + 1-click force select all
