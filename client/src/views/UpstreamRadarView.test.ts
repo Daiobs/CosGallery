@@ -339,6 +339,7 @@ describe('UpstreamRadarView', () => {
     expect(apiMocks.fetchUpstreamRadarSummary).not.toHaveBeenCalled();
     expect(wrapper.get('[data-test="active-domain-pill"]').text()).toContain('upstream-wp.example');
     expect(wrapper.get('[data-test="metric-net-missing"]').text()).toContain('2');
+    expect(wrapper.get('[data-test="radar-stat-strip"]').text()).toContain('待补来源 2 条');
     expect(wrapper.get('[data-test="open-upstream-post-link"]').attributes('href')).toBe('https://upstream-wp.example/7001.html');
 
     // Switch to Likely Owned tab -> verify transparent Costuan co-migration notice & execute 1-click confirm
@@ -1724,9 +1725,11 @@ describe('UpstreamRadarView', () => {
       source: 'ecytt'
     });
 
-    // Top button navigates directly to first-class /creator-admission/staging route (no inline drawer)
+    // Keep batch handoff at the point of success, without a duplicate permanent shortcut.
     expect(wrapper.find('[data-test="staging-unpack-drawer"]').exists()).toBe(false);
-    await wrapper.get('[data-test="open-staging-unpack-btn"]').trigger('click');
+    expect(wrapper.find('[data-test="open-staging-unpack-btn"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="notice-copy-batch"]').exists()).toBe(true);
+    await wrapper.get('[data-test="notice-goto-staging-link"]').trigger('click');
     await flushPromises();
     expect(router.currentRoute.value.name).toBe('upstream-staging');
     wrapper.unmount();
@@ -1955,11 +1958,12 @@ describe('UpstreamRadarView', () => {
     expect(wrapper.get('[data-test="feed-expand-creator-11"]').text()).toContain('展开全部（共 8 条）');
 
     // P2-4 WYSIWYG: before expanding creator 11 (first 5 entries include 1 placeholder -> 4 selectable + 1 from creator 12 = 5)
-    expect(wrapper.get('[data-test="feed-select-all-visible-btn"]').text()).toContain('全选当前展开可见（5）');
-    expect(wrapper.get('[data-test="feed-select-creator-11"]').text()).toContain('全选本博主（7）');
+    expect(wrapper.get('[data-test="feed-select-all-visible-btn"]').text()).toContain('全选展开项（5）');
+    expect(wrapper.get('[data-test="feed-select-creator-11"]').text()).toContain('全选本组（7）');
+    expect(wrapper.get('[data-test="feed-select-creator-11"]').text()).toContain('含折叠');
     await wrapper.get('[data-test="feed-select-all-visible-btn"]').trigger('click');
     await flushPromises();
-    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 5 套新图');
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 5 条');
     // Unselect all displayed before expanding
     await wrapper.get('[data-test="feed-select-all-visible-btn"]').trigger('click');
     await flushPromises();
@@ -1979,33 +1983,144 @@ describe('UpstreamRadarView', () => {
 
     // Placeholder entry 9102 shows grey badge and is strictly skipped by Select All Expanded Visible
     expect(wrapper.get('[data-test="entry-placeholder-badge-9102"]').text()).toContain('上游缺档占位');
-    expect(wrapper.get('[data-test="feed-select-all-visible-btn"]').text()).toContain('全选当前展开可见（8）');
+    expect(wrapper.get('[data-test="feed-select-all-visible-btn"]').text()).toContain('全选展开项（8）');
+    expect(wrapper.get('[data-test="feed-select-creator-11"]').text()).not.toContain('含折叠');
     await wrapper.get('[data-test="feed-select-all-visible-btn"]').trigger('click');
     await flushPromises();
 
     // 9 total expanded entries - 1 placeholder = 8 selected across 2 creators!
-    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 8 套新图');
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 8 条');
+    expect(wrapper.get('[data-test="feed-select-creator-11"]').text()).toContain('取消本组勾选（7）');
+    expect(wrapper.get('[data-test="cart-submit-btn"]').text()).toContain('加入转存批次（8 条）');
     expect((wrapper.get('[data-test="feed-entry-check-9102"]').element as HTMLInputElement).checked).toBe(false);
     expect((wrapper.get('[data-test="feed-entry-check-9101"]').element as HTMLInputElement).checked).toBe(true);
 
     // Enabling onlyNew hides historical entries and removes historical hint
+    expect(wrapper.get('[data-test="feed-filter-toggle"]').attributes('aria-expanded')).toBe('false');
+    await wrapper.get('[data-test="feed-filter-toggle"]').trigger('click');
     await wrapper.get('[data-test="feed-filter-only-new"]').setValue(true);
     await flushPromises();
     expect(wrapper.find('[data-test="feed-includes-historical-hint"]').exists()).toBe(false);
     await wrapper.get('[data-test="feed-filter-only-new"]').setValue(false);
     await flushPromises();
 
+    // Placeholder hints follow the filtered groups, not the entire feed.
+    await wrapper.get('[data-test="feed-search-input"]').setValue('SynthUnbaselined');
+    expect(wrapper.get('[data-test="pending-feed-toolbar"]').text()).not.toContain('1 条缺档占位');
+    await wrapper.get('[data-test="feed-search-input"]').setValue('');
+    expect(wrapper.get('[data-test="pending-feed-toolbar"]').text()).toContain('1 条缺档占位');
     // Hide placeholder filter removes placeholder row from feed
     await wrapper.get('[data-test="feed-filter-hide-placeholders"]').setValue(true);
     await flushPromises();
     expect(wrapper.find('[data-test="feed-entry-row-9102"]').exists()).toBe(false);
 
-    // Switching to creators view persists preference in localStorage
-    await wrapper.get('[data-test="radar-view-mode-creators"]').trigger('click');
+    // Inspect a creator and return without losing feed context or retaining the hidden list.
+    // Detail reconciliation legitimately prunes entries no longer pending. Keep this fixture in sync.
+    const detail = await apiMocks.fetchCreatorReconciliation.getMockImplementation()!(11, 'ecytt');
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({
+      ...detail,
+      counts: { ...detail.counts, netMissing: creatorAEntries.length },
+      buckets: { ...detail.buckets, netMissing: creatorAEntries.map(entry => ({ ...detail.buckets.netMissing[0], ...entry })) }
+    });
+    await wrapper.get('[data-test="feed-search-input"]').setValue('SynthAlpha');
+    await wrapper.get('[data-test="feed-filter-toggle"]').trigger('click');
+    expect(wrapper.get('[data-test="feed-filter-toggle"]').text()).toContain('筛选 1');
+    await wrapper.get('[data-test="feed-inspect-creator-11"]').trigger('click');
     await flushPromises();
     expect(localStorage.getItem('cosgallery:radar-view-mode')).toBe('creators');
     expect(wrapper.find('[data-test="radar-pending-feed-view"]').exists()).toBe(false);
+    await wrapper.get('[data-test="radar-view-mode-feed"]').trigger('click');
+    await flushPromises();
+    expect((wrapper.get('[data-test="feed-search-input"]').element as HTMLInputElement).value).toBe('SynthAlpha');
+    expect(wrapper.get('[data-test="feed-filter-toggle"]').attributes('aria-expanded')).toBe('false');
+    expect(wrapper.get('[data-test="feed-filter-toggle"]').text()).toContain('筛选 1');
+    expect(wrapper.findAll('[data-test^="feed-entry-row-"]')).toHaveLength(7);
+    expect(wrapper.find('[data-test="feed-entry-row-9102"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 8 条');
+    expect(apiMocks.fetchUpstreamPendingFeed).toHaveBeenCalledTimes(1);
 
+    wrapper.unmount();
+  });
+
+  it('counts only in-flight exclusions from the selected source and hides old badges on a source error', async () => {
+    localStorage.removeItem('cosgallery:radar-view-mode');
+    const first = (await apiMocks.fetchUpstreamSources.getMockImplementation()!()).sources[0];
+    apiMocks.fetchUpstreamSources.mockResolvedValue({
+      sources: [first, { ...first, source: 'synth-beta', displayName: 'Synth Beta' }]
+    });
+    const row = (await apiMocks.fetchUpstreamOverview.getMockImplementation()!()).items[0];
+    apiMocks.fetchUpstreamOverview.mockImplementation(async (source?: string) => ({
+      items: [{ ...row, source: source ?? first.source, trackingGroup: 'owned', localWorkCount: 5, circuitBreakerTripped: true }]
+    }));
+    const empty = { creators: [], totalCreators: 0, totalEntries: 0, totalNewEntries: 0, totalPlaceholderEntries: 0 };
+    apiMocks.fetchUpstreamPendingFeed.mockImplementation(async ({ source }: { source?: string }) => ({
+      ...empty, inFlightExcludedCount: source === 'synth-beta' ? 0 : 3
+    }));
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
+      batches: [{ id: 'A', status: 'open', counts: { pending: 3, claimed: 0, staged: 0, downloaded: 0, unpacking: 0, failed: 1 } }]
+    });
+    const { wrapper } = await mountRadar();
+    const switchSource = async (source: string) => {
+      await wrapper.get(`[data-test="radar-source-filter-${source}"]`).trigger('click');
+      await flushPromises();
+    };
+    await switchSource('ecytt');
+    expect(wrapper.get('[data-test="feed-all-inflight-empty"]').text()).toContain('3 条');
+    await switchSource('synth-beta');
+    expect(wrapper.find('[data-test="feed-empty-caught-up"]').exists()).toBe(true);
+    expect(wrapper.text()).not.toContain('已在转存/解包流程中');
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValueOnce(empty);
+    await switchSource('ecytt');
+    expect(wrapper.find('[data-test="feed-empty-caught-up"]').exists()).toBe(true);
+    expect(wrapper.text()).not.toContain('已在转存/解包流程中');
+    expect(wrapper.get('[data-test="circuit-open-pill"]').text()).toContain('1 位博主');
+    const menu = wrapper.get('[data-test="radar-maintenance-menu-btn"]');
+    await menu.trigger('click');
+    expect(wrapper.get('[data-test="open-global-backlog-btn"]').text()).toContain('1');
+    await menu.trigger('click');
+    apiMocks.fetchUpstreamOverview.mockRejectedValueOnce(new Error('offline'));
+    await switchSource('synth-beta');
+    expect(wrapper.find('[data-test="feed-stale-source-state"]').exists()).toBe(true);
+    expect(wrapper.find('[data-test="circuit-open-pill"]').exists()).toBe(false);
+    await menu.trigger('click');
+    expect(wrapper.get('[data-test="open-global-backlog-btn"]').text()).not.toContain('1');
+    wrapper.unmount();
+  });
+
+  it('omits the hidden selection hint when only a placeholder is folded and toggles the group without unsubscribing', async () => {
+    localStorage.removeItem('cosgallery:radar-view-mode');
+    const entries = Array.from({ length: 6 }, (_, i) => ({
+      entryId: 1000 + i, sourceOrder: i + 1, cleanTitle: '示例', isUpstreamPlaceholder: i === 5
+    }));
+    const group = { subscriptionId: 1, creatorId: 11, creatorName: 'Synth', source: 'ecytt', localWorkCount: 1, entries };
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({ creators: [group], totalCreators: 1, totalEntries: 6 });
+    const { wrapper } = await mountRadar();
+    const button = wrapper.get('[data-test="feed-select-creator-11"]');
+    expect(button.text()).toBe('全选本组（5）');
+    await button.trigger('click');
+    expect(button.text()).toBe('取消本组勾选（5）');
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 1 位博主 · 5 条');
+    await button.trigger('click');
+    expect(wrapper.find('[data-test="radar-cart-bar"]').exists()).toBe(false);
+    expect(apiMocks.deleteUpstreamSubscription).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it('previews the creator cap for expanded matches before selection without truncating the cart', async () => {
+    localStorage.removeItem('cosgallery:radar-view-mode');
+    const creators = Array.from({ length: 51 }, (_, i) => ({
+      subscriptionId: i + 1, creatorId: i + 1, creatorName: `Synth-${i + 1}`, source: 'ecytt', localWorkCount: 1,
+      entries: [{ entryId: 1000 + i, sourceOrder: 1, cleanTitle: '样例新作', declaredImages: 10 }]
+    }));
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({ creators, totalCreators: 51, totalEntries: 51 });
+    const { wrapper } = await mountRadar();
+    expect(wrapper.get('[data-test="feed-selection-limit"]').text()).toContain('51 位博主');
+    expect(wrapper.get('[data-test="feed-selection-limit"]').text()).toContain('上限 50 位');
+    expect(wrapper.find('[data-test="radar-cart-bar"]').exists()).toBe(false);
+    await wrapper.get('[data-test="feed-select-all-visible-btn"]').trigger('click');
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 51 位博主');
+    expect(wrapper.get('[data-test="cart-creator-limit-warning"]').text()).toContain('51 位博主');
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).not.toHaveBeenCalled();
     wrapper.unmount();
   });
 
@@ -2236,9 +2351,10 @@ describe('UpstreamRadarView', () => {
     // 1. Check creator 11 entry 9301 in feed view
     await wrapper.get('[data-test="feed-entry-check-9301"]').setValue(true);
     await flushPromises();
-    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 1 位博主 · 1 套新图');
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 1 位博主 · 1 条');
 
     // 2. Modal avoidance: opening Help modal hides sticky cart bar; closing restores it
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
     await wrapper.get('[data-test="radar-help-btn"]').trigger('click');
     await flushPromises();
     expect(wrapper.find('[data-test="radar-cart-bar"]').exists()).toBe(false);
@@ -2258,7 +2374,7 @@ describe('UpstreamRadarView', () => {
     // and clears creator 12's cart entries on success while preserving creator 11's cart entry (9301)
     await wrapper.get('[data-test="staging-check-9401"]').setValue(true);
     await flushPromises();
-    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 2 套新图');
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 2 条');
     await wrapper.get('[data-test="enqueue-creator-staging-btn"]').trigger('click');
     await flushPromises();
     expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenCalledWith({
@@ -2266,7 +2382,7 @@ describe('UpstreamRadarView', () => {
       source: 'ecytt'
     });
     expect((wrapper.get('[data-test="staging-check-9401"]').element as HTMLInputElement).checked).toBe(false);
-    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 1 位博主 · 1 套新图');
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 1 位博主 · 1 条');
     // Re-queue mock rejection for step 5 cart failure test
     apiMocks.createOrAppendUpstreamStagingBatch.mockRejectedValueOnce(new Error('服务暂时繁忙'));
 
@@ -2276,7 +2392,7 @@ describe('UpstreamRadarView', () => {
     // 9401 is checked, placeholder 9402 is NOT auto-checked; shared cart now holds BOTH creators (9301 + 9401)!
     expect((wrapper.get('[data-test="staging-check-9401"]').element as HTMLInputElement).checked).toBe(true);
     expect((wrapper.get('[data-test="staging-check-9402"]').element as HTMLInputElement).checked).toBe(false);
-    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 2 套新图');
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 2 条');
 
     // 4. 50-creator batch pre-check: selecting the 49-creator batch shows red alert & disables submit
     await wrapper.get('[data-test="cart-target-batch-select"]').setValue('2026-12-11-nearly-full');
@@ -2294,7 +2410,7 @@ describe('UpstreamRadarView', () => {
     await wrapper.get('[data-test="cart-submit-btn"]').trigger('click');
     await flushPromises();
     expect(wrapper.get('[data-test="radar-error"]').text()).toContain('服务暂时繁忙');
-    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 2 套新图');
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 2 位博主 · 2 条');
 
     await wrapper.get('[data-test="cart-submit-btn"]').trigger('click');
     await flushPromises();
@@ -2749,7 +2865,7 @@ describe('UpstreamRadarView', () => {
     // 1. Check owned creator 11's entry 9701
     await wrapper.get('[data-test="staging-check-9701"]').setValue(true);
     await flushPromises();
-    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('1 位博主 · 1 套');
+    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('1 位博主 · 1 条');
 
     // 2. Switch to roster_only group and check entries from TWO roster_only creators (21 -> 9801, 22 -> 9802)
     await wrapper.get('[data-test="group-tab-roster"]').trigger('click');
@@ -2760,7 +2876,7 @@ describe('UpstreamRadarView', () => {
     await flushPromises();
     await wrapper.get('[data-test="staging-check-9802"]').setValue(true);
     await flushPromises();
-    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('3 位博主 · 3 套');
+    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('3 位博主 · 3 条');
 
     // 3. While STILL in creators mode (reconciliation.value holds 9701), execute global HWM backlog ignore!
     // Even if subsequent creator reconciliation is still pending/stale, owned 9701 MUST be pruned immediately by fresh pendingFeed
@@ -2815,14 +2931,17 @@ describe('UpstreamRadarView', () => {
     await flushPromises();
 
     // Owned 9701 was pruned immediately; BOTH roster_only entries (9801, 9802) survived!
-    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('2 位博主 · 2 套');
+    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('2 位博主 · 2 条');
 
     // Cross-view refresh in feed mode ALSO keeps both roster_only entries intact
     await wrapper.get('[data-test="radar-view-mode-feed"]').trigger('click');
     await flushPromises();
+    expect(wrapper.find('[data-test="feed-refresh-btn"]').exists()).toBe(false);
+    await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
     await wrapper.get('[data-test="feed-refresh-btn"]').trigger('click');
     await flushPromises();
-    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('2 位博主 · 2 套');
+    expect(apiMocks.triggerUpstreamSync).not.toHaveBeenCalled();
+    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('2 位博主 · 2 条');
 
     // 4. Switch back to creators mode -> roster 21 refreshes with 9801 gone -> ONLY 9801 is pruned, roster 22's 9802 remains!
     roster21EntryStillMissing = false;
@@ -2832,7 +2951,7 @@ describe('UpstreamRadarView', () => {
     await flushPromises();
     await wrapper.get('[data-test="creator-row-21"]').trigger('click');
     await flushPromises();
-    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('1 位博主 · 1 套');
+    expect(wrapper.get('[data-test="radar-cart-pill"]').text()).toContain('1 位博主 · 1 条');
 
     wrapper.unmount();
   });
@@ -3263,7 +3382,7 @@ describe('UpstreamRadarView', () => {
     const { wrapper } = await mountRadar();
     expect(wrapper.get('[data-test="entry-order-collision-badge-7102"]').text()).toContain('同号冲突');
     expect(wrapper.get('[data-test="entry-order-collision-badge-7103"]').text()).toContain('同号冲突');
-    expect(wrapper.get('[data-test="feed-select-all-visible-btn"]').text()).toContain('全选当前展开可见（1）');
+    expect(wrapper.get('[data-test="feed-select-all-visible-btn"]').text()).toContain('全选展开项（1）');
     await wrapper.get('[data-test="feed-select-all-visible-btn"]').trigger('click');
     await flushPromises();
     expect((wrapper.get('[data-test="feed-entry-check-7101"]').element as HTMLInputElement).checked).toBe(true);

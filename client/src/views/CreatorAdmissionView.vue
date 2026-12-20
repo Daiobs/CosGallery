@@ -2,7 +2,10 @@
   <section class="admission-shell mx-auto w-full max-w-[92rem] px-1 pb-12 sm:px-4 lg:px-6">
     <header class="mb-2 flex flex-wrap items-baseline gap-x-4 gap-y-1">
       <h1 class="m-0 text-2xl font-semibold sm:text-3xl">博主入库</h1>
-      <p class="m-0 text-sm text-muted">追更从雷达开始，已有图集可直接本地入库。</p>
+      <p v-if="module === 'radar' && hasRadarSummary && !badgesFailed" class="m-0 text-sm text-muted" data-test="radar-unscheduled-summary">
+        全站去重后待安排 {{ radarNetMissing }} 套
+      </p>
+      <p v-else class="m-0 text-sm text-muted">追更从雷达开始，已有图集可直接本地入库。</p>
     </header>
     <nav aria-label="入库方式" class="admission-nav mb-4 flex items-center gap-3 border-b border-border sm:gap-6">
       <RouterLink
@@ -88,6 +91,7 @@ const radarLocation = ref('/creator-admission/radar');
 const stagingLocation = ref('/creator-admission/staging');
 const localLocation = ref('/creator-admission/local');
 const radarNetMissing = ref(0);
+const hasRadarSummary = ref(false);
 const radarOwnedTotalMissing = ref(0);
 const radarBySource = ref<UpstreamRadarSourceBreakdown[]>([]);
 const stagingInFlightCount = ref(0);
@@ -106,7 +110,7 @@ const radarBadgeTitle = computed(() => {
   );
   const breakdownSuffix =
     activeBreakdown.length >= 2
-      ? `（分源：${activeBreakdown.map((item) => `${item.source} ${item.unscheduledOwnedNetMissing} 套`).join(' · ')}；跨站同套已去重）`
+      ? `（分源：${activeBreakdown.map((item) => `${item.source} ${item.unscheduledOwnedNetMissing} 条`).join(' · ')}，总套数已跨站去重）`
       : '';
   if (inFlightDelta > 0) {
     return `当前已收录追更博主有 ${radarNetMissing.value} 套待安排新图（另有 ${inFlightDelta} 套已在转存/解包中，总未入库 ${totalMissing} 套；不含未开坑名单与已忽略项）${breakdownSuffix}`;
@@ -134,6 +138,7 @@ async function refreshPipelineBadges() {
     const unpackedReady = summary.pipeline?.unpackedReadyCount ?? 0;
 
     radarNetMissing.value = unscheduled;
+    hasRadarSummary.value = summary.pipeline?.unscheduledOwnedNetMissing !== undefined;
     radarOwnedTotalMissing.value = totalOwned;
     radarBySource.value = Array.isArray(summary.bySource) ? summary.bySource : [];
     stagingInFlightCount.value = inFlight;

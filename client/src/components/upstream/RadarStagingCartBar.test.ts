@@ -55,6 +55,20 @@ function makeBatchWithCreators(creatorCount: number): UpstreamStagingBatchView {
 }
 
 describe('RadarStagingCartBar (Round 3 P2-1 & P2-2)', () => {
+  it('counts source entries separately for a creator linked to two sources', () => {
+    const cartItems = makeCartItems(3);
+    cartItems[0] = { ...cartItems[0]!, source: 'synth-beta' };
+    const wrapper = mount(RadarStagingCartBar, {
+      props: { cartItems, openStagingBatches: [], targetStagingBatchId: '', busy: false, anyModalOpen: false }
+    });
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 1 位博主 · 3 条');
+    const breakdown = wrapper.get('[data-test="cart-source-breakdown"]').text();
+    expect(breakdown).toContain('ecytt 2 条');
+    expect(breakdown).toContain('synth-beta 1 条');
+    expect(wrapper.get('[data-test="cart-submit-btn"]').text()).toContain('加入转存批次（3 条）');
+    wrapper.unmount();
+  });
+
   it('enforces exact 2,000 / 2,001 entry limit boundary with red alert and disabled submit', () => {
     const okWrapper = mount(RadarStagingCartBar, {
       props: {
@@ -80,8 +94,8 @@ describe('RadarStagingCartBar (Round 3 P2-1 & P2-2)', () => {
     });
     const alert = overWrapper.get('[data-test="cart-entry-limit-warning"]');
     expect(alert.attributes('role')).toBe('alert');
-    expect(alert.text()).toContain('2001 套');
-    expect(alert.text()).toContain('2000 套');
+    expect(alert.text()).toContain('2001 条');
+    expect(alert.text()).toContain('2000 条');
     expect((overWrapper.get('[data-test="cart-submit-btn"]').element as HTMLButtonElement).disabled).toBe(true);
     overWrapper.unmount();
   });

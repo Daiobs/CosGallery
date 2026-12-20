@@ -10,7 +10,7 @@
       <div class="min-w-0 flex-1 space-y-1">
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold text-foreground" data-test="cart-summary-text">
-            已选 {{ selectedCreatorCount }} 位博主 · {{ cartItems.length }} 套新图
+            已选 {{ selectedCreatorCount }} 位博主 · {{ cartItems.length }} 条
           </span>
           <span
             v-if="sourceBreakdown.length >= 2"
@@ -22,7 +22,7 @@
               :key="item.source"
               class="rounded border border-border bg-bg/70 px-1.5 py-0.5 font-mono"
             >
-              {{ item.source }} {{ item.count }} 套
+              {{ item.source }} {{ item.count }} 条
             </span>
           </span>
           <select
@@ -52,7 +52,7 @@
           role="alert"
           data-test="cart-entry-limit-warning"
         >
-          超出单次提交条目上限：当前已选 {{ cartItems.length }} 套（上限 {{ MAX_CART_ENTRIES }} 套），请减少勾选或分批提交。
+          超出单次提交条目上限：当前已选 {{ cartItems.length }} 条（上限 {{ MAX_CART_ENTRIES }} 条），请减少勾选或分批提交。
         </p>
         <p
           v-if="unsupportedSourcesInCart.length > 0"
@@ -110,7 +110,7 @@
           data-test="cart-submit-btn"
           @click="$emit('submit')"
         >
-          加入转存批次（{{ cartItems.length }} 套）→
+          加入转存批次（{{ cartItems.length }} 条）→
         </button>
       </div>
     </div>

@@ -496,63 +496,60 @@ describe('gallery statistics placement', () => {
     }
   });
 
-  it('opens each workflow directly, keeping only the active destination marked on both menus', async () => {
+  it('keeps exactly two full-row workflow links, including on nested pages', async () => {
     const { sidebar, router } = await setup();
     useAuthStore().$patch({ capabilities: { canAccessSettings: true } });
     const topNav = mount(TopNav, { global: { plugins: [router] } });
-    const paths = [
-      '/archive-catalog', '/archive-catalog?workspace=resources',
-      '/creator-admission', '/creator-admission/staging', '/creator-admission/local'
-    ];
+    const paths = ['/archive-catalog', '/creator-admission'];
     for (const menu of [sidebar, topNav]) {
       const button = menu.get('button[aria-haspopup="menu"]');
       for (const path of paths) {
         await router.push('/library?creatorId=7&collection=prior&workspace=resources&rosterPage=2#prior');
         await button.trigger('click');
+        expect(menu.findAll('a[href^="/archive-catalog"],a[href^="/creator-admission"]').map(a => a.attributes('href'))).toEqual(paths);
         await menu.get(`a[href="${path}"]`).trigger('click');
         await flushPromises();
         expect(router.currentRoute.value.fullPath).toBe(path === '/creator-admission' ? '/creator-admission/radar' : path);
         expect(button.attributes('aria-expanded')).toBe('false');
+      }
+      for (const route of ['/creator-admission/radar', '/creator-admission/local/17?batch=example', '/creator-admission/staging', '/archive-catalog?workspace=resources']) {
+        await router.push(route);
         await button.trigger('click');
         const current = menu.findAll('a[aria-current="page"][href^="/archive-catalog"],a[aria-current="page"][href^="/creator-admission"]');
-        expect(current.map(link => link.attributes('href'))).toEqual([path]);
+        expect(current).toHaveLength(1);
+        expect(current[0]!.attributes('href')).toMatch(route.startsWith('/archive') ? /^\/archive-catalog/ : /^\/creator-admission$/);
         await button.trigger('click');
       }
-      await router.push('/creator-admission/local/17?batch=example');
-      await button.trigger('click');
-      expect(menu.get('a[href="/creator-admission/local"]').attributes('aria-current')).toBe('page');
     }
   });
 
-  it('keeps the catalog scope, filters, page and hash when switching workspaces from More', async () => {
+  it('retains roster filters, scope and hash and closes management when returning through More', async () => {
     const { sidebar, router } = await setup();
     useAuthStore().$patch({ capabilities: { canAccessSettings: true } });
     const topNav = mount(TopNav, { global: { plugins: [router] } });
     for (const menu of [sidebar, topNav]) {
       for (const scope of [{ creatorId: '17' }, { scope: 'all' }]) {
         const context = { ...scope, rosterQuery: 'Example', rosterPage: '3', rosterHasLocal: 'yes' };
-        await router.push({
-          name: 'archive-catalog', hash: '#results',
-          query: { ...context, workspace: 'roster', manageCreator: '17', manageTab: 'profile' }
-        });
-        for (const [link, workspace] of [['shortcut', 'resources'], ['main', 'roster']]) {
+        for (const workspace of ['roster', 'resources']) {
+          await router.push({ name: 'archive-catalog', hash: '#results',
+            query: { ...context, workspace, manageCreator: '17', manageTab: 'profile' } });
           await menu.get('button[aria-haspopup="menu"]').trigger('click');
-          await menu.get(`a.workflow-${link}[href^="/archive-catalog"]`).trigger('click');
+          await menu.get('a.workflow-main[href^="/archive-catalog"]').trigger('click');
           await flushPromises();
-          expect(router.currentRoute.value.query).toEqual({ ...context, workspace });
+          expect(router.currentRoute.value.query).toEqual({ ...context, workspace: 'roster' });
           expect(router.currentRoute.value.hash).toBe('#results');
         }
       }
     }
   });
 
-  it('leaves modified shortcut clicks to the browser without changing the current page', async () => {
+  it('leaves modified workflow clicks to the browser without changing the current page', async () => {
     const { sidebar, router } = await setup();
     useAuthStore().$patch({ capabilities: { canAccessSettings: true } });
     const topNav = mount(TopNav, { global: { plugins: [router] } });
     for (const menu of [sidebar, topNav]) {
       await menu.get('button[aria-haspopup="menu"]').trigger('click');
-      const shortcut = menu.get('a[href="/archive-catalog?workspace=resources"]');
+      const shortcut = menu.get('a[href="/archive-catalog"]');
       let handled: boolean | undefined;
       shortcut.element.addEventListener('click', event => {
         handled = event.defaultPrevented;
@@ -580,20 +577,19 @@ describe('gallery statistics placement', () => {
     await topNav.get('button[aria-haspopup="menu"]').trigger('click');
 
     const expectedByLocale = [
-      ['zh', '博主入库', '作品标签', '智能合集', '资源目录', '转存与解包', '本地入库'],
-      ['en', 'Creator admission', 'Work tags', 'Smart collections', 'Resources', 'Save & unpack', 'Local import'],
-      ['es', 'Admisión de creadores', 'Etiquetas de obra', 'Colecciones inteligentes', 'Recursos', 'Guardar y extraer', 'Importar localmente']
+      ['zh', '博主入库', '作品标签', '智能合集', '图库账本'],
+      ['en', 'Creator admission', 'Work tags', 'Smart collections', 'Archive catalog'],
+      ['es', 'Admisión de creadores', 'Etiquetas de obra', 'Colecciones inteligentes', 'Catálogo del archivo']
     ] as const;
 
-    for (const [locale, expectedLabel, expectedWorkTagsLabel, expectedSmartCollectionsLabel, resources, staging, local] of expectedByLocale) {
+    for (const [locale, expectedLabel, expectedWorkTagsLabel, expectedSmartCollectionsLabel, catalog] of expectedByLocale) {
       i18n.global.locale.value = locale;
       await nextTick();
       expect(sidebar.get('a[href="/creator-admission"]').text()).toBe(expectedLabel);
       expect(topNav.get('a[href="/creator-admission"]').text()).toBe(expectedLabel);
       for (const menu of [sidebar, topNav]) {
-        expect(menu.get('a[href="/archive-catalog?workspace=resources"]').text()).toBe(resources);
-        expect(menu.get('a[href="/creator-admission/staging"]').text()).toBe(staging);
-        expect(menu.get('a[href="/creator-admission/local"]').text()).toBe(local);
+        expect(menu.get('a[href="/archive-catalog"]').text()).toBe(catalog);
+        expect(menu.find('.workflow-shortcut').exists()).toBe(false);
       }
       expect(sidebar.get('[data-test="sidebar-work-tags-link"]').text()).toBe(expectedWorkTagsLabel);
       expect(topNav.get('[data-test="mobile-work-tags-link"]').text()).toBe(expectedWorkTagsLabel);

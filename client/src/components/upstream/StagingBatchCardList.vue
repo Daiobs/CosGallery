@@ -1,12 +1,24 @@
 <template>
   <section class="space-y-3" data-test="staging-panel-batches">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <h3 class="m-0 text-sm font-semibold">进行中的批次（{{ activeBatches.length }}）</h3>
-      <span class="text-xs text-muted">每批最多 50 位博主<span v-if="batches.length >= 30"> · 仅显示前 30 批，进行中优先</span></span>
+      <h3 class="m-0 text-sm font-semibold">
+        {{ !activeBatches.length && readyItems.length ? '已扫描的批次包' : `进行中的批次（${activeBatches.length}）` }}
+      </h3>
+      <button
+        v-if="queueAction"
+        type="button"
+        class="btn-ghost max-w-full break-all text-xs"
+        :disabled="working"
+        data-test="unpack-all-staging-btn"
+        @click="!working && $emit('unpack-all', readyItems)"
+      >
+        {{ queueAction }}
+      </button>
+      <span v-if="batches.length >= 30" class="text-xs text-muted">仅显示前 30 批，进行中优先。解包范围以原始包区扫描结果为准。</span>
     </div>
 
     <div
-      v-if="activeBatches.length === 0"
+      v-if="activeBatches.length === 0 && !readyItems.length && !batchUnpackProgress?.active"
       class="rounded-lg border border-dashed border-border bg-bg/40 p-4 text-center text-xs text-muted"
       data-test="staging-no-active-batches"
     >
@@ -186,9 +198,9 @@
             class="btn-primary px-2.5 py-1 text-xs"
             :disabled="working"
             :data-test="`batch-card-unpack-btn-${batch.id}`"
-            @click="!working && $emit('unpack-all', batch.id)"
+            @click="!working && $emit('unpack-all', batchReadyItems(batch.id))"
           >
-            一键解包本批全部（{{ batchUnprocessedCount(batch.id) }}）
+            解包本批 {{ batchReadyItems(batch.id).length }} 个
           </button>
           <RouterLink
             v-else-if="next.action === 'local-admission'"
@@ -589,7 +601,7 @@ defineEmits<{
   (e: 'resolve-intent-task', payload: { taskId: number; resolution: UnresolvedIntentResolution }): void;
   (e: 'resolve-intent-tasks', payload: { taskIds: number[]; resolution: UnresolvedIntentResolution }): void;
   (e: 'scan-inbox'): void;
-  (e: 'unpack-all', batchId: string): void;
+  (e: 'unpack-all', targets: LiveStagingArchiveItem[]): void;
   (e: 'stop-batch-unpack'): void;
 }>();
 
@@ -600,6 +612,17 @@ const activeBatches = computed(() =>
 );
 
 const batchGuidance = computed(() => activeBatches.value.map(batch => ({ batch, next: nextStepHint(batch) })));
+
+const readyItems = computed(() => props.liveStagingItems.filter(item => !item.isProcessed && !item.isUnpacking));
+const queueAction = computed(() => {
+  if (!readyItems.value.length || props.batchUnpackProgress?.active) return '';
+  const ids = new Set(readyItems.value.map(item => item.batchId));
+  if (ids.size > 1) return `解包全部 ${ids.size} 批，共 ${readyItems.value.length} 个`;
+  // A scan can include a batch outside the first 30 cards or still awaiting other receipts.
+  const id = readyItems.value[0]!.batchId;
+  if (batchGuidance.value.some(({ batch, next }) => batch.id === id && next.action === 'unpack')) return '';
+  return `解包 ${id} 批次 ${readyItems.value.length} 个`;
+});
 
 const archivedBatches = computed(() =>
   props.batches.filter((b) => b.status === 'completed' || b.status === 'cancelled')
@@ -693,8 +716,8 @@ function batchLiveItems(batchId: string): LiveStagingArchiveItem[] {
   return props.liveStagingItems.filter((item) => item.batchId === batchId);
 }
 
-function batchUnprocessedCount(batchId: string): number {
-  return batchLiveItems(batchId).filter((item) => !item.isProcessed && !item.isUnpacking).length;
+function batchReadyItems(batchId: string): LiveStagingArchiveItem[] {
+  return readyItems.value.filter(item => item.batchId === batchId);
 }
 
 function batchAttentionTasks(batch: UpstreamStagingBatchView): UpstreamStagingAttentionTask[] {
@@ -875,7 +898,7 @@ function nextStepHint(batch: UpstreamStagingBatchView): {
   }
 
   const failedSuffix = batch.counts.failed > 0 ? ' ' + failureHint(batch) : '';
-  const readyToUnpack = batchUnprocessedCount(batch.id);
+  const readyToUnpack = batchReadyItems(batch.id).length;
   if (readyToUnpack > 0) {
     return {
       message: `已扫到 ${readyToUnpack} 个待解包压缩包，可直接开始串行安全解包。${failedSuffix}`,

@@ -23,11 +23,11 @@
       <button type="button" aria-controls="roster-advanced" :aria-expanded="advancedOpen" @click="advancedOpen = !advancedOpen">
         {{ advancedOpen ? '收起筛选' : '更多筛选' }}{{ advancedCount ? ' · ' + advancedCount : '' }}
       </button>
-      <button type="button" @click="resetFilters">重置筛选</button>
+      <button v-if="hasFilters" type="button" @click="resetFilters">重置筛选</button>
       <div id="roster-advanced" v-show="advancedOpen" class="advanced-filters">
       <label>本地作品<select v-model="filters.hasLocal"><option value="">全部</option><option value="yes">有本地作品</option><option value="no">无本地作品</option></select></label>
       <label>来源记录<select v-model="filters.hasSource"><option value="">全部</option><option value="yes">有来源记录</option><option value="no">无来源记录</option></select></label>
-      <label>作品对账<select v-model="filters.state"><option value="">全部</option><option value="missing">有缺失作品</option><option value="no-local">无本地作品</option><option value="complete">暂无已知待收录</option><option value="no-source">无来源作品</option><option value="unresolved">待核查</option></select></label>
+      <label>作品对账<select v-model="filters.state"><option value="">全部</option><option value="missing">有缺失作品</option><option value="no-local">有平台作品、尚未入库</option><option value="complete">暂无已知待收录</option><option value="no-source">无平台作品</option><option value="unresolved">待核查</option></select></label>
       </div>
     </form>
     <p v-if="error" role="alert" class="error">{{ error }} <button type="button" @click="load()">重试</button></p>
@@ -37,19 +37,29 @@
     <div ref="listTop" class="creator-cards" aria-label="博主账本列表" :inert="loading || filtering">
       <article v-for="creator in payload?.items" :key="creator.id" class="creator-card">
         <div class="card-identity">
-          <div class="card-name"><strong>{{ creator.name }}</strong><span class="badge" :class="creator.preference">{{ preferenceLabel(creator.preference) }}</span><span class="badge rating" :class="creator.rating">{{ creator.rating ?? '待分类' }}</span><small v-if="!creator.isActive">已停用</small></div>
-          <p>#{{ creator.id }} · {{ creator.sourceCollections }} 个资源合集 · {{ ledgerStatus(creator) }}</p>
+          <div class="card-name">
+            <button type="button" class="creator-name" title="管理资料"
+              :aria-label="`管理 ${creator.name}`" :aria-pressed="panelSelection === String(creator.id)"
+              aria-haspopup="dialog" @click="openCreator(creator.id)">
+              {{ creator.name }}<span class="i-fluent-edit-16-regular" aria-hidden="true" />
+            </button>
+            <span class="badge" :class="creator.preference">{{ preferenceLabel(creator.preference) }}</span>
+            <span class="badge rating" :class="creator.rating">{{ creator.rating ?? '待分类' }}</span>
+            <small v-if="!creator.isActive">已停用</small>
+          </div>
+          <p>#{{ creator.id }} · {{ creator.sourceCollections }} 个资源合集 · {{ ledgerStatus(creator) }}
+            <span v-if="creator.missingWorks" class="missing"> · 待收录 {{ creator.missingWorks }}</span>
+          </p>
         </div>
         <div class="card-metric"><small>平台作品</small><strong>{{ creator.remoteWorks }}</strong></div>
         <div class="card-metric"><small>本地副本</small><strong>{{ creator.localWorks }}</strong></div>
         <div class="card-metric"><small>已关联</small><strong>{{ creator.matchedWorks }}</strong></div>
-        <div class="card-metric" :class="{missing:creator.missingWorks > 0}"><small>待收录</small><strong>{{ creator.missingWorks }}</strong></div>
         <div class="card-actions">
-          <button type="button" @click="emit('resource-catalog', creator.id)">资源目录</button>
-          <button type="button" :aria-label="`管理 ${creator.name}`" :aria-pressed="panelSelection === String(creator.id)" @click="openCreator(creator.id)">管理资料</button>
-          <button v-if="creator.isActive && auth.canManageLibrary" type="button" class="admit"
+          <button type="button" class="catalog-entry" :aria-label="`查看 ${creator.name} 的资源目录`"
+            @click="emit('resource-catalog', creator.id)">资源目录<span class="i-fluent-chevron-right-16-regular" aria-hidden="true" /></button>
+          <RouterLink v-if="creator.isActive && auth.canManageLibrary" class="admit"
             :aria-label="`为 ${creator.name} 入库`" title="为该博主入库"
-            @click="router.push(`/creator-admission/local/${creator.id}`)">去入库</button>
+            :to="`/creator-admission/local/${creator.id}`">去入库</RouterLink>
         </div>
       </article>
     </div>
@@ -66,7 +76,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, reactive, ref, watch } from 'vue';
-import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router';
+import { RouterLink, useRoute, useRouter, type LocationQueryRaw } from 'vue-router';
 import CreatorManagementPanel, { type CreatorPanelTab } from './CreatorManagementPanel.vue';
 import { fetchArchiveCatalog } from '../api/gallery';
 import { useAuthStore } from '../stores/auth';
@@ -77,6 +87,7 @@ const route=useRoute(),router=useRouter(),auth=useAuthStore(pinia);
 const payload=ref<ArchiveCatalogCreatorsPayload|null>(null),listTop=ref<HTMLElement|null>(null);
 const defaults={ query:'', preference:'' as ''|'liked'|'kept'|'unset', rating:'' as ''|ContentRating|'unclassified', active:'active' as 'active'|'inactive'|'all', hasLocal:'' as ''|'yes'|'no', hasSource:'' as ''|'yes'|'no', state:'' as ''|ArchiveCatalogState };
 const filters=reactive({...defaults});
+const hasFilters=computed(()=>filterKeys.some(key=>filters[key]!==defaults[key]));
 const advancedOpen=ref(false);
 const advancedCount=computed(()=>[filters.hasLocal, filters.hasSource, filters.state].filter(Boolean).length);
 const summary=computed(()=>payload.value?.summary);
@@ -90,7 +101,7 @@ function ledgerStatus(creator: ArchiveCatalogCreatorsPayload['items'][number]) {
   if (creator.unresolvedLocalWorks > 0) return `${creator.unresolvedLocalWorks} 份副本待核查`;
   if (creator.remoteWorks === 0) return creator.localWorks > 0 ? '已入库，暂无平台作品' : '暂无本地或平台作品';
   if (creator.localWorks === 0) return '尚未入库';
-  return creator.missingWorks > 0 ? `有 ${creator.missingWorks} 套待收录` : '暂无已知待收录';
+  return creator.missingWorks > 0 ? '有本地作品' : '暂无已知待收录';
 }
 function showError(reason:unknown){error.value=reason instanceof Error?reason.message:'读取失败';}
 async function load(force = true): Promise<number | undefined> {
@@ -155,7 +166,7 @@ function onEnter(event: KeyboardEvent) {
 }
 function resetFilters() {
   composing = false;
-  Object.assign(filters, {query:'',preference:'',rating:'',active:'active',hasLocal:'',hasSource:'',state:''});
+  Object.assign(filters, defaults);
   void search();
 }
 async function goPage(value:number) {
@@ -255,7 +266,7 @@ button:hover:not(:disabled), .admit, button[aria-pressed=true], button[aria-expa
 .creator-cards[inert] { opacity: .55 }
 .creator-card {
   display: grid;
-  grid-template-columns: minmax(0, 2.5fr) repeat(4, minmax(4rem, .65fr)) auto;
+  grid-template-columns: minmax(0, 2.5fr) repeat(3, minmax(4rem, .65fr)) auto;
   align-items: center;
   gap: .8rem;
   padding: .9rem .25rem;
@@ -272,18 +283,34 @@ button:hover:not(:disabled), .admit, button[aria-pressed=true], button[aria-expa
 .badge.R18 { background: #b72d45 }
 .card-metric small, .card-metric strong { display: block }
 .card-metric strong { font-variant-numeric: tabular-nums; overflow-wrap: anywhere }
-.card-metric.missing strong { color: #b45309 }
+.missing { color: #b45309; font-weight: 600 }
+.creator-name, .catalog-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+  border: 0;
+  background: transparent;
+  padding: .25rem 0;
+}
+.creator-name { max-width: 100%; font-size: 1rem; font-weight: 650; white-space: normal; text-align: left; overflow-wrap: anywhere }
+.creator-name span, .catalog-entry span { width: .9rem; height: .9rem; flex-shrink: 0; color: var(--muted) }
+.creator-name:hover, .catalog-entry:hover { color: var(--accent); text-decoration: underline }
+.catalog-entry { min-height: 2.5rem; padding-inline: .4rem }
+.admit { padding: .55rem .8rem; border-radius: .55rem; font-size: .875rem; background: var(--bg); text-decoration: none }
+.admit:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+.admit:hover { background: var(--surface-hover) }
 @container (max-width: 52rem) {
-  .creator-card { grid-template-columns: repeat(4, minmax(0, 1fr)) }
-  .card-identity, .card-actions { grid-column: 1 / -1 }
+  .creator-card { grid-template-columns: repeat(3, minmax(0, 1fr)) auto }
+  .card-identity { grid-column: 1 / -1 }
   .card-actions { justify-content: flex-end }
 }
 @container (max-width: 34rem) {
   .roster-filters label { flex: 1 1 5rem }
   .roster-filters .search { flex-basis: 100% }
   .advanced-filters label { flex-basis: 8rem }
-  .card-actions button { flex: 1; padding-inline: .4rem }
-  .creator-card { gap: .55rem }
+  .creator-card { gap: .5rem; grid-template-columns: repeat(3, minmax(0, 1fr)) }
+  .card-actions { grid-column: 1 / -1; justify-content: space-between }
+  .catalog-entry { padding-inline-start: 0 }
   .card-metric small { font-size: .75rem }
   .roster-paging span { order: -1; flex-basis: 100%; text-align: center }
 }

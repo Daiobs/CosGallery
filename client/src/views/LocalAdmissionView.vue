@@ -23,7 +23,7 @@
       <p v-if="volumeDirectIngestDisabledReason" class="warning" role="status" data-test="admission-volume-disabled-hint">{{ volumeDirectIngestDisabledReason }}</p>
       <p class="waiting-location" data-test="admission-waiting-location">等待区：{{ displayedWaitingRoot }} <span v-if="directoryLoading"> · 正在读取…</span><span v-else-if="directoryError"> · 读取失败，保留上次资料</span><span v-else-if="directories"> · 已读取 {{ directories.items.length }} 个目录</span></p>
       <details :open="waitingRootDetailsOpen"><summary>等待区设置与目录规则</summary><p v-if="settings && (!effectiveVolume || effectiveVolume.isPrimary)" class="hint">正式图库：{{ settings.galleryRoot }}</p><form @submit.prevent="saveRoot"><label>已解压等待区根目录<input v-model="waitingRoot" :disabled="busy || !!waitingRootSaveDisabledReason" required placeholder="本机服务允许的等待区" data-test="admission-waiting-root-input" /></label><button :disabled="busy || !!waitingRootSaveDisabledReason" data-test="admission-save-waiting-root">保存等待区</button></form><p v-if="waitingRootSaveDisabledReason" class="warning" role="status" data-test="admission-waiting-save-disabled">{{ waitingRootSaveDisabledReason }}</p><p class="hint">这里只配置等待区，不开放任意磁盘浏览。源与正式图库必须支持既有同卷移动。</p></details>
-      <div class="actions"><button :disabled="busy||directoryLoading" @click="browse()">返回等待区</button><strong>{{ parent || '选择本批博主文件夹' }}</strong><button :disabled="busy||directoryLoading" @click="browse(parent || undefined)">刷新当前目录</button></div>
+      <div class="actions"><button v-if="parent" :disabled="busy||directoryLoading" @click="browse()">返回等待区</button><strong>{{ parent || '选择本批博主文件夹' }}</strong><button :disabled="busy||directoryLoading" @click="browse(parent || undefined)">刷新当前目录</button></div>
       <div v-if="directoryLoading" class="loading-banner" role="status" data-test="single-dirs-loading"><span class="spinner" aria-hidden="true" /><span>正在列出当前层级…（校验目录并比对图库状态）</span></div>
       <template v-if="!directoryLoading&&directories&&!parent"><div class="directory-list"><button v-for="dir in directories.items" :key="dir.name" :disabled="busy || !dir.selectable" @click="browse(dir.name)"><strong>{{ dir.name }}</strong><small>{{ dir.matchesSelectedCreator ? '名称 / 已登记别名匹配当前博主' : dir.matchedCreatorIds.length ? '匹配其他规范身份，请核对；不会新建博主' : '名称未自动对应；将以本页规范博主预览' }}</small><small v-if="dir.reason">{{ dir.reason }}</small></button></div></template>
       <template v-else-if="!directoryLoading&&directories&&directories.items.length">
@@ -39,32 +39,34 @@
           <button type="button" data-test="single-force-select-all" :disabled="busy" @click="selectAll">全选全部强制检查 ({{ singleSelectableCount }})</button>
         </div>
         <div class="actions">
-          <button :disabled="busy" @click="selectAll">全选当前可接纳目录</button>
-          <button v-if="hasSingleInGallery && directories.items.some(canSelectNonGalleryDirectory)" type="button" data-test="single-select-not-in-gallery" :disabled="busy" @click="selectNotInGallery">仅选未见和标题候选</button>
-          <button v-if="hasSingleGalleryMatches" type="button" data-test="single-select-strict-new" title="跳过正式图库已有目录与标题精确命中项；保留未见与标题相近目录供下一步人工比对，避免漏收新作" :disabled="busy" @click="selectStrictNew">跳过图库已有与精确命中</button>
-          <button :disabled="busy" @click="selectedNames = []">取消选择</button>
+          <button v-if="dirRange.hidden && dirRange.selectable.length>1" data-test="single-select-visible" :disabled="busy" @click="selectVisible">加选可见 {{ dirRange.selectable.length }} 个</button>
+          <button v-if="singleSelectableCount && !(isSingleAllInGallery && !selectedNames.length)" data-test="single-select-all" :disabled="busy" @click="selectAll">{{ dirRange.hidden ? `全选 ${singleSelectableCount} 个（含隐藏 ${dirRange.hidden} 个）` : '全选当前可接纳目录' }}</button>
+          <button v-if="hasSingleInGallery && nonGalleryAdmissionDirSelection(directories.items).length>1" type="button" data-test="single-select-not-in-gallery" :disabled="busy" @click="selectNotInGallery">仅选未见和标题候选</button>
+          <button v-if="hasSingleGalleryMatches" type="button" data-test="single-select-strict-new" title="保留未见与标题相近目录供下一步人工比对" :disabled="busy" @click="selectStrictNew">跳过图库已有与精确命中</button>
+          <button v-if="selectedNames.length" :disabled="busy" @click="selectedNames = []">取消选择</button>
           <span>已选 {{ selectedNames.length }} / {{ directories.items.length }} 个目录</span>
+          <span v-if="dirRange.hiddenSelected" class="hint">含隐藏已选 {{ dirRange.hiddenSelected }} 个</span>
         </div>
         <p v-if="countSingleDirStatus('title_match')" class="hint">默认仅勾选未见目录。标题命中或相近的目录请核对后手动勾选。</p>
         <div v-if="hasSingleGalleryStatus||directories.items.length>8" class="actions dir-filter-bar">
           <div v-if="hasSingleGalleryStatus" class="dir-status-pills" role="group" aria-label="按图库状态筛选作品目录">
             <button v-if="hasSingleInGallery" type="button" data-test="single-dir-filter-attention" :aria-pressed="dirStatusFilter==='attention'" @click="dirStatusFilter='attention'">待关注 ({{ countSingleDirStatus('attention') }})</button>
             <button type="button" data-test="single-dir-filter-all" :aria-pressed="dirStatusFilter==='all'" @click="dirStatusFilter='all'">全部 ({{ directories.items.length }})</button>
-            <button type="button" data-test="single-dir-filter-new" :aria-pressed="dirStatusFilter==='new'" @click="dirStatusFilter='new'">未见 ({{ countSingleDirStatus('new') }})</button>
-            <button type="button" data-test="single-dir-filter-title_match" :aria-pressed="dirStatusFilter==='title_match'" @click="dirStatusFilter='title_match'">标题命中/相近 ({{ countSingleDirStatus('title_match') }})</button>
-            <button type="button" data-test="single-dir-filter-in_gallery_disk" :aria-pressed="dirStatusFilter==='in_gallery_disk'" @click="dirStatusFilter='in_gallery_disk'">图库已有 ({{ countSingleDirStatus('in_gallery_disk') }})</button>
+            <button v-if="countSingleDirStatus('new')" type="button" data-test="single-dir-filter-new" :aria-pressed="dirStatusFilter==='new'" @click="dirStatusFilter='new'">未见 ({{ countSingleDirStatus('new') }})</button>
+            <button v-if="countSingleDirStatus('title_match') && (!hasSingleInGallery || countSingleDirStatus('new'))" type="button" data-test="single-dir-filter-title_match" :aria-pressed="dirStatusFilter==='title_match'" @click="dirStatusFilter='title_match'">标题命中/相近 ({{ countSingleDirStatus('title_match') }})</button>
+            <button v-if="hasSingleInGallery" type="button" data-test="single-dir-filter-in_gallery_disk" :aria-pressed="dirStatusFilter==='in_gallery_disk'" @click="dirStatusFilter='in_gallery_disk'">图库已有 ({{ countSingleDirStatus('in_gallery_disk') }})</button>
           </div>
           <input v-model="dirSearch" type="search" class="dir-search" aria-label="筛选作品目录" placeholder="筛选目录名" />
         </div>
         <div class="directory-list subdir-list" data-test="single-directory-list">
-          <label v-for="dir in filteredDirectories" :key="dir.name" class="directory-row" :class="{'dir-item-in-gallery':dir.galleryStatus==='in_gallery_disk'}"><input v-model="selectedNames" type="checkbox" :value="dir.name" :disabled="busy || !dir.selectable" /><span>{{ dir.name }}<span v-if="dir.galleryStatus" class="dir-status" :class="`dir-status-${dir.galleryStatus}`" :data-test="`dir-status-${dir.galleryStatus}`" :title="dir.galleryHint">{{ admissionDirectoryStatusLabels[dir.galleryStatus] }}</span><small v-if="dir.reason">{{ dir.reason }}</small></span></label>
-          <p v-if="!filteredDirectories.length" class="dir-empty-filter">当前筛选下没有目录。<button type="button" class="link-btn" @click="dirStatusFilter='all';dirSearch=''">查看全部 {{ directories.items.length }} 个目录</button></p>
+          <label v-for="dir in dirRange.visible" :key="dir.name" class="directory-row" :class="{'dir-item-in-gallery':dir.galleryStatus==='in_gallery_disk'}"><input v-model="selectedNames" type="checkbox" :value="dir.name" :disabled="busy || (!dir.selectable && !selectedNames.includes(dir.name))" /><span>{{ dir.name }}<span v-if="dir.galleryStatus" class="dir-status" :class="`dir-status-${dir.galleryStatus}`" :data-test="`dir-status-${dir.galleryStatus}`" :title="dir.galleryHint">{{ admissionDirectoryStatusLabels[dir.galleryStatus] }}</span><small v-if="dir.reason">{{ dir.reason }}</small></span></label>
+          <p v-if="!dirRange.visible.length" class="dir-empty-filter">当前筛选下没有目录。<button type="button" class="link-btn" @click="dirStatusFilter='all';dirSearch=''">查看全部 {{ directories.items.length }} 个目录</button></p>
         </div>
       </template>
       <AdmissionErrorNotice v-if="directoryError" :error="directoryError" message="目录读取失败，当前未能确认目录范围，请重新读取。" /><p v-else-if="!directoryLoading&&directories&&!directories.items.length" class="empty-state">当前层级没有目录。请先在已配置等待区准备已解压的博主与作品目录，再刷新当前目录；只读取这一层，不递归扫描旧图库。</p>
       <details><summary>补充来源（可选）<span v-if="sourceEvidenceId"> · 已带入来源资料</span></summary><label>本批来源资料（可选）<select v-model="sourceEvidenceId" :disabled="busy"><option :value="null">无来源资料，本地先接纳</option><option v-for="source in sources" :key="source.id" :value="source.id">{{ source.pageTitle || source.platform }} · {{ time(source.observedAt) }}</option></select></label><div v-if="sourceHasMore" class="actions"><button :disabled="busy" @click="loadSources(sourcePage + 1)">更多本博主资料</button></div><p class="hint">批次来源只说明文件出处，不代表精确作品对应或下载需求已满足。</p></details>
       <p class="hint">复制 / 解压完成后再检查。下一步盘点所选文件并保存预览草稿，最终确认前不执行入库。</p>
-      <div v-if="!directoryLoading&&directories?.items.length" class="stage-actions" :class="{'is-modal-open':anyModalOpen}"><div><span>将检查 {{ selectedNames.length }} 个目录</span><p v-if="previewing" class="hint stage-status-loading" role="status" data-test="single-previewing-hint"><span class="spinner" aria-hidden="true" />正在盘点所选图集并生成预览草稿（不执行入库）…</p><p v-if="previewBlockReason" id="single-preview-reason" class="action-reason">{{ previewBlockReason }}</p></div><button class="primary" data-test="admission-preview" aria-describedby="single-preview-reason" :disabled="busy || directoryLoading || !!directoryError || !!volumeDirectIngestDisabledReason || !!tooManyDirectoriesReason || !parent || !selectedNames.length" @click="preview"><span v-if="previewing" class="spinner spinner-on-primary" aria-hidden="true" />{{ busy ? '正在检查所选图集…' : '下一步：检查所选图集' }}</button></div>
+      <div v-if="!directoryLoading && directories?.items.length && (parent || volumeDirectIngestDisabledReason)" class="stage-actions" :class="{'is-modal-open':anyModalOpen}"><div><span>将检查 {{ selectedNames.length }} 个目录</span><p v-if="previewing" class="hint stage-status-loading" role="status" data-test="single-previewing-hint"><span class="spinner" aria-hidden="true" />正在盘点所选图集并生成预览草稿（不执行入库）…</p><p v-if="previewBlockReason" id="single-preview-reason" class="action-reason">{{ previewBlockReason }}</p></div><button class="primary" data-test="admission-preview" aria-describedby="single-preview-reason" :disabled="!!previewBlockReason" @click="preview"><span v-if="previewing" class="spinner spinner-on-primary" aria-hidden="true" />{{ busy ? '正在检查所选图集…' : '下一步：检查所选图集' }}</button></div>
     </section>
     <template v-if="batch">
       <section class="panel" aria-label="批次状态"><div class="section-heading"><h2>{{ stateLabel(batch) }}</h2><button :disabled="busy||refreshing||itemsLoading" @click="refreshBatch()">读取最新状态</button></div><p v-if="batch.state!=='draft'" data-test="admission-execution-totals">{{ admissionExecutionSummary(batch.totals, items) }}</p><p v-else>{{ batch.totals.selected }} 确认接纳 · {{ batch.totals.skipped }} 跳过 · {{ batch.totals.deferred }} 暂缓</p><AdmissionCurrentTotals :totals="batch.currentTotals" /><p v-if="batch.finalizing" role="status" data-test="batch-finalizing">图集已入库，正在核对原包与空目录的处理结果。</p><p v-else-if="active" role="status">服务端正在执行。关闭页面不会取消；稍后通过“最近导入批次”继续查看。{{ pollFailures ? '暂时无法刷新，可手动读取最新状态。' : '' }}</p><p v-if="queueNotice" role="status" data-test="admission-queue-notice">{{ queueNotice }}</p><AdmissionErrorNotice :error="batch.error" :message="batch.errorMessage"><AdmissionBlockingBatchLink :batch="batch" /></AdmissionErrorNotice><details><summary>技术详情</summary><dl><dt>批次</dt><dd>{{ batch.id }}</dd><dt>原计划</dt><dd>{{ batch.planId || '尚未确认' }}</dd><dt>更新时间</dt><dd>{{ batch.updatedAt }}</dd><dt>输入根目录</dt><dd>{{ batch.inputRoot }}</dd></dl></details></section>
@@ -76,7 +78,7 @@
       <section v-if="batch.state === 'draft'" class="panel" aria-label="预览与确认">
         <h2>先处理需要判断的图集，再查看入库确认</h2><p class="selection-summary">{{ selectedCount }} 个选择入库 · {{ deferredCount }} 个本次暂缓 · {{ skippedCount }} 个本次跳过</p><details class="hint"><summary>如何核对作品边界和对应关系</summary><p>候选不是已批准关系。单博主旧入口默认暂缓，可集中选择未发现候选的作品。复杂目录只按选中目录作为一套，不自动拆合；已有人工选择不会被自动更改。</p></details>
         <p v-if="items.some(item => item.suggestedAction)" class="hint">已保留未变化项目的上次选择，仍需本次确认。发生变化或无法复用的项目暂缓，不会自动执行。</p>
-        <div class="actions"><button :disabled="draftLocked" @click="confirmNewGroup">选择未发现候选的作品</button><label>分组<select v-model="group"><option value="all">全部目录</option><option v-for="(label, key) in groups" :key="key" :value="key">{{ key }} · {{ label }}</option></select></label><label>核对原因<select v-model="issueFilter" data-test="single-issue-filter"><option v-for="(label, key) in admissionReviewIssueFilterLabels" :key="key" :value="key">{{ label }}</option></select></label><label>排序<select v-model="sortMode" data-test="single-sort-mode"><option v-for="(label, key) in admissionReviewSortLabels" :key="key" :value="key">{{ label }}</option></select></label></div>
+        <div class="actions"><button :disabled="draftLocked || !undecidedSafeItems.length" @click="confirmNewGroup">选择未发现候选的作品</button><span v-if="undecidedSafeItems.length" class="hint" data-test="single-new-scope">本批 {{ undecidedSafeItems.length }} 项，含筛选外 {{ hiddenSafeCount }} 项</span><label>分组<select v-model="group"><option value="all">全部目录</option><option v-for="(label, key) in groups" :key="key" :value="key">{{ key }} · {{ label }}</option></select></label><label>核对原因<select v-model="issueFilter" data-test="single-issue-filter"><option v-for="(label, key) in admissionReviewIssueFilterLabels" :key="key" :value="key">{{ label }}</option></select></label><label>排序<select v-model="sortMode" data-test="single-sort-mode"><option v-for="(label, key) in admissionReviewSortLabels" :key="key" :value="key">{{ label }}</option></select></label></div>
         <div v-if="!draftLocked&&showBatchTriageBar" class="batch-triage-bar" data-test="single-batch-triage-bar" aria-label="人工批量草稿处置">
           <div class="actions">
             <button v-if="skipConflictCount>0" type="button" data-test="single-batch-skip-conflicts" @click="runBatchSkipConflicts">跳过目标路径冲突 ({{ skipConflictCount }})</button>
@@ -85,11 +87,11 @@
             <button v-if="acceptCleanStructureCount>0" type="button" data-test="single-batch-accept-structure" @click="runBatchAcceptStructure">整套接纳纯结构提示 ({{ acceptCleanStructureCount }})</button>
             <button v-if="undoStack.length>0" type="button" class="undo-btn" data-test="single-undo-batch-op" @click="undoLastBatchOp">撤销：{{ undoStack[undoStack.length-1]?.label }}</button>
           </div>
-          <small class="hint">批量操作仅更新未提交草稿，不删除文件、不覆盖冲突、不自动合并作品；确认入库前可随时撤销或逐项修改。</small>
+          <small class="hint">跨页处理本批符合项。共 {{ items.length }} 个目录，含筛选外 {{ items.length-filteredItems.length }} 个。仅更新草稿，可撤销，不删除文件或自动合并作品。</small>
         </div>
         <AdmissionAdsPicker :entries="entries" :locked="draftLocked" :recycle-ads="recycleAds" :batch-id="batch.state==='draft'?batch.id:undefined" @change="adsChecked=false" @rules-changed="handleAdRulesChanged" />
         <p v-if="itemsLoading">正在读取预览摘要…</p>
-        <details v-for="item in visibleItems" :key="item.key" class="review-row" :class="{'focused-peer':focusedItemKey===item.key}" :open="needsAttention(item)||focusedItemKey===item.key"><summary><strong>{{ item.sourceRelativePath }}</strong><span>{{ groups[item.group] }} · {{ actionLabels[actionFor(item).action] }}</span></summary><AdmissionItemEditor v-model="actions[item.key]" :item="item" :creator-id="creatorId" :batch-id="batch.id" :peers="entries" :locked="draftLocked" :accept-existing-version="acceptExistingVersion" :recycle-ads="recycleAds" :selected-work="selectedWorks[item.key]" @select-work="selectedWorks[item.key]=$event" @change="adsChecked=false" @keep-skip-peers="handleKeepSkipPeers(item)" @focus-peer="handleFocusPeer($event)" /></details>
+        <details v-for="item in visibleItems" :key="item.key" class="review-row" :class="{'focused-peer':focusedItemKey===item.key}" :open="needsAttention(item)||focusedItemKey===item.key"><summary><strong>{{ item.sourceRelativePath }}</strong><span>{{ groups[item.group] }} · {{ actionLabels[actionFor(item).action] }}</span></summary><AdmissionItemEditor v-model="actions[item.key]" :item="item" :creator-id="creatorId" :batch-id="batch.id" :peers="entries" :locked="draftLocked" :accept-existing-version="acceptExistingVersion" :recycle-ads="recycleAds" :selected-work="selectedWorks[item.key]" @select-work="selectedWorks[item.key]=$event" @change="changeReviewItem(item)" @keep-skip-peers="handleKeepSkipPeers(item)" @focus-peer="handleFocusPeer($event)" /></details>
         <div class="actions"><button :disabled="page <= 1" @click="page--">上一页目录</button><span>共 {{ filteredItems.length }} 目录 · 第 {{ page }} / {{ Math.max(1, Math.ceil(filteredItems.length / pageSize)) }} 页</span><button :disabled="page * pageSize >= filteredItems.length" @click="page++">下一页目录</button></div>
         <AdmissionAcquisitionPolicy :retry="!!pending" />
 
@@ -126,6 +128,7 @@ import {
   admissionReviewIssueFilterLabels,
   admissionReviewSortLabels,
   applyBatchUndo,
+  forgetItemUndo,
   batchAcceptCleanStructuralItems,
   batchResolveCleanDuplicateClusters,
   batchSkipExactExistingMatches,
@@ -135,7 +138,9 @@ import {
   countSkipTargetConflictsEligible,
   defaultAdmissionDirSelection,
   nonGalleryAdmissionDirSelection,
-  canSelectNonGalleryDirectory,
+  admissionDirectoryRange,
+  retainMissingDirectories,
+  isUndecidedAdmissionAction,
   defaultAdmissionDirStatusFilter,
   isAttentionAdmissionDirectory,
   isUnseenAdmissionDirectory,
@@ -219,7 +224,8 @@ const anyModalOpen = computed(() => showConfirmation.value || showResume.value |
 const undoStack = ref<Array<{ label: string; snapshots: BatchDraftSnapshot[] }>>([]);
 const hasSingleGalleryStatus = computed(() => directories.value?.items.some(dir => !!dir.galleryStatus) ?? false);
 const hasSingleInGallery = computed(() => directories.value?.items.some(dir => dir.galleryStatus === 'in_gallery_disk') ?? false);
-const hasSingleGalleryMatches = computed(() => directories.value?.items.some(dir => dir.galleryStatus === 'in_gallery_disk' || dir.galleryStatus === 'title_exact') ?? false);
+const hasSingleGalleryMatches = computed(() => directories.value?.items.some(dir => dir.galleryStatus === 'title_exact') &&
+  directories.value.items.some(dir => isUnseenAdmissionDirectory(dir) || (dir.selectable && dir.galleryStatus === 'title_similar')));
 const singleSelectableCount = computed(() => directories.value?.items.filter(dir => dir.selectable).length ?? 0);
 const isSingleAllInGallery = computed(() => {
   if (directoryLoading.value || directoryError.value || !parent.value || !directories.value?.items.length) return false;
@@ -234,22 +240,12 @@ function countSingleDirStatus(key: AdmissionDirStatusFilter) {
   if (key === 'in_gallery_disk') return list.filter(d => d.galleryStatus === 'in_gallery_disk').length;
   return list.filter(d => d.galleryStatus === 'title_exact' || d.galleryStatus === 'title_similar').length;
 }
-const filteredDirectories = computed(() => {
-  const list = directories.value?.items ?? [];
-  const q = dirSearch.value.trim().toLocaleLowerCase();
-  return list.filter(dir => {
-    if (dirStatusFilter.value === 'attention' && !isAttentionAdmissionDirectory(dir)) return false;
-    if (dirStatusFilter.value === 'new' && !isUnseenAdmissionDirectory(dir)) return false;
-    if (dirStatusFilter.value === 'in_gallery_disk' && dir.galleryStatus !== 'in_gallery_disk') return false;
-    if (dirStatusFilter.value === 'title_match' && dir.galleryStatus !== 'title_exact' && dir.galleryStatus !== 'title_similar') return false;
-    if (q && !dir.name.toLocaleLowerCase().includes(q)) return false;
-    return true;
-  });
-});
+const dirRange = computed(() => admissionDirectoryRange(directories.value?.items ?? [], selectedNames.value, dirStatusFilter.value, dirSearch.value));
+const invalidSelection = computed(() => directories.value?.items.some(dir => !dir.selectable && selectedNames.value.includes(dir.name)));
 const repreviewKeys = ref<string[]>([]), showCompletedResults=ref(false), recentLoading=ref(false),recentRead=ref(false),recentError=ref(''),directoryError=ref('');
 let recentRequest=0;
 const attentionBatches=computed(()=>recent.value.filter(entry=>entry.finalizing||['queued','running','interrupted'].includes(entry.state)).slice(0,3));
-const previewBlockReason=computed(()=>volumeDirectIngestDisabledReason.value||tooManyDirectoriesReason.value||(busy.value?'正在处理当前请求，请稍候。':directoryLoading.value?'正在读取目录，请稍候。':directoryError.value?'目录读取失败，请刷新当前目录后继续。':!parent.value?'先选择本博主的等待区文件夹。':!selectedNames.value.length?'尚未选择作品目录。':''));
+const previewBlockReason=computed(()=>volumeDirectIngestDisabledReason.value||tooManyDirectoriesReason.value||(busy.value?'正在处理当前请求，请稍候。':directoryLoading.value?'正在读取目录，请稍候。':directoryError.value?'目录读取失败，请刷新当前目录后继续。':invalidSelection.value?'已选目录已失效，请取消不可用的目录后继续。':!parent.value?'先选择本博主的等待区文件夹。':!selectedNames.value.length?'尚未选择作品目录。':''));
 const confirmationBlockReason=computed(()=>busy.value?'正在处理当前请求。':itemsLoading.value?'正在读取预览摘要。':hasLaterCompletion.value?'旧范围有后续完成项，请查看后续结果。':!items.value.length?'当前没有已读取的预览目录。':'');
 const executeBlockReason=computed(()=>busy.value?'正在提交，请勿重复操作。':selectionError.value||(!confirmChecked.value?'请核对并确认目录范围及作品选择。':adsCount.value&&!adsChecked.value?'请另行确认列出的具体广告处置。':''));
 const needsAttention=(item:AdmissionItem)=>!!item.currentDisposition||item.group!=='A'||actionFor(item).action==='defer';
@@ -375,6 +371,10 @@ function handleFocusPeer(peerKey: string) {
     focusedItemKey.value = peerKey;
   }
 }
+function changeReviewItem(item: AdmissionItem) {
+  if (batch.value) forgetItemUndo(undoStack.value, batch.value.id, item.key);
+  confirmChecked.value = adsChecked.value = false;
+}
 function undoLastBatchOp() {
   if (draftLocked.value || !undoStack.value.length) return;
   const last = undoStack.value[undoStack.value.length - 1]!;
@@ -395,7 +395,24 @@ const recycleAds = computed(() => pending.value ? pending.value.advertisementDis
 const storageKey = (id: string) => `cosgallery:admission:pending:${id}`;
 function rememberPending(value: AdmissionExecuteInput | null) { pending.value=value; if(!batch.value) return; try { if(value) localStorage.setItem(storageKey(batch.value.id),JSON.stringify(value)); else localStorage.removeItem(storageKey(batch.value.id)); } catch { notice.value='浏览器不能保存重试凭据，请保留本页直到确认服务端已接收；服务端批次和检查点仍会持久保留。'; } }
 function restorePending() { pending.value=null; if(!batch.value) return; try { const raw=localStorage.getItem(storageKey(batch.value.id)); if(!raw) return; const parsed: unknown=JSON.parse(raw); if(!parsed||typeof parsed!=='object'||!('requestKey' in parsed)||typeof parsed.requestKey!=='string'||!('confirmed' in parsed)||parsed.confirmed!==true||!('actions' in parsed)||!Array.isArray(parsed.actions)||!('acceptExistingVersion' in parsed)||typeof parsed.acceptExistingVersion!=='boolean') return; const safeActions: AdmissionAction[]=[]; for(const value of parsed.actions) { if(!value||typeof value!=='object'||typeof value.key!=='string'||!['new','existing','same-as','skip','defer'].includes(value.action)) return; safeActions.push(value as AdmissionAction); } pending.value={requestKey:parsed.requestKey,confirmed:true,actions:safeActions,acceptExistingVersion:parsed.acceptExistingVersion,...('adsConfirmed' in parsed&&parsed.adsConfirmed===true?{adsConfirmed:true}:{}),...('advertisementDisposition' in parsed&&parsed.advertisementDisposition==='recycle_bin'?{advertisementDisposition:'recycle_bin'}:{})}; for(const action of safeActions) actions[action.key]=action; } catch { /* A malformed local retry copy cannot authorize execution. */ } }
-function confirmNewGroup() { if(draftLocked.value)return; for(const item of items.value.filter(item=>isAdmissionSafeCandidate(item)&&actions[item.key]?.action==='defer')) actions[item.key]={...admissionAction(item,'new',actions[item.key]),reason:'用户在确认页选择新独立作品'}; adsChecked.value=false; }
+const undecidedSafeItems = computed(() => items.value.filter(item =>
+  isAdmissionSafeCandidate(item) && !item.scopeReviewRequired && isUndecidedAdmissionAction(actionFor(item))));
+const hiddenSafeCount = computed(() => {
+  const filtered = new Set(filteredItems.value);
+  return undecidedSafeItems.value.filter(item => !filtered.has(item)).length;
+});
+function confirmNewGroup() {
+  if (draftLocked.value) return;
+  const targets = undecidedSafeItems.value;
+  const snapshots = targets.map(item => ({
+    batchId: batch.value!.id, key: item.key, previousAction: actionFor(item), previousWork: selectedWorks[item.key]
+  }));
+  for (const item of targets) {
+    actions[item.key] = { ...admissionAction(item, 'new', actionFor(item)), reason:'用户在确认页选择新独立作品' };
+  }
+  pushUndo(`选择无候选作品 ${targets.length} 项`, snapshots);
+  if (targets.length) { confirmChecked.value=false; adsChecked.value=false; }
+}
 function stopPoll() { if(timer)clearTimeout(timer); timer=undefined; }
 function schedulePoll() {
   stopPoll();
@@ -458,7 +475,44 @@ async function loadItems(id: string, current = generation) {
   } finally {if(current===generation)itemsLoading.value=false;}
 }
 async function loadRecent() { const id=creatorId.value,request=++recentRequest;recentLoading.value=true;recentError.value='';try { const result=await api.fetchAdmissionBatches(id); if(!disposed&&request===recentRequest&&id===creatorId.value){recent.value=result.items;recentRead.value=true;} } catch(cause) { if(request===recentRequest&&!disposed)recentError.value=cause instanceof Error?cause.message:'入库记录读取失败'; } finally {if(request===recentRequest&&!disposed)recentLoading.value=false;} }
-async function browse(next?: string, options?: { omitVolumeId?: boolean }) { if(busy.value)return; directoryLoading.value=true; directoryError.value=''; error.value=''; dirSearch.value=''; dirStatusFilter.value='all'; const current=generation, request=++directoryRequest; try { const targetVolId = options?.omitVolumeId ? null : (creatorOwningVolumeId.value ?? selectedVolumeId.value); const result=targetVolId != null ? await api.fetchAdmissionDirectories(creatorId.value,next,targetVolId) : await api.fetchAdmissionDirectories(creatorId.value,next); if(current!==generation||request!==directoryRequest||disposed)return; directories.value=result; creatorName.value=result.creator.name; if(result.targetVolumeId != null) selectedVolumeId.value = result.targetVolumeId; if(result.root) waitingRoot.value = result.root; parent.value=next??''; if(next){selectedNames.value=defaultAdmissionDirSelection(result.items);dirStatusFilter.value=defaultAdmissionDirStatusFilter(result.items);}else{selectedNames.value=[];dirStatusFilter.value='all';} } catch(cause) { if(current===generation&&request===directoryRequest){directoryError.value=cause instanceof Error?cause.message:'目录读取失败';error.value=directoryError.value;} } finally { if(current===generation&&request===directoryRequest)directoryLoading.value=false; } }
+async function browse(next?: string, options?: { omitVolumeId?: boolean }) {
+  if (busy.value) return;
+  const prior = directories.value;
+  const rereading = !!next && prior?.parent === next && parent.value === next;
+  const current = generation, request = ++directoryRequest;
+  directoryLoading.value = true;
+  directoryError.value = error.value = '';
+  try {
+    const targetVolId = options?.omitVolumeId ? null : (creatorOwningVolumeId.value ?? selectedVolumeId.value);
+    const result = targetVolId != null
+      ? await api.fetchAdmissionDirectories(creatorId.value, next, targetVolId)
+      : await api.fetchAdmissionDirectories(creatorId.value, next);
+    if (current !== generation || request !== directoryRequest || disposed) return;
+    if (rereading && (prior.root !== result.root || prior.creator.id !== result.creator.id ||
+      prior.targetVolumeId !== result.targetVolumeId || result.parent !== next)) {
+      throw new Error('等待区、卷或博主已变化，请返回等待区重新选择。');
+    }
+    const preserved = rereading ? selectedNames.value : undefined;
+    directories.value = preserved ? { ...result, items: retainMissingDirectories(result.items, preserved) } : result;
+    creatorName.value = result.creator.name;
+    if (result.targetVolumeId != null) selectedVolumeId.value = result.targetVolumeId;
+    if (result.root) waitingRoot.value = result.root;
+    parent.value = next ?? '';
+    selectedNames.value = preserved ?? (next ? defaultAdmissionDirSelection(result.items) : []);
+    dirSearch.value = '';
+    dirStatusFilter.value = next ? defaultAdmissionDirStatusFilter(directories.value.items, preserved) : 'all';
+  } catch (cause) {
+    if (current === generation && request === directoryRequest && !disposed) {
+      directoryError.value = cause instanceof Error ? cause.message : '目录读取失败';
+      error.value = directoryError.value;
+    }
+  } finally {
+    if (current === generation && request === directoryRequest && !disposed) directoryLoading.value = false;
+  }
+}
+function selectVisible() {
+  selectedNames.value = [...new Set([...selectedNames.value, ...dirRange.value.selectable])];
+}
 async function onTargetVolumeChange() { if(busy.value)return; userSelectedVolume.value=true; ++directoryRequest; directoryLoading.value=false; directories.value=null; directoryError.value=''; error.value=''; parent.value=''; selectedNames.value=[]; dirSearch.value=''; dirStatusFilter.value='all'; waitingRoot.value=effectiveVolume.value&&!effectiveVolume.value.isPrimary?'':(settings.value?.waitingRoot??''); if(effectiveVolume.value&&!(effectiveVolume.value.localAdmissionReady??effectiveVolume.value.canDirectWebIngest))return; await browse(); }
 function selectAll() { selectedNames.value=directories.value?.items.filter(dir=>dir.selectable).map(dir=>dir.name)??[]; }
 function selectNotInGallery() { selectedNames.value=nonGalleryAdmissionDirSelection(directories.value?.items??[]); }
@@ -527,7 +581,7 @@ async function refreshBatch(poll=false) {
 }
 async function handleAdRulesChanged(msg:string) { showDuplicateBatchConfirm.value=false; undoStack.value=[]; adsChecked.value=false; confirmChecked.value=false; await refreshBatch(false); notice.value=msg; }
 async function preview() {
-  if(busy.value||tooManyDirectoriesReason.value)return; const token=++mutationToken; busy.value=true;previewing.value=true;error.value='';
+  if(previewBlockReason.value)return; const token=++mutationToken; busy.value=true;previewing.value=true;error.value='';
   try {
     const targetVolId = creatorOwningVolumeId.value ?? selectedVolumeId.value;
     const result=await api.createAdmissionPreview({creatorId:creatorId.value,parent:parent.value,directories:[...selectedNames.value],acceptExistingVersion:acceptExistingVersion.value,...(sourceEvidenceId.value?{sourceEvidenceId:sourceEvidenceId.value}:{}),...(targetVolId != null && availableVolumes.value.length > 0 ? {targetVolumeId:targetVolId}:{})});
@@ -670,4 +724,5 @@ onBeforeUnmount(()=>{disposed=true;mutationToken++;generation++;stopPoll();unsub
 .dir-status{display:inline-block;margin-left:.45rem;font-size:.72rem;padding:.1rem .4rem;border-radius:.3rem;border:1px solid #8883;vertical-align:middle}.dir-status-new{border-color:#2c8a4b55;background:#2c8a4b14;color:#216b3a}.dir-status-in_gallery_disk{border-color:#8884;background:#8882;opacity:.8}.dir-status-title_exact{border-color:#aa773355;background:#eeaa1116;color:#996211}.dir-status-title_similar{border-color:#5b7fb855;background:#5b7fb814;color:#395a8f}.dir-hint{font-size:.72rem;opacity:.7}
 .batch-triage-bar{margin:.65rem 0;padding:.65rem .8rem;border:1px solid #8883;border-radius:.65rem;background:rgba(119,100,176,.05)}.batch-triage-bar .actions{margin:0 0 .3rem}.batch-triage-bar button{font-size:.82rem;padding:.4rem .7rem}.batch-triage-bar .undo-btn{border-color:#aa773355;color:#996211}
 .review-row.focused-peer{border-left:3px solid var(--accent,#7764b0);padding-left:.75rem;background:rgba(119,100,176,.04)}
+@media(max-width:460px){.stage-actions{flex-direction:column;align-items:stretch;gap:.4rem}.stage-actions>button{width:100%}}
 </style>

@@ -98,6 +98,59 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     expect(wrapper.text()).toContain('预览草稿 · 未执行');expect(wrapper.text()).toContain('0 接纳 · 0 跳过 · 0 暂缓');expect(wrapper.get('[data-test=admission-item-first]').find('fieldset').exists()).toBe(false);
     await button(wrapper,'选择未发现候选的作品').trigger('click');expect(wrapper.find('[data-ad-filename]').exists()).toBe(false);expect(button(wrapper,'查看入库确认').attributes('disabled')).toBeDefined();expect(api.executeAdmission).not.toHaveBeenCalled();expect(record.suggestedAction.approvedAds).toEqual(['广告.txt']);
   });
+  it('keeps manual deferrals when a bulk choice spans a filtered single-creator draft and allows undo',async()=>{
+    const records=[item('hold'), item('auto'), item('candidate','B')];
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:records,total:3,page:1,pageSize:100});
+    const {wrapper}=await render('?batch=batch-synthetic');
+    const choice=(key:string)=>wrapper.get<HTMLSelectElement>(`[data-test="admission-item-${key}"] select`);
+    await choice('hold').setValue('new');
+    await choice('hold').setValue('defer');
+    const filter=wrapper.get('[data-test=single-issue-filter]');
+    await filter.setValue('read_error');
+    expect(wrapper.findAll('.review-row')).toHaveLength(0);
+    const before=wrapper.text();
+    await button(wrapper,'选择未发现候选的作品').trigger('click');
+    await filter.setValue('all');
+    expect(choice('hold').element.value).toBe('defer');
+    expect(before).toContain('筛选外 1');
+    expect(choice('auto').element.value).toBe('new');
+    expect(choice('candidate').element.value).toBe('defer');
+    await wrapper.get('[data-test=single-undo-batch-op]').trigger('click');
+    expect(choice('auto').element.value).toBe('defer');
+    expect(api.executeAdmission).not.toHaveBeenCalled();
+  });
+  it('undo preserves a subsequent explicit deferral, including on a second bulk selection',async()=>{
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:[item('hold'),item('automatic')],total:2,page:1,pageSize:100});
+    const {wrapper}=await render('?batch=batch-synthetic');
+    const choice=(key:string)=>wrapper.get<HTMLSelectElement>(`[data-test="admission-item-${key}"] select`);
+    await button(wrapper,'选择未发现候选的作品').trigger('click');
+    await choice('hold').setValue('defer');
+    await wrapper.get('[data-test=single-undo-batch-op]').trigger('click');
+    expect(choice('automatic').element.value).toBe('defer');
+    await button(wrapper,'选择未发现候选的作品').trigger('click');
+    expect(choice('hold').element.value).toBe('defer');
+    expect(choice('automatic').element.value).toBe('new');
+    await choice('automatic').setValue('skip');
+    expect(wrapper.find('[data-test=single-undo-batch-op]').exists()).toBe(false);
+    expect(api.executeAdmission).not.toHaveBeenCalled();
+  });
+
+  it('does not skip another explicitly deferred item when keeping a peer',async()=>{
+    const records=[
+      {...item('keeper','C'),peerCandidates:[{sourceRelativePath:'peer',reasons:['待核对']}]},
+      {...item('peer','C'),peerCandidates:[{sourceRelativePath:'keeper',reasons:['待核对']}]}
+    ];
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:records,total:2,page:1,pageSize:100});
+    const {wrapper}=await render('?batch=batch-synthetic');
+    const peer=wrapper.get<HTMLSelectElement>('[data-test=admission-item-peer] select');
+    await peer.setValue('new');
+    await peer.setValue('defer');
+    await wrapper.get('[data-test=admission-item-keeper] [data-test=keep-this-skip-peers]').trigger('click');
+    expect(peer.element.value).toBe('defer');
+    expect(wrapper.get<HTMLSelectElement>('[data-test=admission-item-keeper] select').element.value).toBe('defer');
+    expect(wrapper.text()).toContain('本次未改动草稿');
+    expect(api.executeAdmission).not.toHaveBeenCalled();
+  });
   it('bulk-selects only undecided A items and preserves manual choices and edited new-work fields',async()=>{
     const records=[{...item('existing'),candidates:[work]},item('skip'),{...item('edited'),ads:[{relativePath:'492.jpg',size:12,automatic:true},{relativePath:'指定广告.txt',size:8}],suggestedAction:{key:'edited',action:'new' as const,displayTitle:'上次名称',primary:true,approvedAds:['492.jpg']}},item('copy'),item('undecided'),item('candidate','B'),item('complex','D')];
     vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:records,total:records.length,page:1,pageSize:100});const {wrapper}=await render('?batch=batch-synthetic');
@@ -861,6 +914,53 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     expect(api.executeAdmission).not.toHaveBeenCalled();
   });
 
+  it('preserves same-folder choices including an empty choice, blocks vanished items and leaves arrivals unchecked',async()=>{
+    const single=dir('别名目录');
+    const base={selectable:true,matchedCreatorIds:[],matchesSelectedCreator:false};
+    const existing={...base,name:'已有目录',galleryStatus:'in_gallery_disk' as const};
+    const match={...base,name:'待核对',galleryStatus:'title_exact' as const};
+    const added={...base,name:'新到',galleryStatus:'new' as const};
+    const visible=()=>wrapper.get('[data-test=single-directory-list]');
+    const refresh=async()=>{await button(wrapper,'刷新当前目录').trigger('click');await flushPromises();};
+    vi.mocked(api.fetchAdmissionDirectories).mockResolvedValueOnce(dir()).mockResolvedValueOnce({...single,items:[existing,match]});
+    const {wrapper}=await render();
+    expect(wrapper.text()).not.toContain('返回等待区');
+    expect(wrapper.find('[data-test=admission-preview]').exists()).toBe(false);
+    await wrapper.get('.directory-list button').trigger('click');await flushPromises();
+    expect(wrapper.text()).toContain('返回等待区');
+    await visible().get('input').setValue(true);
+    vi.mocked(api.fetchAdmissionDirectories).mockResolvedValue({...single,items:[existing,match,added]});
+    await refresh();
+    expect(visible().findAll('input:checked').map(d=>d.attributes('value'))).toEqual(['待核对']);
+    await visible().get('input:checked').setValue(false);
+    await refresh();
+    expect(visible().findAll('input:checked')).toHaveLength(0);
+    await visible().get('input[value=待核对]').setValue(true);
+    vi.mocked(api.fetchAdmissionDirectories).mockResolvedValue({...single,items:[existing,added]});
+    await refresh();
+    expect(visible().text()).toContain('原目录已不存在');
+    expect(wrapper.get('[data-test=admission-preview]').attributes('disabled')).toBeDefined();
+    await visible().get('input:checked').setValue(false);
+    expect(visible().get('input[value=待核对]').attributes('disabled')).toBeDefined();
+    await visible().get('input[value=新到]').setValue(true);
+    await wrapper.get('[data-test=admission-preview]').trigger('click');
+    expect(api.createAdmissionPreview).toHaveBeenCalledWith(expect.objectContaining({directories:['新到']}));
+    expect(api.executeAdmission).not.toHaveBeenCalled();
+  });
+
+  it('rejects cross-root refresh, allows a fresh selection only after returning to the waiting root',async()=>{
+    const {wrapper}=await render();
+    await wrapper.get('.directory-list button').trigger('click');await flushPromises();
+    vi.mocked(api.fetchAdmissionDirectories).mockResolvedValueOnce({...dir('别名目录'),root:'X:/其他等待区'});
+    await button(wrapper,'刷新当前目录').trigger('click');await flushPromises();
+    expect(wrapper.text()).toContain('等待区、卷或博主已变化');
+    expect(wrapper.get('[data-test=admission-preview]').attributes('disabled')).toBeDefined();
+    expect(api.createAdmissionPreview).not.toHaveBeenCalled();
+    await button(wrapper,'返回等待区').trigger('click');await flushPromises();
+    await wrapper.get('.directory-list button').trigger('click');await flushPromises();
+    expect(wrapper.get('[data-test=admission-preview]').attributes('disabled')).toBeUndefined();
+  });
+
   it('PR-C C1/C2: single-creator view selects only unseen items, shows title matches and handles loading and all-in-gallery folders', async () => {
     const delayedSubdirs = deferred<AdmissionDirectories>();
     vi.mocked(api.fetchAdmissionDirectories).mockImplementation((_id, parent) => {
@@ -912,6 +1012,15 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     expect(wrapper.get('[data-test=single-directory-list] input:checked').attributes('value')).toBe('003 全新新作');
     expect(wrapper.get('[data-test=single-dir-filter-attention]').attributes('aria-pressed')).toBe('true');
     expect(wrapper.findAll('[data-test=single-directory-list] label')).toHaveLength(3);
+    expect(wrapper.get('[data-test=single-select-all]').text()).toContain('含隐藏 1 个');
+    await wrapper.get('[data-test=single-dir-filter-title_match]').trigger('click');
+    await wrapper.get('[data-test=single-select-visible]').trigger('click');
+    expect(wrapper.text()).toContain('已选 3 / 4 个目录');
+    expect(wrapper.text()).toContain('含隐藏已选 1 个');
+    await wrapper.get('[data-test=single-dir-filter-all]').trigger('click');
+    expect(wrapper.findAll('[data-test=single-directory-list] input:checked')).toHaveLength(3);
+    await wrapper.get('[data-test=single-select-all]').trigger('click');
+    expect(wrapper.text()).toContain('已选 4 / 4 个目录');
     await wrapper.get('[data-test=single-select-not-in-gallery]').trigger('click');
     expect(wrapper.text()).toContain('已选 3 / 4 个目录');
     await wrapper.get('[data-test=single-select-strict-new]').trigger('click');

@@ -1,4 +1,4 @@
-import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
+import { enableAutoUnmount, flushPromises, mount, RouterLinkStub } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import ManagedCreatorRoster from './ManagedCreatorRoster.vue';
@@ -14,7 +14,7 @@ vi.mock('../api/gallery',()=>({fetchArchiveCatalog:vi.fn(),fetchArchiveCatalogCr
 vi.mock('../api/local-admission',()=>({fetchAdmissionBatches:vi.fn()}));
 vi.mock('../api/managed-creators',()=>({createManagedCreator:vi.fn(),fetchManagedCreatorEditingState:vi.fn(),saveManagedCreatorProfile:vi.fn(),saveManagedCreatorDirectories:vi.fn(),updateManagedCreator:vi.fn(),addManagedAlias:vi.fn(),deleteManagedAlias:vi.fn(),setManagedCreatorActive:vi.fn(),previewManagedCreatorDeletion:vi.fn(),deleteUnusedManagedCreator:vi.fn(),linkManagedFolder:vi.fn(),unlinkManagedFolder:vi.fn(),fetchIngestDestination:vi.fn(),setIngestDestination:vi.fn()}));
 const button=(wrapper:ReturnType<typeof mount>,text:string)=>wrapper.findAll('button').find(b=>b.text()===text)!;
-const mountRoster=()=>mount(ManagedCreatorRoster,{global:{stubs:{SourceEvidencePanel:true}}});
+const mountRoster=()=>mount(ManagedCreatorRoster,{global:{stubs:{SourceEvidencePanel:true,RouterLink:RouterLinkStub}}});
 describe('managed roster UI',()=>{
   enableAutoUnmount(afterEach);
   afterEach(()=>{vi.useRealTimers();vi.restoreAllMocks();});
@@ -28,8 +28,16 @@ describe('managed roster UI',()=>{
   });
   it('offers direct admission and opens the modal read-only overview without writes or execution components',async()=>{
     const w=mountRoster();await flushPromises();expect(w.get('.creator-card').text()).toContain('平台作品');expect(w.get('.creator-card').text()).toContain('已关联');
-    expect(w.get('.card-actions').findAll('button').map(item=>item.text())).toEqual(['资源目录','管理资料','去入库']);expect(w.get('.card-actions').findAll('a')).toHaveLength(0);
-    await button(w,'管理资料').trigger('click');await flushPromises();expect(w.get('.creator-panel').attributes('aria-modal')).toBe('true');expect(w.get('#creator-tab-overview').attributes('aria-selected')).toBe('true');
+    expect(w.get('.creator-name').text()).toBe(creator.name);
+    expect(w.get('.creator-name').attributes('aria-label')).toBe('管理 '+creator.name);
+    expect(w.get('.admit').text()).toBe('去入库');
+    expect(w.find('.creator-card .missing').exists()).toBe(false);
+    expect(button(w,'重置筛选')).toBeUndefined();
+    expect(w.get('#roster-advanced option[value="no-local"]').text()).toBe('有平台作品、尚未入库');
+    await w.get('.catalog-entry').trigger('click');
+    expect(w.emitted('resource-catalog')).toEqual([[creator.id]]);
+    expect(w.find('.creator-panel').exists()).toBe(false);
+    await w.get('.creator-name').trigger('click');await flushPromises();expect(w.get('.creator-panel').attributes('aria-modal')).toBe('true');expect(w.get('#creator-tab-overview').attributes('aria-selected')).toBe('true');
     expect(w.find('.profile-form').exists()).toBe(false);expect(w.find('source-evidence-panel-stub').exists()).toBe(false);expect(api.fetchManagedCreatorEditingState).not.toHaveBeenCalled();expect(api.saveManagedCreatorProfile).not.toHaveBeenCalled();expect(w.emitted('plan-downloads')).toBeUndefined();
     await button(w,'关闭').trigger('click');await flushPromises();expect(w.find('.creator-panel').exists()).toBe(false);
   });
@@ -47,6 +55,7 @@ describe('managed roster UI',()=>{
     await flushPromises();
     expect(w.get('#roster-advanced').isVisible()).toBe(true);
     expect(w.findAll('.admit')).toHaveLength(1);
+    expect(w.get('.admit').attributes('href')).toBe('/creator-admission/local/42');
     useAuthStore(pinia).capabilities.canManageLibrary = false;
     await flushPromises();
     expect(w.find('.admit').exists()).toBe(false);
@@ -117,7 +126,7 @@ describe('managed roster UI',()=>{
   });
   it('shows collections, missing and unresolved read-only without retired download task planning triggers',async()=>{
     vi.mocked(fetchArchiveCatalogCreator).mockResolvedValue({...structuredClone(creator),remoteWorks:2,missingWorks:1,unresolvedLocalWorks:1,collections:[{id:20,source:'ecytt',sourceCollectionId:'20',title:'Alpha collection',url:'https://ecytt.example/20.html',declaredWorkCount:2,observedAt:'2026-09-01T00:00:00Z',deliveries:[]}],missing:[{workId:30,source:'ecytt',sourceCollectionId:'20',sourceOrder:2,sourceOrderLabel:'NO.002',title:'Second work'}],unresolved:[{folderName:'Uncertain album',relativePath:'Alpha/Uncertain album',parsedSourceOrder:null,status:'ambiguous'}]});
-    const w=mountRoster();await flushPromises();await button(w,'管理资料').trigger('click');await flushPromises();expect(w.text()).toContain('Alpha collection');expect(w.text()).toContain('NO.002 · Second work');expect(w.text()).toContain('Alpha/Uncertain album');expect(w.text()).toContain('对应存在歧义');expect(w.get('a[href="https://ecytt.example/20.html"]').attributes('rel')).toContain('noopener');expect(button(w,'生成此博主的缺失获取任务')).toBeUndefined();
+    const w=mountRoster();await flushPromises();await w.get('.creator-name').trigger('click');await flushPromises();expect(w.text()).toContain('Alpha collection');expect(w.text()).toContain('NO.002 · Second work');expect(w.text()).toContain('Alpha/Uncertain album');expect(w.text()).toContain('对应存在歧义');expect(w.get('a[href="https://ecytt.example/20.html"]').attributes('rel')).toContain('noopener');expect(button(w,'生成此博主的缺失获取任务')).toBeUndefined();
     await button(w,'来源与补齐').trigger('click');await flushPromises();expect(button(w,'生成此博主的缺失获取任务')).toBeUndefined();expect(w.find('source-evidence-panel-stub').exists()).toBe(true);
   });
   it('debounces typing, flushes Enter once, and applies clearing immediately',async()=>{
@@ -167,7 +176,7 @@ describe('managed roster UI',()=>{
     const input = w.get('.roster-filters input');
     await input.setValue('AlphaX');
     await input.setValue('Alpha');
-    await button(w, '管理资料').trigger('click');
+    await w.get('.creator-name').trigger('click');
     await flushPromises();
     await vi.advanceTimersByTimeAsync(320);
     await flushPromises();
@@ -189,11 +198,11 @@ describe('managed roster UI',()=>{
     const w=mountRoster();await flushPromises();await button(w,'新增博主').trigger('click');await flushPromises();await w.get('.profile-form input').setValue('Alpha');vi.mocked(api.createManagedCreator).mockRejectedValueOnce(new RequestError('Identity conflict',409,{candidates:[{id:1,name:'Alpha'}]}));await w.get('.profile-form').trigger('submit');await flushPromises();expect(w.get('[role=alert]').text()).toContain('Identity conflict');expect(w.get('.warning').text()).toContain('#1 Alpha');await w.get('.warning input[type=checkbox]').setValue(true);await w.get('.profile-form').trigger('submit');await flushPromises();expect(api.createManagedCreator).toHaveBeenLastCalledWith(expect.objectContaining({confirmDistinct:true}));
   });
   it('keeps edits until save and refreshes the same roster page without moving it',async()=>{
-    const w=mountRoster();await flushPromises();await button(w,'下一页').trigger('click');await flushPromises();await button(w,'管理资料').trigger('click');await flushPromises();await button(w,'资料').trigger('click');await flushPromises();const count=vi.mocked(fetchArchiveCatalog).mock.calls.length;await w.get('.profile-form input').setValue('Renamed');await w.get('.profile-form select').setValue('kept');await flushPromises();expect(api.saveManagedCreatorProfile).not.toHaveBeenCalled();expect(fetchArchiveCatalog).toHaveBeenCalledTimes(count);await w.get('.profile-form').trigger('submit');await flushPromises();expect(api.saveManagedCreatorProfile).toHaveBeenCalledWith(1,expect.objectContaining({name:'Renamed',preference:'kept',expectedRevision:'profile-1'}));expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({page:2}));expect(api.updateManagedCreator).not.toHaveBeenCalled();
+    const w=mountRoster();await flushPromises();await button(w,'下一页').trigger('click');await flushPromises();await w.get('.creator-name').trigger('click');await flushPromises();await button(w,'资料').trigger('click');await flushPromises();const count=vi.mocked(fetchArchiveCatalog).mock.calls.length;await w.get('.profile-form input').setValue('Renamed');await w.get('.profile-form select').setValue('kept');await flushPromises();expect(api.saveManagedCreatorProfile).not.toHaveBeenCalled();expect(fetchArchiveCatalog).toHaveBeenCalledTimes(count);await w.get('.profile-form').trigger('submit');await flushPromises();expect(api.saveManagedCreatorProfile).toHaveBeenCalledWith(1,expect.objectContaining({name:'Renamed',preference:'kept',expectedRevision:'profile-1'}));expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({page:2}));expect(api.updateManagedCreator).not.toHaveBeenCalled();
   });
   it('closes the deleted panel and refreshes the same filtered roster without executing unrelated mutations',async()=>{
     vi.mocked(fetchArchiveCatalogCreator).mockResolvedValue(structuredClone(unusedCreator));vi.mocked(api.fetchManagedCreatorEditingState).mockResolvedValue(editingState(unusedCreator));vi.mocked(api.previewManagedCreatorDeletion).mockResolvedValue({creatorId:1,name:'Alpha',eligible:true,blockers:[],confirmationToken:'approved',removableAliases:0,removalScope:[{kind:'creator',label:'博主身份',count:1}]});vi.mocked(api.deleteUnusedManagedCreator).mockResolvedValue({deleted:true,creatorId:1});
-    const w=mountRoster();await flushPromises();await w.get('.roster-filters').findAll('select')[2]!.setValue('inactive');await flushPromises();await button(w,'管理资料').trigger('click');await flushPromises();await button(w,'资料').trigger('click');await flushPromises();await w.get('[data-test=preview-creator-deletion]').trigger('click');await flushPromises();vi.mocked(fetchArchiveCatalog).mockResolvedValue({...payload,items:[],total:0,hasMore:false});await w.get('[data-test=confirm-creator-deletion]').trigger('click');await flushPromises();
+    const w=mountRoster();await flushPromises();await w.get('.roster-filters').findAll('select')[2]!.setValue('inactive');await flushPromises();await w.get('.creator-name').trigger('click');await flushPromises();await button(w,'资料').trigger('click');await flushPromises();await w.get('[data-test=preview-creator-deletion]').trigger('click');await flushPromises();vi.mocked(fetchArchiveCatalog).mockResolvedValue({...payload,items:[],total:0,hasMore:false});await w.get('[data-test=confirm-creator-deletion]').trigger('click');await flushPromises();
     expect(w.find('.creator-panel').exists()).toBe(false);expect(w.findAll('.creator-card')).toHaveLength(0);expect(fetchArchiveCatalog).toHaveBeenLastCalledWith(expect.objectContaining({active:'inactive'}));expect(w.text()).toContain('未删除本地文件');expect(w.emitted('changed')).toHaveLength(1);expect(api.deleteUnusedManagedCreator).toHaveBeenCalledExactlyOnceWith(1,'approved');expect(api.unlinkManagedFolder).not.toHaveBeenCalled();
   });
 });

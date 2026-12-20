@@ -147,7 +147,7 @@
           <thead>
             <tr>
               <th v-if="!creatorId">博主</th>
-              <th>NO</th><th>作品</th>
+              <th>NO</th><th>作品 <span class="hint">· 展开详情</span></th>
               <th>排序日期</th>
               <th>内容</th>
               <th>状态</th>
@@ -171,12 +171,17 @@
                   <span v-if="item.localState === 'indexed' && item.sources.length" aria-label="无异常">—</span>
                 </td>
                 <td class="actions-cell">
-                  <div class="row-actions" @click.stop>
+                  <div v-if="item.primaryPostId && item.localState === 'indexed'" class="row-actions" @click.stop>
                     <RouterLink
-                      class="removal-button removal-neutral hover:bg-surface-hover"
-                      v-if="item.primaryPostId && item.localState === 'indexed'"
                       :to="`/library/${item.creatorId}/works/${item.primaryPostId}`"
-                      title="查看图集">查看图集</RouterLink><button
+                      title="查看图集">查看图集</RouterLink>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="expanded === item.workId" :id="`resource-detail-${item.workId}`">
+                <td :colspan="creatorId ? 6 : 7" class="detail">
+                  <div class="detail-actions">
+                    <button
                       class="removal-button removal-neutral"
                       :disabled="rowLocked || busy"
                       title="复制单条目录" @click="copyOne(item)"
@@ -184,6 +189,7 @@
                       复制单条
                     </button>
                     <button
+                      v-if="auth.canDeleteMedia"
                       class="removal-button removal-danger-outline"
                       type="button"
                       :disabled="rowLocked || !payload.readModel.complete || payload.readModel.status !== 'ready'"
@@ -192,10 +198,6 @@
                       移入回收站
                     </button>
                   </div>
-                </td>
-              </tr>
-              <tr v-if="expanded === item.workId" :id="`resource-detail-${item.workId}`">
-                <td :colspan="creatorId ? 6 : 7" class="detail">
                   <p v-if="detailLoading">正在读取详情…</p>
                   <template v-else-if="details[item.workId]"
                     ><p>
@@ -291,7 +293,7 @@
       </footer>
     </template>
     <WorkRemovalDialog
-      v-if="removalTarget"
+      v-if="removalTarget && auth.canDeleteMedia"
       :work-id="removalTarget.workId"
       :creator-id="removalTarget.creatorId"
       mode="trash"
@@ -311,8 +313,9 @@
 import WorkRemovalDialog from './WorkRemovalDialog.vue';
 import { refreshLibraryAfterRemoval } from '../utils/refresh-library';
 
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
+import { useAuthStore } from '../stores/auth';
 import { useCreatorReadingStore } from '../stores/creator-reading';
 import { RequestError } from '../api/http';
 import {
@@ -325,7 +328,8 @@ import {
   type ResourcePage,
   type ResourceRow
 } from '../api/resource-catalog';
-const props = withDefaults(defineProps<{ creatorId: number | null; globalScope?: boolean; scopeError?: string }>(), { globalScope: true, scopeError: '' });
+const props = withDefaults(defineProps<{ creatorId: number | null; globalScope?: boolean; scopeError?: string; permissionContext?: string }>(), { globalScope: true, scopeError: '', permissionContext: '' });
+const auth = useAuthStore();
 const emit = defineEmits<{ select: [id: number | null]; all: []; resolved: [id: number | null]; unavailable: []; changed: [] }>();
 const hasScope = computed(() => !props.scopeError && (props.creatorId !== null || props.globalScope !== false));
 const exportOpen = ref(false), moreOpen = ref(false), notesOpen = ref(false);
@@ -469,7 +473,7 @@ async function searchCreators() {
     if (current === searchToken) searchNotice.value = e instanceof Error ? e.message : '查找失败，请重试。';
   }
 }
-async function loadPage(page = 1, refreshRevision = false, background = false) {
+async function loadPage(page = 1, refreshRevision = false, background = false): Promise<void> {
   if (disposed || !hasScope.value || (stale.value && !refreshRevision)) return;
   clearTimeout(pollTimer);
   const id = props.creatorId,
@@ -493,6 +497,10 @@ async function loadPage(page = 1, refreshRevision = false, background = false) {
       refreshRevision ? undefined : payload.value?.revision
     );
     if (current !== token) return;
+    if (!payload.value && page > 1 && !result.items.length) {
+      const last = Math.max(1, Math.ceil(result.total / result.pageSize));
+      if (last < page) return loadPage(last, true);
+    }
     if (background && payload.value) {
       if (payload.value.revision === result.revision) {
         // Polling reports build progress without closing a selected detail or moving pages.
@@ -559,6 +567,23 @@ function compositionEnd(event: Event) {
   composing = false;
   queryInput(event);
 }
+async function openScope() {
+  // Only the last position is remembered. Always request a fresh page, never reuse rows or dialogs.
+  const saved = reading.resourcePage;
+  reading.resourcePage = null;
+  if (!hasScope.value) return;
+  if (!saved || saved.creatorId !== props.creatorId || saved.permission !== props.permissionContext) {
+    return loadPage(1, true);
+  }
+  Object.assign(filters, saved.filters);
+  const pending = loadPage(saved.page, true);
+  const request = token;
+  await pending;
+  await nextTick();
+  if (request === token && !rowLocked.value && saved.scrollY && payload.value?.revision === saved.revision) {
+    window.scrollTo(0, saved.scrollY);
+  }
+}
 watch(
   () => [props.creatorId, props.globalScope, props.scopeError],
   () => {
@@ -585,23 +610,28 @@ watch(
     filters.q = '';
     filters.localState = 'all';
     filters.source = 'all';
-    if (hasScope.value) void loadPage(1, true);
+    void openScope();
   },
   { immediate: true }
 );
 watch(
   () => reading.generation,
   () => {
-    if (payload.value) {
-      stale.value = true;
-      ++token;
-      ++detailToken;
-      ++exportToken;
-      clearMetadataDownload();
-      loading.value = false;
-      busy.value = false;
+    if (!payload.value && !loading.value) return;
+    stale.value = true;
+    ++token;
+    ++detailToken;
+    ++exportToken;
+    clearMetadataDownload();
+    loading.value = false;
+    detailLoading.value = false;
+    busy.value = false;
+    if (!payload.value) {
+      error.value = '作品数据已更新，请重新读取目录。';
+      retry.value = { page: 1, refreshRevision: true };
     }
-  }
+  },
+  { flush: 'sync' }
 );
 async function toggleDetail(workId: number) {
   if (expanded.value === workId) {
@@ -740,6 +770,12 @@ function safeUrl(value: string | null) {
   }
 }
 onBeforeUnmount(() => {
+  if (payload.value && hasScope.value && !rowLocked.value) {
+    reading.resourcePage = {
+      creatorId: props.creatorId, permission: props.permissionContext, filters: { ...filters },
+      page: payload.value.page, scrollY: window.scrollY, revision: payload.value.revision
+    };
+  }
   disposed = true;
   clearMetadataDownload();
   clearTimeout(pollTimer);
@@ -834,11 +870,11 @@ a {
   color: var(--color-accent, #007bcb);
 }
 .table-scroll {
+  container-type: inline-size;
   overflow: auto;
 }
 table {
   width: 100%;
-  min-width: 760px;
   border-collapse: collapse;
   font-size: 0.85rem;
 }
@@ -852,19 +888,25 @@ td {
 th {
   white-space: nowrap;
 }
-.row-actions {
+.detail-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.3rem 0.5rem;
-  min-width: 9rem;
+  margin-bottom: .6rem;
 }
-.row-actions .removal-button {
-  white-space: nowrap;
+.creator-cell button:not(.removal-button), .row-actions a {
+  display: inline-block;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  color: var(--accent);
+  text-decoration: none;
 }
-.row-actions a.removal-button {
-  color: var(--text);
-}
+.creator-cell button { max-width: 100%; text-align: left; overflow-wrap: anywhere }
+.row-actions a { white-space: nowrap }
+.creator-cell button:hover, .row-actions a:hover { text-decoration: underline }
 .detail {
   background: var(--color-bg, #f5f6f8);
   overflow-wrap: anywhere;
@@ -941,6 +983,14 @@ summary { cursor: pointer; }
     font-size: .75rem;
     padding: .2rem .35rem;
   }
+  footer span { flex-basis: 100%; order: -1; text-align: center }
+}
+@container (max-width: 48rem) {
+  th, td { padding-inline: .3rem }
+  .title-cell { min-width: 7rem }
+  th .hint { display: none }
+}
+@container (max-width: 34rem) {
   table, tbody, tr, td { display: block; min-width: 0 }
   thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
   tr.catalog-row {
@@ -955,10 +1005,9 @@ summary { cursor: pointer; }
   .catalog-row .title-cell { min-width: 0; font-weight: 600 }
   .catalog-row .creator-cell, .catalog-row .actions-cell, .catalog-row td:has(.exception-badge, .hint) { grid-column: 1 / -1 }
   .catalog-row td:has([aria-label="无异常"]) { display: none }
-  .creator-cell button { max-width: 100%; text-align: left; overflow-wrap: anywhere }
-  .row-actions { min-width: 0 }
-  .row-actions .removal-button { flex: 1; text-align: center; padding-inline: .35rem }
+  .actions-cell:empty { display: none }
+  .creator-cell button:not(.removal-button), .row-actions a { padding-block: .4rem }
+  .detail-actions .removal-button { flex: 1; text-align: center; padding-inline: .35rem }
   .detail { padding-inline: .35rem }
-  footer span { flex-basis: 100%; order: -1; text-align: center }
 }
 </style>

@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useAuthStore } from '../stores/auth';
 import { pinia } from '../stores/pinia';
+import { resetAdmissionPipelineStateForTest, sharedAdmissionPipelineState } from '../utils/admission-pipeline-events';
 import UpstreamStagingView from './UpstreamStagingView.vue';
 
 const apiMocks = vi.hoisted(() => ({
@@ -357,6 +358,98 @@ describe('UpstreamStagingView', () => {
     apiMocks.removeUpstreamUnpackPassword.mockResolvedValue({ ok: true });
   });
 
+  it('distinguishes unscanned, empty, awaiting admission and ingested history without auto-starting work', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [] });
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValue(scanBatch(0));
+    const history = { id: 8, status: 'ingested', cleanupStatus: 'recycled', sourceArchivePath: 'R:/old.7z' };
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({ jobs: [history] });
+    const { wrapper } = await mountStagingView();
+    const queue = () => wrapper.get('[data-test="unpack-queue-summary"]').text();
+    expect(queue()).toContain('尚未扫描');
+    expect(queue()).not.toContain('待解 0');
+    expect(wrapper.get('[data-test="unpack-history-details"] summary').text()).toContain('已入库 1');
+    expect(wrapper.find('[data-test="goto-local-admission-link"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="goto-bridge-token-settings-link"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="open-staging-env-btn"]').exists()).toBe(false);
+    expect(apiMocks.scanUpstreamUnpackInbox).not.toHaveBeenCalled();
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+    expect(queue()).toContain('已扫描，未发现可解包文件');
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({ jobs: [history, {
+      id: 9, status: 'unpacked', cleanupStatus: 'not_ready', sourceArchivePath: 'R:/ready.7z'
+    }] });
+    await wrapper.get('[data-test="staging-refresh-btn"]').trigger('click');
+    await flushPromises();
+    expect(queue()).toContain('已解包待入库 1');
+    expect(wrapper.get('[data-test="goto-local-admission-link"]').attributes('href')).toBe('/creator-admission/local?from=unpack');
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce(scanBatch(2));
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="staging-no-active-batches"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="unpack-all-staging-btn"]').text()).toBe('解包 2026-12-10-b01 批次 2 个');
+    wrapper.unmount();
+  });
+
+  it('preserves the admission handoff for unpacked jobs older than the latest 200 without scanning', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [] });
+    const jobs = Array.from({ length: 200 }, (_, id) => ({
+      id: id + 2, status: 'ingested', cleanupStatus: 'recycled', sourceArchivePath: `R:/history/${id}.7z`
+    }));
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({ jobs });
+    const { wrapper } = await mountStagingView();
+    try {
+      Object.assign(sharedAdmissionPipelineState, { hasSummary: true, unpackedReadyCount: 1 });
+      await flushPromises();
+      expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('已解包待入库 1');
+      expect(wrapper.get('[data-test="goto-local-admission-link"]').attributes('href')).toBe('/creator-admission/local?from=unpack');
+      expect(wrapper.get('[data-test="unpack-history-details"] summary').text()).toContain('最近 200 条执行记录 · 已入库 200');
+      sharedAdmissionPipelineState.unpackedReadyCount = 0;
+      await flushPromises();
+      expect(wrapper.find('[data-test="goto-local-admission-link"]').exists()).toBe(false);
+      expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledTimes(1);
+      expect(apiMocks.scanUpstreamUnpackInbox).not.toHaveBeenCalled();
+      expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+      resetAdmissionPipelineStateForTest();
+    }
+  });
+
+  it('requires an explicit cross-batch confirmation and never expands to manual or processed files', async () => {
+    const batches = ['A', 'B'].map((id, i) => ({
+      id, status: 'staged', creatorCount: 1, maxCreators: 50, creators: [],
+      counts: { total: i + 2, staged: i + 2, pending: 0, claimed: 0, downloaded: 0, unpacking: 0, unpacked: 0, ingested: 0, cancelled: 0, failed: 0 }
+    }));
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches });
+    const scanned = scanBatch(6);
+    scanned.stagingItems.forEach((item, index) => { item.batchId = index < 2 ? 'A' : 'B'; });
+    scanned.stagingItems[5]!.alreadyProcessed = true;
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValue({
+      ...scanned, manualItems: [{ archiveName: 'manual.7z', relativePath: 'manual.7z', archivePath: 'R:/manual.7z', size: 1 }]
+    });
+    apiMocks.executeUpstreamUnpackItem.mockImplementation(async ({ stagingTaskId }) => ({ job: { id: stagingTaskId, status: 'unpacked' } }));
+    const { wrapper } = await mountStagingView();
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    try {
+      const all = wrapper.get('[data-test="unpack-all-staging-btn"]');
+      expect(all.text()).toBe('解包全部 2 批，共 5 个');
+      expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('含 1 个手工包，需单独处理');
+      expect(wrapper.get('[data-test="batch-card-unpack-btn-A"]').text()).toBe('解包本批 2 个');
+      expect(wrapper.get('[data-test="batch-card-unpack-btn-B"]').text()).toBe('解包本批 3 个');
+      await all.trigger('click');
+      expect(confirm.mock.calls[0]?.[0]).toMatch(/2 批.*5 个[\s\S]*A.*2 个[\s\S]*B.*3 个/);
+      expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+      await all.trigger('click');
+      await flushPromises();
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(apiMocks.executeUpstreamUnpackItem.mock.calls.map(([item]) => item.stagingTaskId)).toEqual([1, 2, 3, 4, 5]);
+    } finally {
+      confirm.mockRestore();
+      wrapper.unmount();
+    }
+  });
+
   it('manages batches & delivery cache modal, surfaces persistent failed-cleanup banner, executes staging & manual unpacks, and enforces write-only password modal', async () => {
     const { wrapper } = await mountStagingView();
 
@@ -422,6 +515,7 @@ describe('UpstreamStagingView', () => {
     expect(apiMocks.retryUpstreamUnpackCleanup).toHaveBeenCalledWith(501);
 
     // Environment & write-only password vault modal
+    await wrapper.get('[data-test="staging-more-menu-btn"]').trigger('click');
     await wrapper.get('[data-test="open-staging-env-btn"]').trigger('click');
     await wrapper.get('[data-test="unpack-inbox-root-input"]').setValue('R:\\cos原始压缩包-新');
     await wrapper.get('[data-test="save-unpack-settings-btn"]').trigger('click');
@@ -515,9 +609,10 @@ describe('UpstreamStagingView', () => {
     wrapper.unmount();
   });
 
-  it('provides direct header link to Archive Bridge token settings and refreshes scanInbox silently on refreshAll only after a scan', async () => {
+  it('keeps the Bridge link in More and refreshes scanInbox silently on refreshAll only after a scan', async () => {
     const { wrapper } = await mountStagingView();
 
+    await wrapper.get('[data-test="staging-more-menu-btn"]').trigger('click');
     const bridgeLink = wrapper.get('[data-test="goto-bridge-token-settings-link"]');
     expect(bridgeLink.text()).toContain('插件密钥设置');
     expect(bridgeLink.attributes('href')).toBe('/settings#archive-bridge-token');
@@ -715,7 +810,8 @@ describe('UpstreamStagingView', () => {
 
     const { wrapper } = await mountStagingView();
 
-    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 0 · 已解 1');
+    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('尚未扫描');
+    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('已解包待入库 1');
     await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
     await flushPromises();
 
@@ -723,9 +819,9 @@ describe('UpstreamStagingView', () => {
     expect(wrapper.find('[data-test="manual-archives-section"]').exists()).toBe(false);
     expect(apiMocks.fetchUpstreamOverview).not.toHaveBeenCalled();
 
-    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 2 · 已解 1');
+    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 1 · 解包中 1 · 已解包待入库 1');
     expect(wrapper.text()).toContain('共 4 条执行记录');
-    expect(wrapper.get('[data-test="unpack-all-staging-btn"]').text()).toContain('一键解包本批全部（1）');
+    expect(wrapper.get('[data-test="unpack-all-staging-btn"]').text()).toContain('解包 2026-12-11-b01 批次 1 个');
 
     const unpackingBtn = wrapper.get('[data-test="unpack-staging-btn-910"]');
     expect(unpackingBtn.text()).toContain('解包中...');
@@ -907,7 +1003,7 @@ describe('UpstreamStagingView', () => {
     expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('共处理 3 个（成功 2 · 失败 1）');
     expect(wrapper.get('[data-test="staging-drawer-error"]').text()).toContain('部分解包失败（1 个）');
     expect(wrapper.get('[data-test="scan-staging-error-922"]').text()).toContain('PASSWORD_INVALID');
-    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 1 · 已解 2');
+    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 1 · 已解包待入库 2');
 
     // Case 2: Stop request stops cleanly after item 1 completes
     liveJobs.length = 0;
@@ -921,7 +1017,7 @@ describe('UpstreamStagingView', () => {
     );
     await wrapper.get('[data-test="staging-refresh-btn"]').trigger('click');
     await flushPromises();
-    expect(wrapper.get('[data-test="unpack-all-staging-btn"]').text()).toContain('一键解包本批全部（3）');
+    expect(wrapper.get('[data-test="unpack-all-staging-btn"]').text()).toContain('解包 2026-12-11-b02 批次 3 个');
 
     const stopRunPromise = wrapper.get('[data-test="unpack-all-staging-btn"]').trigger('click');
     await flushPromises();
@@ -947,7 +1043,7 @@ describe('UpstreamStagingView', () => {
 
     expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(1);
     expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('已停止后续解包：已处理 1 / 3 个（成功 1 · 失败 0）');
-    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 2 · 已解 1');
+    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 2 · 已解包待入库 1');
     wrapper.unmount();
   });
 
@@ -971,6 +1067,7 @@ describe('UpstreamStagingView', () => {
     expect(wrapper.find('[data-test="staging-more-menu"]').exists()).toBe(false);
 
     // P1-1: Env modal shows error on save failure and notice on password add
+    await wrapper.get('[data-test="staging-more-menu-btn"]').trigger('click');
     await wrapper.get('[data-test="open-staging-env-btn"]').trigger('click');
     await wrapper.get('[data-test="save-unpack-settings-btn"]').trigger('click');
     await flushPromises();
@@ -1152,9 +1249,9 @@ describe('UpstreamStagingView', () => {
     await flushPromises();
 
     // Queue top button counts all 3; batch A card counts 2; batch B card counts 1
-    expect(wrapper.get('[data-test="unpack-all-staging-btn"]').text()).toContain('（3）');
-    expect(wrapper.get('[data-test="batch-card-unpack-btn-2026-12-11-bA"]').text()).toContain('（2）');
-    expect(wrapper.get('[data-test="batch-card-unpack-btn-2026-12-11-bB"]').text()).toContain('（1）');
+    expect(wrapper.get('[data-test="unpack-all-staging-btn"]').text()).toBe('解包全部 2 批，共 3 个');
+    expect(wrapper.get('[data-test="batch-card-unpack-btn-2026-12-11-bA"]').text()).toBe('解包本批 2 个');
+    expect(wrapper.get('[data-test="batch-card-unpack-btn-2026-12-11-bB"]').text()).toBe('解包本批 1 个');
 
     // Trigger unpack specifically from batch A card
     const runBatchA = wrapper.get('[data-test="batch-card-unpack-btn-2026-12-11-bA"]').trigger('click');
@@ -1184,14 +1281,15 @@ describe('UpstreamStagingView', () => {
     // Only batch A's 2 items were unpacked; batch B's task 951 was untouched!
     expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(2);
     expect(apiMocks.executeUpstreamUnpackItem.mock.calls.map((c) => c[0].stagingTaskId)).toEqual([941, 942]);
-    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 1 · 已解 2');
+    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 1 · 已解包待入库 2');
 
-    // Queue top bar button (no batchId arg) unpacks the remaining batch B item
-    await wrapper.get('[data-test="unpack-all-staging-btn"]').trigger('click');
+    // Only the scoped B card is needed for the one remaining batch.
+    expect(wrapper.find('[data-test="unpack-all-staging-btn"]').exists()).toBe(false);
+    await wrapper.get('[data-test="batch-card-unpack-btn-2026-12-11-bB"]').trigger('click');
     await flushPromises();
     expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(3);
     expect(apiMocks.executeUpstreamUnpackItem.mock.calls[2]![0].stagingTaskId).toBe(951);
-    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 0 · 已解 3');
+    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 0 · 已解包待入库 3');
     wrapper.unmount();
   });
 
@@ -1229,7 +1327,7 @@ describe('UpstreamStagingView', () => {
     window.addEventListener('cosgallery:admission-pipeline-updated', pipelineSpy);
     try {
       const { wrapper } = await mountStagingView();
-      expect(wrapper.get('[data-test="goto-local-admission-link"]').attributes('href')).toBe('/creator-admission/local?from=unpack');
+      expect(wrapper.find('[data-test="goto-local-admission-link"]').exists()).toBe(false);
       expect(wrapper.get('[data-test="batch-card-local-link-2026-12-11-ready"]').attributes('href')).toBe('/creator-admission/local?from=unpack');
 
       await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
@@ -1331,7 +1429,7 @@ describe('UpstreamStagingView', () => {
     expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(201);
     expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(2);
     expect(wrapper.get('[data-test="staging-refresh-warning"]').text()).toContain('扫描未更新');
-    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 0 · 已解 201');
+    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 0 · 已解包待入库 201');
     expect(wrapper.get('[data-test="scan-staging-status-1"]').text()).toContain('已处理');
     expect(wrapper.find('[data-test="unpack-all-staging-btn"]').exists()).toBe(false);
     wrapper.unmount();

@@ -3,11 +3,17 @@
     <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-bg/50 px-3 py-2.5 text-xs">
       <div class="space-y-0.5">
         <div class="font-semibold" data-test="unpack-queue-summary">
-          安全解包队列（待解 {{ pendingScanCount }} · 已解 {{ unpackedCount }}）
+          <span v-if="scanning">正在扫描原始包区…</span>
+          <span v-else-if="!scanResult">原始包区尚未扫描</span>
+          <span v-else-if="!scanResult.exists">原始包目录尚未创建</span>
+          <span v-else-if="!liveStagingItems.length && !liveManualItems.length">已扫描，未发现可解包文件</span>
+          <span v-else>待解 {{ pendingScanCount }}</span>
+          <span v-if="pendingScanCount > unprocessedStagingItems.length">（含 {{ pendingScanCount - unprocessedStagingItems.length }} 个手工包，需单独处理）</span>
+          <span v-if="unpackingCount"> · 解包中 {{ unpackingCount }}</span>
+          <span v-if="unpackedCount"> · 已解包待入库 {{ unpackedCount }}</span>
         </div>
         <div class="text-muted">
-          原始包区：<code>{{ settings?.unpackInboxRoot || '未配置' }}</code>
-          <span v-if="scanResult && !scanResult.exists" class="ml-2 text-amber-700 dark:text-amber-300">（目录尚未创建）</span>
+          原始包区：<code class="break-all">{{ settings?.unpackInboxRoot || '未配置' }}</code>
         </div>
       </div>
       <div class="flex flex-wrap items-center gap-2">
@@ -20,16 +26,14 @@
         >
           {{ scanning ? '扫描原始包区中...' : '扫描原始包区' }}
         </button>
-        <button
-          v-if="unprocessedStagingItems.length > 0"
-          type="button"
-          class="btn-ghost text-xs font-semibold text-emerald-700 dark:text-emerald-300"
-          :disabled="working"
-          data-test="unpack-all-staging-btn"
-          @click="$emit('unpack-all')"
+        <RouterLink
+          v-if="unpackedCount > 0"
+          :to="{ name: 'local-admission-workspace', query: { from: 'unpack' } }"
+          class="btn-ghost text-xs no-underline"
+          data-test="goto-local-admission-link"
         >
-          一键解包本批全部（{{ unprocessedStagingItems.length }}）
-        </button>
+          前往本地入库 ↗
+        </RouterLink>
       </div>
     </div>
 
@@ -37,7 +41,7 @@
     <div v-if="scanResult" class="space-y-3">
       <div class="space-y-1.5">
         <div class="text-xs font-semibold">
-          待解包压缩包（批次自动匹配，{{ liveStagingItems.length }}）
+          批次包（待解 {{ unprocessedStagingItems.length }} / 共 {{ liveStagingItems.length }}）
         </div>
         <div v-if="liveStagingItems.length === 0" class="rounded border border-border bg-bg/30 p-3 text-xs text-muted">
           未扫描到匹配的批次原始包。将网盘客户端批次目录下载到原始包区后点击「扫描原始包区」。
@@ -241,7 +245,7 @@
     <!-- Collapsible Unpack History & Independent Recycle Table -->
     <details class="rounded-lg border border-border bg-bg/30 p-3 text-xs" data-test="unpack-history-details">
       <summary class="cursor-pointer font-semibold text-muted">
-        解包历史与原包回收记录（共 {{ jobs.length }} 条执行记录）
+        解包历史与原包回收记录（{{ jobs.length >= 200 ? '最近' : '共' }} {{ jobs.length }} 条执行记录 · 已入库 {{ ingestedCount }}）
       </summary>
       <div class="mt-2.5">
         <div v-if="jobs.length === 0" class="rounded border border-border bg-bg/30 p-3 text-xs text-muted">
@@ -413,6 +417,10 @@ const props = withDefaults(
 );
 
 const DEFAULT_MANUAL_UNPACK_SOURCES = ['ecytt', 'costuan', 'sndiary'] as const;
+const ingestedCount = computed(() => props.jobs.filter(job => job.status === 'ingested').length);
+const unpackingCount = computed(() =>
+  props.liveStagingItems.filter(item => item.isUnpacking).length + props.liveManualItems.filter(item => item.isUnpacking).length
+);
 
 function availableManualSources(item: ScannedManualArchiveItem): string[] {
   const ordered = new Set<string>(DEFAULT_MANUAL_UNPACK_SOURCES);
@@ -428,7 +436,6 @@ function availableManualSources(item: ScannedManualArchiveItem): string[] {
 
 const emit = defineEmits<{
   (e: 'scan-inbox'): void;
-  (e: 'unpack-all'): void;
   (e: 'unpack-single', item: LiveStagingArchiveItem): void;
   (e: 'unpack-manual', payload: { item: LiveManualArchiveItem; source: string; creatorId: number; entryId?: number }): void;
   (e: 'retry-cleanup', jobId: number): void;

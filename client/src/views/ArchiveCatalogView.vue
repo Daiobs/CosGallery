@@ -13,14 +13,14 @@
     <div v-if="rosterVisited" v-show="workspace === 'roster'">
       <ManagedCreatorRoster ref="managedRoster" @resource-catalog="openResourceCatalog" />
     </div>
-    <ResourceCatalog v-if="workspace === 'resources'" :key="permissionContext"
+    <ResourceCatalog v-if="workspace === 'resources'" :key="permissionContext" :permission-context="permissionContext"
       :creator-id="resourceCreatorId" :global-scope="resourceGlobalScope" :scope-error="resourceScopeError"
       @select="openResourceCatalog" @all="openAllResources" @resolved="rememberResourceScope"
       @unavailable="discardRememberedScope" @changed="managedRoster?.refresh()" />
   </section>
 </template>
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import ResourceCatalog from '../components/ResourceCatalog.vue';
 import ManagedCreatorRoster from '../components/ManagedCreatorRoster.vue';
@@ -34,6 +34,13 @@ const route = useRoute();
 const router = useRouter();
 const workspace = ref<Workspace>('roster');
 const rosterVisited = ref(false);
+let rosterScrollY = 0;
+watch(workspace, async (next, previous) => {
+  if (previous === 'roster') rosterScrollY = window.scrollY;
+  await nextTick();
+  const top = next === 'roster' ? rosterScrollY : 0;
+  if (workspace.value === next && window.scrollY !== top) window.scrollTo(0, top);
+});
 const resourceCreatorId = ref<number | null>(null);
 const resourceGlobalScope = ref(false);
 const resourceScopeError = ref('');
