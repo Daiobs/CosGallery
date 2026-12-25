@@ -1803,6 +1803,34 @@ describe('UpstreamRadarView', () => {
     wrapper.unmount();
   });
 
+  it('keeps the new append target when the initial batch list arrives after enqueue', async () => {
+    let finishInitial!: (result: { batches: [] }) => void;
+    const batchId = '2026-12-10-b01';
+    apiMocks.fetchUpstreamStagingBatches
+      .mockReturnValueOnce(new Promise(resolve => { finishInitial = resolve; }))
+      .mockResolvedValueOnce({
+        batches: [{ id: batchId, status: 'open', counts: { pending: 1, claimed: 0, staged: 0 } }]
+      });
+    const { wrapper } = await mountRadar();
+    const enqueue = async () => {
+      await wrapper.get('[data-test="staging-check-2"]').setValue(true);
+      await wrapper.get('[data-test="enqueue-selected-staging-btn"]').trigger('click');
+      await flushPromises();
+    };
+    await enqueue();
+    const target = () => (wrapper.get('[data-test="target-staging-batch-select"]').element as HTMLSelectElement).value;
+    expect(target()).toBe(batchId);
+    finishInitial({ batches: [] });
+    await flushPromises();
+    expect(target()).toBe(batchId);
+    await enqueue();
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenLastCalledWith({
+      batchId, entryIds: [2], source: 'ecytt'
+    });
+    expect(target()).toBe('');
+    wrapper.unmount();
+  });
+
   it('Round 1 P2-2: retains checked net-missing entries when enqueue fails and clears them after subsequent success refresh', async () => {
     apiMocks.createOrAppendUpstreamStagingBatch.mockRejectedValueOnce(new Error('当前批次博主数量已达上限'));
 
