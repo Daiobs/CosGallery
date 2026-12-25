@@ -519,6 +519,30 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     expect(router.currentRoute.value.query).toMatchObject({ media: '602', context: 'work' });
   });
 
+  it.each([1, 2])('lands on the image top when pressing J %i time(s) with a resume banner', async (count) => {
+    const items = Array.from({ length: 10 }, (_, i) =>
+      mediaItem(i + 1, { imageId: 1101 + i, width: 1000, height: 1000 })
+    );
+    saveWorkReadingProgress('admin', 123, { imageId: 1105, position: 5, updatedAt: Date.now() });
+    useWorkViewModePreference().setViewMode('reader');
+    const rect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (!this.classList.contains('work-reader__column')) return rect.call(this);
+      const top = document.querySelector('[data-test="reader-resume-banner"]') ? 170 : 100;
+      return new DOMRect(0, top - window.scrollY, 860, 10000);
+    });
+    const { wrapper } = await mountCanonical(workDetail(items));
+    expect(wrapper.find('[data-test="reader-resume-banner"]').exists()).toBe(true);
+
+    for (let i = 0; i < count; i++) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', cancelable: true }));
+    }
+    await flushPromises();
+    expect(wrapper.find('[data-test="reader-resume-banner"]').exists()).toBe(false);
+    expect(window.scrollTo).toHaveBeenLastCalledWith({ top: 100 + 712 * count, behavior: 'auto' });
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe(`${count + 1} / 10`);
+  });
+
   it('re-measures containerTop after resume banner unmounts with auto jump and handles rapid double-J under async intermediate scroll frames (P1-1)', async () => {
     const items = Array.from({ length: 10 }, (_, i) =>
       mediaItem(i + 1, { imageId: 1101 + i, width: 1000, height: 1000 })
