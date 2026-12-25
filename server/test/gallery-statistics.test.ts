@@ -148,6 +148,29 @@ describe('canonical gallery statistics', () => {
     expect(getGalleryStatistics(db)).toEqual({ creators: 1, works: 0, photos: 0 });
   });
 
+  it('counts distinct Works sharing a legacy Post but counts its photos only once', () => {
+    const f = setup(); f.creator(1); const owner = f.folder(1);
+    const first = f.copy(owner, f.work(1), ['one.jpg', 'clip.mp4'], true);
+    const other = f.copy(owner, f.work(1), ['unused.jpg'], true);
+    // Historical path variants can resolve to the same Post without an explicit post_id.
+    db!.prepare(`UPDATE archive_catalog_local_works SET relative_path='///' ||
+      (SELECT relative_path FROM archive_catalog_local_works WHERE id=?) WHERE id=?`).run(first.local, other.local);
+    db!.prepare("UPDATE archive_catalog_local_works SET relative_path='//' || relative_path WHERE id=?").run(first.local);
+    expect(getGalleryStatistics(db)).toEqual({ creators: 1, works: 2, photos: 1 });
+    db!.prepare('UPDATE images SET is_trashed=1 WHERE id=?').run(first.images[0]);
+    expect(getGalleryStatistics(db)).toEqual({ creators: 1, works: 2, photos: 0 });
+    db!.prepare('UPDATE images SET is_deleted=1 WHERE id=?').run(first.images[1]);
+    expect(getGalleryStatistics(db)).toEqual({ creators: 1, works: 0, photos: 0 });
+  });
+
+  it('excludes only exact attachment and retained-original directory segments with either separator', () => {
+    const f = setup(); f.creator(1); const owner = f.folder(1);
+    f.copy(owner, f.work(1), ['a\\_未支持格式原件\\hidden.jpg', 'b\\.local-admission-attachments/hidden.mp4']);
+    f.copy(owner, f.work(1), ['_未支持格式原件-2/one.jpg', 'my.local-admission-attachments/two.jpg',
+      '.local-admission-attachments.jpg', 'three.jpg']);
+    expect(getGalleryStatistics(db)).toEqual({ creators: 1, works: 1, photos: 4 });
+  });
+
   it('does not count ambiguous canonical owners or private roster-only creators', () => {
     const f = setup(); f.creator(1); f.creator(2); f.creator(3);
     const owner = f.folder(1); f.copy(owner, f.work(1));

@@ -87,21 +87,31 @@ export function getGalleryStatistics(db: DatabaseSync = databaseManager.connecti
         -- An explicit unavailable primary remains authoritative; never promote a secondary.
         WHERE primary_local_work_id=local_id
           OR (primary_local_work_id IS NULL AND viable_copy_count=1)
-      ), visible_media AS MATERIALIZED (
-        -- Visit only selected copies' members by PK, not the global image index.
-        SELECT copy.work_id, media.id, media.media_type
-        FROM selected_copies copy
-        CROSS JOIN post_items item ON item.post_id=copy.post_id
-        CROSS JOIN images media ON media.id=item.image_id
-        WHERE media.is_deleted=0 AND media.is_trashed=0 AND media.media_type IN ('image','video')
-          AND NOT EXISTS (SELECT 1 FROM media_trash_entries trash WHERE trash.image_id=media.id AND trash.active=1)
-          AND instr('/' || replace(media.relative_path,char(92),'/'),'/_未支持格式原件/')=0
-          AND instr('/' || replace(media.relative_path,char(92),'/'),'/.local-admission-attachments/')=0
+      ), selected_posts AS (
+        -- Each Work selected at most one copy. Legacy paths can link several Works to one Post.
+        SELECT post_id, COUNT(*) AS work_count FROM selected_copies GROUP BY post_id
+      ), post_counts AS MATERIALIZED (
+        -- post_items.image_id is unique across Posts. SUM gives NULL for no eligible
+        -- media and zero for video-only Posts, without storing every media row.
+        SELECT selected.work_count, (
+          SELECT SUM(media.media_type='image')
+          FROM post_items item
+          CROSS JOIN images media ON media.id=item.image_id
+          WHERE item.post_id=selected.post_id
+            AND media.is_deleted=0 AND media.is_trashed=0 AND media.media_type IN ('image','video')
+            AND NOT EXISTS (SELECT 1 FROM media_trash_entries trash WHERE trash.image_id=media.id AND trash.active=1)
+            -- Normalize separators only for paths that might contain an excluded directory.
+            AND (instr(media.relative_path,'_未支持格式原件')=0
+              OR instr('/' || replace(media.relative_path,char(92),'/'),'/_未支持格式原件/')=0)
+            AND (instr(media.relative_path,'.local-admission-attachments')=0
+              OR instr('/' || replace(media.relative_path,char(92),'/'),'/.local-admission-attachments/')=0)
+        ) AS photos
+        FROM selected_posts selected
       )
       SELECT (SELECT COUNT(*) FROM visible_creators) AS creators,
-        COUNT(DISTINCT work_id) AS works,
-        COUNT(DISTINCT CASE WHEN media_type='image' THEN id END) AS photos
-      FROM visible_media
+        COALESCE(SUM(work_count),0) AS works,
+        COALESCE(SUM(photos),0) AS photos
+      FROM post_counts WHERE photos IS NOT NULL
     `).get() as unknown as GalleryStatistics;
     return { creators: Number(result.creators), works: Number(result.works), photos: Number(result.photos) };
   });
