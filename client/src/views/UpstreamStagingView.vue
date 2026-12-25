@@ -553,19 +553,32 @@ watch(
 
 let scanRequestSeq = 0;
 
-async function handleScanInboxQuiet(options: { skipManualCandidateReset?: boolean } = {}) {
+function clearInboxResults() {
+  scanResult.value = null;
+  scanWarning.value = '';
+  validation.value = null;
+  manualCacheResetToken.value++;
+}
+
+function matchesInboxRoot(root: string) {
+  if (root === settings.value?.unpackInboxRoot) return true;
+  clearInboxResults();
+  scanWarning.value = '原始包目录已变化，请刷新状态后重新扫描。';
+  return false;
+}
+
+function acceptInboxScan(scanned: UpstreamUnpackScanResult, skipManualCandidateReset = false) {
+  if (!matchesInboxRoot(scanned.unpackInboxRoot)) return false;
+  scanResult.value = scanned;
+  scanWarning.value = '';
+  if (!skipManualCandidateReset) manualCacheResetToken.value++;
+  return true;
+}
+
+async function readInboxQuietly() {
   const seq = ++scanRequestSeq;
-  try {
-    const scanned = await scanUpstreamUnpackInbox();
-    if (unmounted || seq !== scanRequestSeq) return;
-    scanResult.value = scanned;
-    scanWarning.value = '';
-    if (!options.skipManualCandidateReset) {
-      manualCacheResetToken.value += 1;
-    }
-  } catch {
-    if (!unmounted && seq === scanRequestSeq) scanWarning.value = '原始包区扫描未更新，请重新扫描后核对。';
-  }
+  const scanned = await scanUpstreamUnpackInbox().catch(() => null);
+  return { seq, scanned };
 }
 
 async function refreshAll(options?: { preserveMessages?: boolean; skipManualCandidateReset?: boolean }) {
@@ -583,7 +596,7 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     error.value = '';
   }
   try {
-    const [batchRes, deliveryRes, settingsRes, passwordRes, jobsRes, sourcesRes] = await Promise.all([
+    const [batchRes, deliveryRes, settingsRes, passwordRes, jobsRes, sourcesRes, refreshedScan] = await Promise.all([
       fetchUpstreamStagingBatches(),
       fetchUpstreamDeliveries(),
       fetchUpstreamUnpackSettings(),
@@ -592,7 +605,7 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
       typeof fetchUpstreamSources === 'function'
         ? fetchUpstreamSources().catch(() => ({ sources: [] }))
         : Promise.resolve({ sources: [] }),
-      ...(shouldRefreshScan ? [handleScanInboxQuiet({ skipManualCandidateReset })] : [])
+      shouldRefreshScan ? readInboxQuietly() : null
     ]);
     if (unmounted || seq !== refreshSeq) return;
     refreshWarning.value = '';
@@ -601,7 +614,10 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     deliveries.value = deliveryRes.deliveries;
     // A settings save can finish while this refresh is waiting on the previous inbox.
     const settingsUnchanged = settings.value === settingsAtStart;
-    if (settingsUnchanged) settings.value = settingsRes;
+    if (settingsUnchanged) {
+      if (settingsAtStart && settingsAtStart.unpackInboxRoot !== settingsRes.unpackInboxRoot) clearInboxResults();
+      settings.value = settingsRes;
+    }
     passwords.value = passwordRes.items;
     jobs.value = jobsRes.jobs;
     if (sourcesRes && Array.isArray(sourcesRes.sources)) {
@@ -611,6 +627,7 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('staging');
 
     // b2 polish #1: auto-scan inbox silently when active batches have staged/downloaded packages ready
+    let scan = refreshedScan;
     if (!shouldRefreshScan && settingsUnchanged) {
       const hasStagedOrDownloadedActiveBatch = batchRes.batches.some(
         (b) =>
@@ -620,8 +637,13 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
       );
       const hasInboxRoot = Boolean(settingsRes?.unpackInboxRoot && settingsRes.unpackInboxRoot.trim().length > 0);
       if (hasStagedOrDownloadedActiveBatch && hasInboxRoot) {
-        await handleScanInboxQuiet({ skipManualCandidateReset });
+        scan = await readInboxQuietly();
       }
+    }
+    // Compare both responses together. Another tab may have changed the inbox.
+    if (scan && !unmounted && seq === refreshSeq && scan.seq === scanRequestSeq) {
+      if (scan.scanned) acceptInboxScan(scan.scanned, skipManualCandidateReset);
+      else scanWarning.value = '原始包区扫描未更新，请重新扫描后核对。';
     }
   } catch (err) {
     if (!unmounted && seq === refreshSeq) {
@@ -936,15 +958,13 @@ async function handleScanInbox() {
       fetchUpstreamUnpackJobs({ limit: 200 }).catch(() => null)
     ]);
     if (unmounted || seq !== scanRequestSeq) return;
-    scanResult.value = scanned;
-    scanWarning.value = '';
+    if (!acceptInboxScan(scanned)) return;
     if (jobsRes) {
       jobs.value = jobsRes.jobs;
     }
-    manualCacheResetToken.value += 1;
-    const ambiguousCount = scanResult.value.manualItems.filter((item) => item.ambiguousTarget).length;
+    const ambiguousCount = scanned.manualItems.filter((item) => item.ambiguousTarget).length;
     notice.value =
-      `扫描完成：匹配批次包 ${scanResult.value.stagingItems.length} 个，手工放入包 ${scanResult.value.manualItems.length} 个` +
+      `扫描完成：匹配批次包 ${scanned.stagingItems.length} 个，手工放入包 ${scanned.manualItems.length} 个` +
       (ambiguousCount > 0 ? `（含 ${ambiguousCount} 个同号/同名冲突包，已阻断自动匹配）` : '') +
       '。';
   } catch (err) {
@@ -1236,6 +1256,13 @@ async function handleDismissStaleJob(jobId: number) {
   }
 }
 
+async function validateCurrentInbox() {
+  validation.value = null;
+  const result = await validateUpstreamUnpackEnv();
+  if (matchesInboxRoot(result.paths.unpackInboxRoot.path)) validation.value = result;
+  else error.value = scanWarning.value;
+}
+
 async function handleSaveSettings(payload: { unpackInboxRoot: string; fileStableSeconds: number }) {
   working.value = true;
   error.value = '';
@@ -1244,14 +1271,11 @@ async function handleSaveSettings(payload: { unpackInboxRoot: string; fileStable
     const saved = await saveUpstreamUnpackSettings(payload);
     if (saved.unpackInboxRoot !== settings.value?.unpackInboxRoot) {
       scanRequestSeq++;
-      scanResult.value = null;
-      scanWarning.value = '';
-      manualCacheResetToken.value++;
+      clearInboxResults();
     }
     settings.value = saved;
     notice.value = '原始压缩包区配置已保存并通过四区拓扑校验。';
-    validation.value = null;
-    validation.value = await validateUpstreamUnpackEnv();
+    await validateCurrentInbox();
   } catch (err) {
     error.value = formatError(err);
   } finally {
@@ -1264,8 +1288,7 @@ async function handleValidateEnv() {
   error.value = '';
   notice.value = '';
   try {
-    validation.value = null;
-    validation.value = await validateUpstreamUnpackEnv();
+    await validateCurrentInbox();
   } catch (err) {
     error.value = formatError(err);
   } finally {
