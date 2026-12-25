@@ -1803,6 +1803,51 @@ describe('UpstreamRadarView', () => {
     wrapper.unmount();
   });
 
+  it('keeps the new append target when the initial batch list arrives after enqueue', async () => {
+    let finishInitial!: (result: { batches: [] }) => void;
+    const batchId = '2026-12-10-b01';
+    apiMocks.fetchUpstreamStagingBatches
+      .mockReturnValueOnce(new Promise(resolve => { finishInitial = resolve; }))
+      .mockResolvedValueOnce({
+        batches: [{ id: batchId, status: 'open', counts: { pending: 1, claimed: 0, staged: 0 } }]
+      });
+    const { wrapper } = await mountRadar();
+    const enqueue = async () => {
+      await wrapper.get('[data-test="staging-check-2"]').setValue(true);
+      await wrapper.get('[data-test="enqueue-selected-staging-btn"]').trigger('click');
+      await flushPromises();
+    };
+    await enqueue();
+    const target = () => (wrapper.get('[data-test="target-staging-batch-select"]').element as HTMLSelectElement).value;
+    expect(target()).toBe(batchId);
+    finishInitial({ batches: [] });
+    await flushPromises();
+    expect(target()).toBe(batchId);
+    await enqueue();
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenLastCalledWith({
+      batchId, entryIds: [2], source: 'ecytt'
+    });
+    expect(target()).toBe('');
+    wrapper.unmount();
+  });
+
+  it('shows the confirmed append target even if the batch list refresh fails', async () => {
+    const { wrapper } = await mountRadar();
+    apiMocks.fetchUpstreamStagingBatches.mockRejectedValueOnce(new Error('offline'));
+    await wrapper.get('[data-test="staging-check-2"]').setValue(true);
+    await wrapper.get('[data-test="enqueue-selected-staging-btn"]').trigger('click');
+    await flushPromises();
+    const select = wrapper.get('[data-test="target-staging-batch-select"]').element as HTMLSelectElement;
+    expect(select.value).toBe('2026-12-10-b01');
+    await wrapper.get('[data-test="staging-check-2"]').setValue(true);
+    await wrapper.get('[data-test="enqueue-selected-staging-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenLastCalledWith({
+      batchId: '2026-12-10-b01', entryIds: [2], source: 'ecytt'
+    });
+    wrapper.unmount();
+  });
+
   it('Round 1 P2-2: retains checked net-missing entries when enqueue fails and clears them after subsequent success refresh', async () => {
     apiMocks.createOrAppendUpstreamStagingBatch.mockRejectedValueOnce(new Error('当前批次博主数量已达上限'));
 
@@ -3305,7 +3350,7 @@ describe('UpstreamRadarView', () => {
       inFlightExcludedCount: 0
     });
 
-    apiMocks.createOrAppendUpstreamStagingBatch.mockResolvedValueOnce({
+    const partialResult = {
       batch: {
         id: '2026-12-13-b01',
         cloudRootPath: '/cos待入库总汇/2026-12-13-b01',
@@ -3345,9 +3390,11 @@ describe('UpstreamRadarView', () => {
         }
       ],
       creatorCount: 1
-    });
+    };
+    apiMocks.createOrAppendUpstreamStagingBatch.mockResolvedValueOnce(partialResult);
 
     const { wrapper } = await mountRadar();
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValueOnce({ batches: [partialResult.batch] });
     await wrapper.get('[data-test="feed-entry-check-6001"]').setValue(true);
     await wrapper.get('[data-test="feed-entry-check-6002"]').setValue(true);
     await flushPromises();
@@ -3378,13 +3425,13 @@ describe('UpstreamRadarView', () => {
     expect((wrapper.get('[data-test="feed-entry-check-6002"]').element as HTMLInputElement).checked).toBe(true);
     // Inline collision notice inside cart bar offers 1-click switch back to automatic new batch!
     expect(wrapper.get('[data-test="cart-ambiguous-collision-notice"]').text()).toContain('263');
+    expect((wrapper.get('[data-test="cart-target-batch-select"]').element as HTMLSelectElement).value).toBe(partialResult.batch.id);
     await wrapper.get('[data-test="cart-switch-new-batch-btn"]').trigger('click');
     await flushPromises();
     expect((wrapper.get('[data-test="cart-target-batch-select"]').element as HTMLSelectElement).value).toBe('');
 
-    const originalResult = await apiMocks.createOrAppendUpstreamStagingBatch.mock.results[0]!.value;
     apiMocks.createOrAppendUpstreamStagingBatch.mockResolvedValueOnce({
-      ...originalResult, createdCount: 0, skippedActiveCount: 1, skippedAmbiguousTargetCount: 0, skippedAmbiguousTargets: []
+      ...partialResult, createdCount: 0, skippedActiveCount: 1, skippedAmbiguousTargetCount: 0, skippedAmbiguousTargets: []
     });
     await wrapper.get('[data-test="cart-submit-btn"]').trigger('click');
     await flushPromises();

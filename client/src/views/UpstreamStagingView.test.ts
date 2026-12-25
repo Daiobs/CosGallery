@@ -1,7 +1,7 @@
 import { defineComponent } from 'vue';
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
 import { flushPromises, mount } from '@vue/test-utils';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { useAuthStore } from '../stores/auth';
 import { pinia } from '../stores/pinia';
@@ -36,9 +36,19 @@ const apiMocks = vi.hoisted(() => ({
 
 vi.mock('../api/upstream-radar', () => apiMocks);
 
+function validationFor(path: string) {
+  return {
+    valid: true,
+    sameVolume: true,
+    sevenZip: { valid: true, version: '7-Zip 24.08', error: null },
+    paths: { unpackInboxRoot: { path } },
+    errors: []
+  };
+}
+
 function scanBatch(size: number) {
   return {
-    exists: true, manualItems: [], ignoredItems: [],
+    unpackInboxRoot: 'R:\\cos原始压缩包', exists: true, manualItems: [], ignoredItems: [],
     stagingItems: Array.from({ length: size }, (_, i) => ({
       stagingTaskId: i + 1, creatorId: 1, creatorName: 'Synth', archivePath: `R:/test/${i}.7z`,
       archiveName: `${i}.7z`, relativePath: `${i}.7z`, batchId: '2026-12-10-b01', source: 'ecytt',
@@ -346,16 +356,117 @@ describe('UpstreamStagingView', () => {
       processingRoot: 'R:\\cos处理中',
       galleryRoot: 'R:\\gallery'
     });
-    apiMocks.validateUpstreamUnpackEnv.mockResolvedValue({
-      valid: true,
-      sameVolume: true,
-      sevenZip: { valid: true, version: '7-Zip 24.08', error: null },
-      errors: []
-    });
+    apiMocks.validateUpstreamUnpackEnv.mockResolvedValue(validationFor('R:\\cos原始压缩包'));
     apiMocks.addUpstreamUnpackPassword.mockResolvedValue({
       entry: { id: 'pw-2', source: 'ecytt', label: 'Synthetic Alt', updatedAt: '2026-12-10T10:15:00.000Z' }
     });
     apiMocks.removeUpstreamUnpackPassword.mockResolvedValue({ ok: true });
+  });
+
+  it('retires old inbox actions and validation when a saved root changes during refresh', async () => {
+    const { wrapper } = await mountStagingView();
+    const get = (id: string) => wrapper.get('[data-test="' + id + '"]');
+    await get('unpack-scan-btn').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="unpack-staging-btn-902"]').exists()).toBe(true);
+    let finishRefresh!: (value: ReturnType<typeof scanBatch>) => void;
+    apiMocks.scanUpstreamUnpackInbox.mockReturnValueOnce(new Promise(resolve => { finishRefresh = resolve; }));
+    await get('staging-refresh-btn').trigger('click');
+    const scans = apiMocks.scanUpstreamUnpackInbox.mock.calls.length;
+
+    await get('staging-more-menu-btn').trigger('click');
+    await get('open-staging-env-btn').trigger('click');
+    await get('validate-unpack-env-btn').trigger('click');
+    await flushPromises();
+    expect(get('unpack-validation-result').text()).toContain('环境自检通过');
+    apiMocks.validateUpstreamUnpackEnv.mockRejectedValueOnce(new Error('offline'));
+    await get('unpack-inbox-root-input').setValue('R:\\cos原始压缩包-新');
+    await get('save-unpack-settings-btn').trigger('click');
+    await flushPromises();
+    expect(get('unpack-queue-summary').text()).toContain('尚未扫描');
+    expect(wrapper.find('[data-test="unpack-validation-result"]').exists()).toBe(false);
+
+    finishRefresh(scanBatch(2));
+    await flushPromises();
+    expect((get('unpack-inbox-root-input').element as HTMLInputElement).value).toBe('R:\\cos原始压缩包-新');
+    expect(get('unpack-queue-summary').text()).toContain('尚未扫描');
+    expect(wrapper.find('[data-test="unpack-staging-btn-902"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="unpack-manual-btn"]').exists()).toBe(false);
+    expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(scans);
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it.each(['failed', 'matched', 'manual'])('keeps package actions tied to the configured root across tabs (%s)', async (mode) => {
+    const { wrapper } = await mountStagingView();
+    onTestFinished(() => wrapper.unmount());
+    const get = (id: string) => wrapper.get('[data-test="' + id + '"]');
+    await get('unpack-scan-btn').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="unpack-staging-btn-902"]').exists()).toBe(true);
+    await get('staging-more-menu-btn').trigger('click');
+    await get('open-staging-env-btn').trigger('click');
+    await get('validate-unpack-env-btn').trigger('click');
+    await flushPromises();
+    expect(get('unpack-validation-result').text()).toContain('环境自检通过');
+    await get('close-staging-env-btn').trigger('click');
+
+    const unpackInboxRoot = 'R:\\new-inbox';
+    if (mode !== 'manual') apiMocks.fetchUpstreamUnpackSettings.mockResolvedValueOnce({ unpackInboxRoot, fileStableSeconds: 5 });
+    if (mode === 'failed') apiMocks.scanUpstreamUnpackInbox.mockRejectedValueOnce(new Error('offline'));
+    else apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce({ ...scanBatch(1), unpackInboxRoot });
+    await get(mode === 'manual' ? 'unpack-scan-btn' : 'staging-refresh-btn').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="unpack-staging-btn-902"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="unpack-staging-btn-1"]').exists()).toBe(mode === 'matched');
+    if (mode !== 'matched') {
+      expect(get('unpack-queue-summary').text()).toContain('尚未扫描');
+      expect(get('staging-refresh-warning').text()).toContain(mode === 'failed' ? '重新扫描' : '刷新状态');
+    }
+    await get('staging-more-menu-btn').trigger('click');
+    await get('open-staging-env-btn').trigger('click');
+    expect(wrapper.find('[data-test="unpack-validation-result"]').exists()).toBe(false);
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+  });
+
+  it('rejects a successful environment check for a different inbox', async () => {
+    const { wrapper } = await mountStagingView();
+    onTestFinished(() => wrapper.unmount());
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+    let finishScan!: (value: ReturnType<typeof scanBatch>) => void;
+    apiMocks.scanUpstreamUnpackInbox.mockReturnValueOnce(new Promise(resolve => { finishScan = resolve; }));
+    await wrapper.get('[data-test="staging-refresh-btn"]').trigger('click');
+    apiMocks.validateUpstreamUnpackEnv.mockResolvedValueOnce(validationFor('R:\\new-inbox'));
+    await wrapper.get('[data-test="staging-more-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="open-staging-env-btn"]').trigger('click');
+    await wrapper.get('[data-test="validate-unpack-env-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="unpack-validation-result"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain('刷新状态后');
+    finishScan(scanBatch(1));
+    await flushPromises();
+    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('尚未扫描');
+    expect(wrapper.find('[data-test="unpack-staging-btn-1"]').exists()).toBe(false);
+  });
+
+  it('preserves the scanned inbox on rejected settings or a stability-only change', async () => {
+    const { wrapper } = await mountStagingView();
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="staging-more-menu-btn"]').trigger('click');
+    await wrapper.get('[data-test="open-staging-env-btn"]').trigger('click');
+    const save = wrapper.get('[data-test="save-unpack-settings-btn"]');
+    apiMocks.saveUpstreamUnpackSettings.mockRejectedValueOnce(new Error('invalid'));
+    await save.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="unpack-staging-btn-902"]').exists()).toBe(true);
+    apiMocks.saveUpstreamUnpackSettings.mockResolvedValueOnce({ unpackInboxRoot: 'R:\\cos原始压缩包', fileStableSeconds: 10 });
+    await wrapper.get('input[type="number"]').setValue(10);
+    await save.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="unpack-staging-btn-902"]').exists()).toBe(true);
+    wrapper.unmount();
   });
 
   it('distinguishes unscanned, empty, awaiting admission and ingested history without auto-starting work', async () => {
@@ -515,6 +626,7 @@ describe('UpstreamStagingView', () => {
     expect(apiMocks.retryUpstreamUnpackCleanup).toHaveBeenCalledWith(501);
 
     // Environment & write-only password vault modal
+    apiMocks.validateUpstreamUnpackEnv.mockResolvedValueOnce(validationFor('R:\\cos原始压缩包-新'));
     await wrapper.get('[data-test="staging-more-menu-btn"]').trigger('click');
     await wrapper.get('[data-test="open-staging-env-btn"]').trigger('click');
     await wrapper.get('[data-test="unpack-inbox-root-input"]').setValue('R:\\cos原始压缩包-新');
@@ -2337,7 +2449,7 @@ describe('UpstreamStagingView', () => {
     });
 
     apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce({
-      inboxRoot: 'R:\\cos原始压缩包',
+      unpackInboxRoot: 'R:\\cos原始压缩包',
       stagingItems: [],
       manualItems: [
         {
@@ -2390,7 +2502,7 @@ describe('UpstreamStagingView', () => {
       }
     });
     apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce({
-      inboxRoot: 'R:\\cos原始压缩包',
+      unpackInboxRoot: 'R:\\cos原始压缩包',
       stagingItems: [],
       manualItems: [
         {

@@ -142,7 +142,7 @@
       <p v-if="notice" role="status">{{ notice }}</p>
       <p v-if="metadataDownload"><a :href="metadataDownload.url" :download="metadataDownload.name">下载本次 CSV 的配套元信息</a>（与 CSV 一同保存）</p>
       <p v-if="filterChanged && !loading && !stale" role="status" class="hint">{{ retry ? '筛选未完成，请重试。' : '正在筛选…' }}</p>
-      <div class="table-scroll" v-show="!filterChanged || stale" :inert="filterChanged || !!retry">
+      <div ref="tableTop" class="table-scroll" v-show="!filterChanged || stale" :inert="filterChanged || !!retry">
         <table>
           <thead>
             <tr>
@@ -275,7 +275,7 @@
       <footer v-show="!filterChanged || stale">
         <button
           :disabled="rowLocked || payload.page <= 1"
-          @click="loadPage(payload.page - 1)"
+          @click="goPage(payload.page - 1)"
         >
           上一页</button
         ><span
@@ -286,7 +286,7 @@
           :disabled="
             rowLocked || payload.page * payload.pageSize >= payload.total
           "
-          @click="loadPage(payload.page + 1)"
+          @click="goPage(payload.page + 1)"
         >
           下一页
         </button>
@@ -341,6 +341,7 @@ const payload = ref<ResourcePage | null>(null),
   choices = ref<ResourceCreator[]>([]),
   searchNotice = ref('');
 const creatorPicker = ref<HTMLElement | null>(null);
+const tableTop = ref<HTMLElement | null>(null);
 const creatorComposing = ref(false);
 const duplicateChoiceNames = computed(() => {
   const seen = new Set<string>(), duplicates = new Set<string>();
@@ -539,6 +540,15 @@ async function loadPage(page = 1, refreshRevision = false, background = false): 
   } finally {
     if (background) polling = false;
     if (current === token) { loading.value = false; schedulePoll(); }
+  }
+}
+async function goPage(page: number) {
+  const pending = loadPage(page);
+  const request = token;
+  await pending;
+  await nextTick();
+  if (request === token && payload.value?.page === page && !rowLocked.value && tableTop.value?.getClientRects().length) {
+    tableTop.value.scrollIntoView({ block: 'start', behavior: 'auto' });
   }
 }
 function refresh() {

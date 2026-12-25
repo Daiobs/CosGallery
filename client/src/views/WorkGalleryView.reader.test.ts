@@ -12,6 +12,7 @@ import {
   fetchImage
 } from '../api/gallery';
 import { useAppStore } from '../stores/app';
+import * as diagnostics from '../utils/media-load-diagnostics';
 import { useAuthStore } from '../stores/auth';
 import { useJustifiedAlbumGridPreference } from '../composables/useJustifiedAlbumGridPreference';
 import { useWorkViewModePreference } from '../composables/useWorkViewModePreference';
@@ -279,6 +280,38 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     expect(wrapper.findAll('[data-test="reader-video-player-host"]')).toHaveLength(0);
   });
 
+  it('starts a fresh fallback chain after switching quality and ignores a stale preview diagnostic', async () => {
+    useWorkViewModePreference().setViewMode('reader');
+    let finish!: (code: 'SOURCE_INDEX_OUTDATED') => void;
+    vi.spyOn(diagnostics, 'diagnoseMediaFailure').mockResolvedValue(null)
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const item = mediaItem(1, {
+      imageId: 701, previewUrl: '/previews/701.webp', thumbnailUrl: '/thumbnails/701.webp',
+      originalUrl: '/api/images/701/original'
+    });
+    const { wrapper } = await mountCanonical({
+      ...workDetail([item, mediaItem(2)]),
+      volume: { id: 1, displayName: 'Primary', state: 'online', online: true, writable: true }
+    });
+    const img = () => wrapper.get('article[data-media-id="701"] img');
+    const toggle = () => wrapper.get('[data-test="reader-original-toggle"]').trigger('click');
+    await img().trigger('error');
+    expect(img().attributes('src')).toBe(item.thumbnailUrl);
+    await toggle();
+    expect(img().attributes('src')).toBe(item.originalUrl);
+    finish('SOURCE_INDEX_OUTDATED');
+    await flushPromises();
+    expect(wrapper.find('[data-test="work-reader-source-issue"]').exists()).toBe(false);
+    await toggle();
+    expect(img().attributes('src')).toBe(item.previewUrl);
+
+    await img().trigger('error');
+    await toggle();
+    await img().trigger('error');
+    expect(img().attributes('src')).toBe(item.previewUrl);
+    expect(fetchCanonicalWorkMock).toHaveBeenCalledTimes(1);
+  });
+
   it('hides original toggle when volume is offline or no image has originalUrl, falls back directly to preview on original error, and tightens original preload to +1 skipping videos', async () => {
     const preloadedSrcs: string[] = [];
     vi.stubGlobal(
@@ -484,6 +517,30 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     expect(useAppStore().imageModalBackgroundPath).toBe('/f/creator/works/123');
     expect(router.currentRoute.value.name).toBe('image');
     expect(router.currentRoute.value.query).toMatchObject({ media: '602', context: 'work' });
+  });
+
+  it.each([1, 2])('lands on the image top when pressing J %i time(s) with a resume banner', async (count) => {
+    const items = Array.from({ length: 10 }, (_, i) =>
+      mediaItem(i + 1, { imageId: 1101 + i, width: 1000, height: 1000 })
+    );
+    saveWorkReadingProgress('admin', 123, { imageId: 1105, position: 5, updatedAt: Date.now() });
+    useWorkViewModePreference().setViewMode('reader');
+    const rect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (!this.classList.contains('work-reader__column')) return rect.call(this);
+      const top = document.querySelector('[data-test="reader-resume-banner"]') ? 170 : 100;
+      return new DOMRect(0, top - window.scrollY, 860, 10000);
+    });
+    const { wrapper } = await mountCanonical(workDetail(items));
+    expect(wrapper.find('[data-test="reader-resume-banner"]').exists()).toBe(true);
+
+    for (let i = 0; i < count; i++) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', cancelable: true }));
+    }
+    await flushPromises();
+    expect(wrapper.find('[data-test="reader-resume-banner"]').exists()).toBe(false);
+    expect(window.scrollTo).toHaveBeenLastCalledWith({ top: 100 + 712 * count, behavior: 'auto' });
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe(`${count + 1} / 10`);
   });
 
   it('re-measures containerTop after resume banner unmounts with auto jump and handles rapid double-J under async intermediate scroll frames (P1-1)', async () => {

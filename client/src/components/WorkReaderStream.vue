@@ -857,7 +857,7 @@ function handleOpenLightbox(item: PostMediaItem, index: number) {
   flushPendingProgressSave();
 }
 
-function onReaderKeydown(event: KeyboardEvent) {
+async function onReaderKeydown(event: KeyboardEvent) {
   if (
     isModalScrollLocked() ||
     event.defaultPrevented ||
@@ -896,11 +896,20 @@ function onReaderKeydown(event: KeyboardEvent) {
     pendingJumpTargetIndex !== null && Date.now() < pendingJumpExpiresAt
       ? pendingJumpTargetIndex
       : currentIndex.value;
-  if (key === 'j') {
-    scrollToItemIndex(Math.min(props.items.length - 1, baseIndex + 1), 'auto');
-  } else {
-    scrollToItemIndex(Math.max(0, baseIndex - 1), 'auto');
+  const nextIndex = key === 'j' ? Math.min(props.items.length - 1, baseIndex + 1) : Math.max(0, baseIndex - 1);
+  if (resumeBanner.value && nextIndex > 0) {
+    // Keep rapid J/K presses relative to the pending item while the banner leaves the layout.
+    const expectedPostId = props.postId;
+    pendingJumpTargetIndex = nextIndex;
+    pendingJumpExpiresAt = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
+    resumeBanner.value = null;
+    await nextTick();
+    if (unmounted || props.postId !== expectedPostId || isModalScrollLocked() || pendingJumpTargetIndex === null) return;
+    measureContainer();
+    scrollToItemIndex(pendingJumpTargetIndex);
+    return;
   }
+  scrollToItemIndex(nextIndex);
 }
 
 // Keep at most one active inline video and auto-unmount it if scrolled outside the virtual window.

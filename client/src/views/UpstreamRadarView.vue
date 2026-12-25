@@ -655,6 +655,7 @@ const reconciliation = ref<CreatorReconciliationResult | null>(null);
 const detailLoading = ref(false);
 const detailError = ref('');
 let loadAllSeq = 0;
+let stagingBatchesSeq = 0;
 let coldStartSeq = 0;
 let backlogPreviewSeq = 0;
 let selectCreatorSeq = 0;
@@ -1230,10 +1231,18 @@ watch(openStagingBatches, (list) => {
   }
 });
 
+function selectConfirmedBatch(batch: UpstreamStagingBatchView) {
+  // Keep the selector and the next enqueue in sync while the list refreshes.
+  stagingBatches.value = [batch, ...stagingBatches.value.filter(item => item.id !== batch.id)];
+  targetStagingBatchId.value = isStagingBatchAppendable(batch) ? batch.id : '';
+}
+
 async function loadStagingBatchesQuiet() {
+  const seq = ++stagingBatchesSeq;
   try {
     const res = await fetchUpstreamStagingBatches();
-    stagingBatches.value = res.batches;
+    // A late initial list must not clear the batch selected after enqueue.
+    if (seq === stagingBatchesSeq) stagingBatches.value = res.batches;
   } catch {
     // Best-effort refresh for batch selector.
   }
@@ -1811,7 +1820,7 @@ async function enqueueSelectedToStaging(
       ...skippedPeers.map((item) => item.entryId)
     ]);
     removeEntryIdsFromCart(entryIds.filter((id) => !retainedIds.has(id)));
-    targetStagingBatchId.value = res.batch.id;
+    selectConfirmedBatch(res.batch);
     const postLoadPeerSkipEntries = skippedPeers;
     const postLoadPeerRetry =
       !options.allowPeerDuplicate && skippedPeers.length > 0
@@ -1926,7 +1935,7 @@ async function enqueueWholeCreatorToStaging(
       })
       .map((item) => item.entryId);
     removeEntryIdsFromCart(creatorEntryIds);
-    targetStagingBatchId.value = res.batch.id;
+    selectConfirmedBatch(res.batch);
     const postLoadPeerSkipEntries = skippedPeers;
     const postLoadPeerRetry =
       !options.allowPeerDuplicate && skippedPeers.length > 0

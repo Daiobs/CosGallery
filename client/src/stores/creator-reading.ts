@@ -22,10 +22,11 @@ export const useCreatorReadingStore = defineStore('creator-reading', {
       page: number; scrollY: number; revision: string;
     },
     pages: {} as Record<string, CreatorReadingState>,
+    pageOrder: [] as string[],
     libraryPages: {} as Record<string, { items: CosGalleryCreator[]; total: number; scrollY: number }>
   }),
   actions: {
-    invalidate() { this.pages = {}; this.libraryPages = {}; this.resourcePage = null; this.lastCaptionUpdate = null; this.generation += 1; },
+    invalidate() { this.pages = {}; this.pageOrder = []; this.libraryPages = {}; this.resourcePage = null; this.lastCaptionUpdate = null; this.generation += 1; },
     updateImageCaption(id: number, caption: string | null) {
       for (const state of Object.values(this.pages)) {
         if (state.items.some((item) => item.id === id)) {
@@ -39,10 +40,11 @@ export const useCreatorReadingStore = defineStore('creator-reading', {
       };
     },
     save(key: string, value: CreatorReadingState) {
-      delete this.pages[key];
+      // Object.keys sorts numeric creator IDs by value, not by the last visit.
+      this.pageOrder = this.pageOrder.filter(id => id !== key);
+      this.pageOrder.push(key);
       this.pages[key] = value;
-      const keys = Object.keys(this.pages);
-      if (keys.length > 10) delete this.pages[keys[0]!];
+      if (this.pageOrder.length > 10) delete this.pages[this.pageOrder.shift()!];
     }
   }
 });

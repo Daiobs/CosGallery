@@ -9,7 +9,7 @@
   </section>
 </template>
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { fetchAdmissionWorks } from '../api/local-admission';
 import { mediaSize } from '../utils/admission-ui';
 import type { AdmissionPage, AdmissionWork } from '../types/local-admission';
@@ -19,6 +19,12 @@ const query = ref(props.initialQuery ?? ''), page = ref<AdmissionPage<AdmissionW
 const failedCovers = reactive(new Set<number>());
 let token = 0;
 async function search(next: number) { const current = ++token; loading.value = true; error.value = ''; failedCovers.clear(); try { const result = await fetchAdmissionWorks(props.creatorId, query.value, next); if (current === token) page.value = result; } catch (cause) { if (current === token) error.value = cause instanceof Error ? cause.message : '作品读取失败'; } finally { if (current === token) loading.value = false; } }
+watch([query, () => props.creatorId], () => {
+  token++;
+  page.value = null;
+  loading.value = false;
+  error.value = '';
+}, { flush: 'sync' });
 onMounted(() => search(1)); onBeforeUnmount(() => { token++; });
 </script>
 <style scoped>

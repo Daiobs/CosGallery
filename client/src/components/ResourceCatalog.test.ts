@@ -306,6 +306,42 @@ describe('resource catalog', () => {
     expect(w.text()).toContain('目录更新失败');
     expect(button(w, '导出 CSV').attributes('disabled')).toBeDefined();
   });
+  it('returns to the first row only after a successful, current manual page turn', async () => {
+    const w = mount(ResourceCatalog, { props: { creatorId: 1 } });
+    await flushPromises();
+    const table = w.get('.table-scroll').element as HTMLElement;
+    const scroll = vi.fn();
+    table.scrollIntoView = scroll;
+    table.getClientRects = () => [new DOMRect()] as unknown as DOMRectList;
+    const pending = deferred<api.ResourcePage>();
+    vi.mocked(api.fetchResourceCatalog).mockReturnValueOnce(pending.promise);
+    await button(w, '下一页').trigger('click');
+    expect(scroll).not.toHaveBeenCalled();
+    pending.resolve({ ...page(), page: 2 });
+    await flushPromises();
+    expect(scroll).toHaveBeenCalledWith({ block: 'start', behavior: 'auto' });
+
+    await button(w, '上一页').trigger('click');
+    await flushPromises();
+    expect(scroll).toHaveBeenCalledTimes(2);
+    vi.mocked(api.fetchResourceCatalog).mockRejectedValueOnce(new Error('network'));
+    await button(w, '下一页').trigger('click');
+    await flushPromises();
+    expect(scroll).toHaveBeenCalledTimes(2);
+    await button(w, '刷新目录').trigger('click');
+    await flushPromises();
+    expect(scroll).toHaveBeenCalledTimes(2);
+
+    const obsolete = deferred<api.ResourcePage>();
+    vi.mocked(api.fetchResourceCatalog).mockReturnValueOnce(obsolete.promise);
+    await button(w, '下一页').trigger('click');
+    await w.setProps({ creatorId: 2 });
+    await flushPromises();
+    obsolete.resolve({ ...page(), page: 2 });
+    await flushPromises();
+    expect(scroll).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps full-catalog NO across filters and pagination and requests details only on demand', async () => {
     const w = mount(ResourceCatalog, { props: { creatorId: 1 } });
     await flushPromises();
