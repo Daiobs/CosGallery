@@ -2568,7 +2568,159 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
     }
   });
 
-  it('Round 3 P2-7: backfills wildcard (*) caches for single active source on parameterized /pending-feed?source= and verifies all 3 cold-arrival orders', () => {
+  function seedPendingRadar(db: DatabaseSync) {
+    db.exec(schemaSql);
+    const service = new UpstreamRadarService(db, { dnsLookupImpl: publicDns });
+    service.updateSourceConfig('ecytt', { mirrorDomains: ['upstream-wp.example'], enabled: true });
+    db.exec(`INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,seed_source,seed_source_creator_id)
+               VALUES(1,'Synth','synth','fixture','one');
+             INSERT INTO archive_catalog_local_creator_folders(id,creator_id,root_path,relative_path,absolute_path,folder_name,match_status,scanned_at)
+               VALUES(1,1,'/fixture','Synth','/fixture/Synth','Synth','matched','now');
+             INSERT INTO archive_catalog_works(id,creator_id,display_title) VALUES(1,1,'Existing');
+             INSERT INTO archive_catalog_local_works(local_creator_folder_id,work_id,relative_path,absolute_path,folder_name,image_count,match_status,scanned_at)
+               VALUES(1,1,'Existing','/fixture/Synth/Existing','Existing',1,'matched','now')`);
+    const [sub] = service.commitBatchBindings('ecytt', {
+      bindings: [{ wpPostId: 9101, creatorId: 1, collectionTitle: 'Synth' }]
+    }).subscriptionIds;
+    db.prepare(`INSERT INTO upstream_catalog_entries(subscription_id,source,entry_key,source_order,raw_title,clean_title,content_hash)
+                VALUES(?,'ecytt','ord:1',1,'New set','New set','new')`).run(sub!);
+    return { service, subscriptionId: sub! };
+  }
+
+  it('keeps pending entries for an owned subscription even when the only Work is in trash', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { service } = seedPendingRadar(db);
+      // A legacy snapshot can retain an active local row after the Work was trashed.
+      db.exec(`INSERT INTO removal_operations(operation_id,kind,target_id,mode,state,payload_json,created_at,updated_at)
+                 VALUES('fixture-trash','work',1,'trash','completed','{}','now','now');
+               INSERT INTO work_removals(work_id,state,operation_id,snapshot_json,created_at)
+                 VALUES(1,'trashed','fixture-trash','{}','now')`);
+      const feed = service.getPendingFeed();
+      expect(service.getOverview()[0]).toMatchObject({ localWorkCount: 1, counts: { netMissing: 1 } });
+      expect(feed.totalEntries).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('counts active same-order siblings outside the feed and keeps stored flags in the full detail', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { service, subscriptionId } = seedPendingRadar(db);
+      db.prepare(`INSERT INTO upstream_catalog_entries(subscription_id,source,entry_key,source_order,raw_title,clean_title,
+                   content_hash,metadata_json,order_collision)
+                   VALUES(?,'ecytt','ord:1#other',1,'Ignored','Ignored','ignored','{"ignoredAt":"now"}',0),
+                         (?,'ecytt','ord:2',2,'Unique','Unique','unique','{}',1)`).run(subscriptionId, subscriptionId);
+      const feed = service.getPendingFeed();
+      expect(feed.totalEntries).toBe(2);
+      const entries = feed.creators[0]!.entries;
+      const first = entries.find((e) => e.sourceOrder === 1)!;
+      expect(first.orderCollision).toBe(true);
+      expect(entries.find((e) => e.sourceOrder === 2)).not.toHaveProperty('orderCollision');
+      const detail = service.getCreatorReconciliation(1, 'ecytt');
+      expect(detail.buckets.ignored).toHaveLength(1);
+      expect(detail.buckets.netMissing.find((e) => e.sourceOrder === 2)?.orderCollision).toBe(true);
+
+      first.cleanTitle = 'Changed by caller';
+      expect(service.getPendingFeed().creators[0]!.entries.find((e) => e.sourceOrder === 1)?.cleanTitle).toBe('New set');
+      db.exec("UPDATE upstream_catalog_entries SET is_active=0 WHERE entry_key='ord:1#other'");
+      expect(service.getPendingFeed().creators[0]!.entries.find((e) => e.sourceOrder === 1)).not.toHaveProperty('orderCollision');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('expires the projected feed with its overview and isolates rolled-back changes', () => {
+    const db = new DatabaseSync(':memory:');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    try {
+      const { service } = seedPendingRadar(db);
+      const reconcile = vi.spyOn(
+        service as unknown as { reconcileSubscriptionsBatch: (...args: unknown[]) => unknown },
+        'reconcileSubscriptionsBatch'
+      );
+      const overview = service.getOverview(undefined, 100);
+      overview[0]!.counts.netMissing = 999;
+      clock.mockReturnValue(1_800_000_000_099);
+      expect(service.getSummary().totalNetMissing).toBe(1);
+      expect(service.getPendingFeed().totalEntries).toBe(1);
+      expect(service.getOverview()[0]!.counts.netMissing).toBe(1);
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      clock.mockReturnValue(1_800_000_000_100);
+      expect(service.getPendingFeed().totalEntries).toBe(1);
+      expect(reconcile).toHaveBeenCalledTimes(2);
+
+      db.exec('BEGIN; UPDATE upstream_catalog_entries SET is_active=0');
+      expect(service.getPendingFeed().totalEntries).toBe(0);
+      expect(service.getSummary().totalNetMissing).toBe(0);
+      db.exec('ROLLBACK');
+      expect(service.getPendingFeed().totalEntries).toBe(1);
+      expect(service.getSummary().totalNetMissing).toBe(1);
+    } finally {
+      clock.mockRestore();
+      db.close();
+    }
+  });
+
+  it('agrees on roster-only cross-site placeholders with and without a cached feed', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(schemaSql);
+      const service = new UpstreamRadarService(db, { dnsLookupImpl: publicDns });
+      service.updateSourceConfig('ecytt', { mirrorDomains: ['upstream-wp.example'], enabled: true });
+      db.exec(`INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,seed_source,seed_source_creator_id)
+                 VALUES(1,'Synth','synth','fixture','one');
+               INSERT INTO upstream_sources(source,adapter_kind,display_name,enabled,mirror_domains_json,active_domain,
+                 category_slugs_json,excluded_category_ids_json,created_at,updated_at)
+                 VALUES('costuan','wordpress-zibll','Site B',1,'["other.example"]','other.example','[]','[]','now','now')`);
+      for (const source of ['ecytt', 'costuan']) {
+        const sub = db.prepare(`INSERT INTO upstream_subscriptions(source,creator_id,source_collection_id,wp_post_id,
+                     collection_title,is_active,created_at,updated_at)
+                     VALUES(?,1,'post:9101',9101,'Synth',1,'now','now')`).run(source).lastInsertRowid;
+        db.prepare(`INSERT INTO upstream_catalog_entries(subscription_id,source,entry_key,source_order,raw_title,clean_title,content_hash)
+                     VALUES(?,?,'ord:1',1,'夏日温泉 待补档 [12P]','夏日温泉 待补档 [12P]','media'),
+                           (?,?,'ord:2',2,'冬日温泉 待补档','冬日温泉 待补档','empty')`).run(sub, source, sub, source);
+      }
+      // The media-bearing pair is one cross-site set. The two true placeholders stay separate.
+      expect(service.getPendingFeed().totalEntries).toBe(0);
+      expect(service.getSummary().rosterOnlyNetMissing).toBe(3);
+      expect(service.getSummary(0).rosterOnlyNetMissing).toBe(3);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each(['pending', 'overview', 'summary'])('never caches a stale %s result across a concurrent commit', async (view) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-radar-version-'));
+    tempRoots.push(root);
+    const file = path.join(root, 'isolated.sqlite');
+    const db = new DatabaseSync(file);
+    const writer = new DatabaseSync(file);
+    try {
+      const { service } = seedPendingRadar(db);
+
+      // Commit after entries are read but before the cold result is put in the shared cache.
+      const target = service as unknown as { buildOverviewPayload: (...args: unknown[]) => unknown };
+      const build = target.buildOverviewPayload.bind(service);
+      vi.spyOn(target, 'buildOverviewPayload').mockImplementationOnce((...args) => {
+        writer.exec('UPDATE upstream_catalog_entries SET is_active=0');
+        return build(...args);
+      });
+      if (view === 'pending') service.getPendingFeed({ refresh: true });
+      if (view === 'overview') service.getOverview('ecytt');
+      if (view === 'summary') service.getSummary();
+
+      expect(service.getPendingFeed().totalEntries).toBe(0);
+      expect(service.getOverview('ecytt')[0]!.counts.totalActiveEntries).toBe(0);
+      expect(service.getSummary().totalNetMissing).toBe(0);
+    } finally {
+      writer.close();
+      db.close();
+    }
+  });
+
+  it('Round 3 P2-7: backfills wildcard (*) caches for single active source on parameterized /pending-feed?source= and verifies all 4 cold-arrival orders', () => {
     const db = new DatabaseSync(':memory:');
     db.exec(schemaSql);
     try {
@@ -2639,7 +2791,7 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       expect(service.getPendingFeed().totalEntries).toBe(1);
       expect(reconcileSpy).toHaveBeenCalledTimes(1);
 
-      // Order 2: getSummary() arrives FIRST on cold cache -> overview hits cache; pending-feed runs 1 targeted bucket pass (ONLY sub1 with netMissing>0)
+      // Order 2: summary first. Even the first feed must reuse the same single reconciliation.
       invalidateUpstreamRadarCache();
       reconcileSpy.mockClear();
       expect(service.getSummary().pipeline!.unscheduledOwnedNetMissing).toBe(1);
@@ -2648,12 +2800,10 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       expect(reconcileSpy).toHaveBeenCalledTimes(1);
       const feed2 = service.getPendingFeed({ source: 'ecytt' });
       expect(feed2.totalEntries).toBe(1);
-      expect(reconcileSpy).toHaveBeenCalledTimes(2);
-      // Second call (targeted bucket pass) only reconciled the 1 subscription with netMissing > 0 (NOT creator 2!)
-      expect((reconcileSpy.mock.calls[1]![0] as unknown[]).length).toBe(1);
-      // Subsequent unfiltered getPendingFeed() hits backfilled '*' feed cache with 0 extra reconciliations
-      expect(service.getPendingFeed().totalEntries).toBe(1);
-      expect(reconcileSpy).toHaveBeenCalledTimes(2);
+      expect(feed2).toEqual(feed1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+      expect(service.getPendingFeed()).toEqual(feed1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
 
       // Order 3: getOverview('ecytt') arrives FIRST on cold cache -> backfills '*' so getSummary() does 0 extra reconciliations
       invalidateUpstreamRadarCache();
@@ -2662,10 +2812,21 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       expect(reconcileSpy).toHaveBeenCalledTimes(1);
       expect(service.getSummary().pipeline!.unscheduledOwnedNetMissing).toBe(1);
       expect(reconcileSpy).toHaveBeenCalledTimes(1);
-      expect(service.getPendingFeed({ source: 'ecytt' }).totalEntries).toBe(1);
+      expect(service.getPendingFeed({ source: 'ecytt' })).toEqual(feed1);
       expect(reconcileSpy).toHaveBeenCalledTimes(2);
-      expect(service.getPendingFeed().totalEntries).toBe(1);
+      // A lightweight site-only overview still limits the follow-up to sub1.
+      expect(reconcileSpy.mock.calls[1]![0]).toMatchObject([{ id: sub1 }]);
+      expect(service.getPendingFeed()).toEqual(feed1);
       expect(reconcileSpy).toHaveBeenCalledTimes(2);
+
+      // Order 4: the unfiltered overview prepares the full feed in the first pass.
+      invalidateUpstreamRadarCache();
+      reconcileSpy.mockClear();
+      expect(service.getOverview()).toHaveLength(2);
+      expect(service.getPendingFeed({ source: 'ecytt' })).toEqual(feed1);
+      expect(service.getPendingFeed()).toEqual(feed1);
+      expect(service.getSummary().pipeline!.unscheduledOwnedNetMissing).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
 
       // Guard: when ANOTHER source has an active subscription (COUNT(*) > 0), parameterized query MUST NOT backfill '*'
       db.prepare(
@@ -2682,6 +2843,15 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       expect(reconcileSpy).toHaveBeenCalledTimes(1);
       // Because another source exists, '*' was NOT backfilled -> getSummary() reconciles independently instead of using partial cache
       expect(service.getSummary().pipeline!.unscheduledOwnedNetMissing).toBe(1);
+      expect(reconcileSpy).toHaveBeenCalledTimes(2);
+
+      // A scoped overview must not mask the all-site feed prepared by a later summary.
+      invalidateUpstreamRadarCache();
+      reconcileSpy.mockClear();
+      expect(service.getOverview('ecytt')).toHaveLength(2);
+      expect(service.getSummary().subscribedCreators).toBe(3);
+      expect(service.getPendingFeed({ source: 'ecytt' })).toEqual(feed1);
+      expect(service.getPendingFeed({ source: 'costuan' }).totalEntries).toBe(0);
       expect(reconcileSpy).toHaveBeenCalledTimes(2);
 
       // A manual local read replaces all related snapshots once, returning only the chosen source.
