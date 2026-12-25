@@ -585,13 +585,18 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & R
       ]
     };
 
+    // The target must still be appendable in both the receipt and the refreshed selector.
+    const batch = {
+      id: '2026-12-18-b9', status: 'open', creatorCount: 1, maxCreators: 50, creators: [],
+      counts: { pending: 1, claimed: 0, staged: 0 }
+    };
     // Call 1: 201 partial peer skip (101 created, 201 skipped!)
     // Call 2: Force retry ONLY skipped entry 201 into the same batchId '2026-12-18-b9'
     // Call 3: REAL RequestError 409 PEER_SOURCE_ALREADY_IN_FLIGHT on whole-creator enqueue
     // Call 4: Force retry whole-creator with pinned subscriptionId & target batchId
     apiMocks.createOrAppendUpstreamStagingBatch
       .mockResolvedValueOnce({
-        batch: { id: '2026-12-18-b9' },
+        batch,
         createdCount: 1,
         skippedActiveCount: 0,
         skippedPeerInFlightCount: 1,
@@ -599,7 +604,7 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & R
         creatorCount: 1
       })
       .mockResolvedValueOnce({
-        batch: { id: '2026-12-18-b9' },
+        batch,
         createdCount: 1,
         skippedActiveCount: 0,
         skippedPeerInFlightCount: 0,
@@ -615,7 +620,7 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & R
         })
       )
       .mockResolvedValueOnce({
-        batch: { id: '2026-12-18-b10' },
+        batch,
         createdCount: 1,
         skippedActiveCount: 0,
         skippedPeerInFlightCount: 0,
@@ -630,6 +635,7 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & R
     );
 
     const { wrapper } = await mountRadar();
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [batch] });
 
     // Multi-source cards for same creator get unique data-test attributes (P3-6)
     expect(wrapper.find('[data-test="feed-creator-card-11-1"]').exists()).toBe(true);
@@ -675,8 +681,12 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & R
     expect(apiMocks.fetchCreatorReconciliation).toHaveBeenLastCalledWith(11, 'synth-beta');
 
     // Trigger whole-creator staging -> REAL RequestError 409 renders peer-skip-error-details & override button
+    expect((wrapper.get('[data-test="target-staging-batch-select"]').element as HTMLSelectElement).value).toBe(batch.id);
     await wrapper.get('[data-test="enqueue-creator-staging-btn"]').trigger('click');
     await flushPromises();
+    expect(apiMocks.createOrAppendUpstreamStagingBatch).toHaveBeenNthCalledWith(3, {
+      batchId: '2026-12-18-b9', source: 'synth-beta', subscriptionIds: [2]
+    });
     expect(wrapper.find('[data-test="peer-skip-error-details"]').exists()).toBe(true);
     expect(wrapper.find('[data-test="force-peer-duplicate-btn"]').exists()).toBe(true);
 
