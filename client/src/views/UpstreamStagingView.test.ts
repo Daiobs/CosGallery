@@ -432,6 +432,11 @@ describe('UpstreamStagingView', () => {
   it('rejects a successful environment check for a different inbox', async () => {
     const { wrapper } = await mountStagingView();
     onTestFinished(() => wrapper.unmount());
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+    let finishScan!: (value: ReturnType<typeof scanBatch>) => void;
+    apiMocks.scanUpstreamUnpackInbox.mockReturnValueOnce(new Promise(resolve => { finishScan = resolve; }));
+    await wrapper.get('[data-test="staging-refresh-btn"]').trigger('click');
     apiMocks.validateUpstreamUnpackEnv.mockResolvedValueOnce(validationFor('R:\\new-inbox'));
     await wrapper.get('[data-test="staging-more-menu-btn"]').trigger('click');
     await wrapper.get('[data-test="open-staging-env-btn"]').trigger('click');
@@ -439,6 +444,10 @@ describe('UpstreamStagingView', () => {
     await flushPromises();
     expect(wrapper.find('[data-test="unpack-validation-result"]').exists()).toBe(false);
     expect(wrapper.text()).toContain('刷新状态后');
+    finishScan(scanBatch(1));
+    await flushPromises();
+    expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('尚未扫描');
+    expect(wrapper.find('[data-test="unpack-staging-btn-1"]').exists()).toBe(false);
   });
 
   it('preserves the scanned inbox on rejected settings or a stability-only change', async () => {

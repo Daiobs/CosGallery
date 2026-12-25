@@ -562,6 +562,7 @@ function clearInboxResults() {
 
 function matchesInboxRoot(root: string) {
   if (root === settings.value?.unpackInboxRoot) return true;
+  scanRequestSeq++;
   clearInboxResults();
   scanWarning.value = '原始包目录已变化，请刷新状态后重新扫描。';
   return false;
