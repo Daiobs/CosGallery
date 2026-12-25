@@ -12,6 +12,7 @@ import {
   fetchImage
 } from '../api/gallery';
 import { useAppStore } from '../stores/app';
+import * as diagnostics from '../utils/media-load-diagnostics';
 import { useAuthStore } from '../stores/auth';
 import { useJustifiedAlbumGridPreference } from '../composables/useJustifiedAlbumGridPreference';
 import { useWorkViewModePreference } from '../composables/useWorkViewModePreference';
@@ -277,6 +278,38 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     });
     await flushPromises();
     expect(wrapper.findAll('[data-test="reader-video-player-host"]')).toHaveLength(0);
+  });
+
+  it('starts a fresh fallback chain after switching quality and ignores a stale preview diagnostic', async () => {
+    useWorkViewModePreference().setViewMode('reader');
+    let finish!: (code: 'SOURCE_INDEX_OUTDATED') => void;
+    vi.spyOn(diagnostics, 'diagnoseMediaFailure').mockResolvedValue(null)
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const item = mediaItem(1, {
+      imageId: 701, previewUrl: '/previews/701.webp', thumbnailUrl: '/thumbnails/701.webp',
+      originalUrl: '/api/images/701/original'
+    });
+    const { wrapper } = await mountCanonical({
+      ...workDetail([item, mediaItem(2)]),
+      volume: { id: 1, displayName: 'Primary', state: 'online', online: true, writable: true }
+    });
+    const img = () => wrapper.get('article[data-media-id="701"] img');
+    const toggle = () => wrapper.get('[data-test="reader-original-toggle"]').trigger('click');
+    await img().trigger('error');
+    expect(img().attributes('src')).toBe(item.thumbnailUrl);
+    await toggle();
+    expect(img().attributes('src')).toBe(item.originalUrl);
+    finish('SOURCE_INDEX_OUTDATED');
+    await flushPromises();
+    expect(wrapper.find('[data-test="work-reader-source-issue"]').exists()).toBe(false);
+    await toggle();
+    expect(img().attributes('src')).toBe(item.previewUrl);
+
+    await img().trigger('error');
+    await toggle();
+    await img().trigger('error');
+    expect(img().attributes('src')).toBe(item.previewUrl);
+    expect(fetchCanonicalWorkMock).toHaveBeenCalledTimes(1);
   });
 
   it('hides original toggle when volume is offline or no image has originalUrl, falls back directly to preview on original error, and tightens original preload to +1 skipping videos', async () => {

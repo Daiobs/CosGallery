@@ -265,12 +265,16 @@ function onImageError() {
   failed.value = true;
 }
 
-function retryImage() {
+function resetImageFailure() {
   errorGeneration += 1;
   sourceIssue.value = null;
   originalFailed.value = false;
   triedThumbnailFallback.value = false;
   failed.value = false;
+}
+
+function retryImage() {
+  resetImageFailure();
   retryCount.value += 1;
 }
 
@@ -289,25 +293,14 @@ function openLightbox(event: MouseEvent) {
 watch(
   () => props.item.imageId,
   () => {
-    errorGeneration += 1;
-    originalFailed.value = false;
-    triedThumbnailFallback.value = false;
-    failed.value = false;
-    sourceIssue.value = null;
+    resetImageFailure();
     posterFailed.value = false;
     retryCount.value = 0;
   }
 );
 
-watch(
-  () => [props.originalQuality, props.volumeOnline] as const,
-  ([orig, online]) => {
-    if (orig && online) {
-      originalFailed.value = false;
-      failed.value = false;
-    }
-  }
-);
+// A quality switch starts a new fallback chain, including any pending diagnostics.
+watch(() => props.originalQuality && props.volumeOnline, resetImageFailure);
 
 onBeforeUnmount(() => {
   errorGeneration += 1;
