@@ -577,6 +577,7 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
   );
   const seq = ++refreshSeq;
   const shouldRefreshScan = scanResult.value !== null;
+  const settingsAtStart = settings.value;
   loading.value = true;
   if (!preserveMessages) {
     error.value = '';
@@ -598,7 +599,9 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     receiptWarning.value = '';
     batches.value = batchRes.batches;
     deliveries.value = deliveryRes.deliveries;
-    settings.value = settingsRes;
+    // A settings save can finish while this refresh is waiting on the previous inbox.
+    const settingsUnchanged = settings.value === settingsAtStart;
+    if (settingsUnchanged) settings.value = settingsRes;
     passwords.value = passwordRes.items;
     jobs.value = jobsRes.jobs;
     if (sourcesRes && Array.isArray(sourcesRes.sources)) {
@@ -608,7 +611,7 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('staging');
 
     // b2 polish #1: auto-scan inbox silently when active batches have staged/downloaded packages ready
-    if (!shouldRefreshScan) {
+    if (!shouldRefreshScan && settingsUnchanged) {
       const hasStagedOrDownloadedActiveBatch = batchRes.batches.some(
         (b) =>
           b.status !== 'completed' &&
@@ -1238,8 +1241,16 @@ async function handleSaveSettings(payload: { unpackInboxRoot: string; fileStable
   error.value = '';
   notice.value = '';
   try {
-    settings.value = await saveUpstreamUnpackSettings(payload);
+    const saved = await saveUpstreamUnpackSettings(payload);
+    if (saved.unpackInboxRoot !== settings.value?.unpackInboxRoot) {
+      scanRequestSeq++;
+      scanResult.value = null;
+      scanWarning.value = '';
+      manualCacheResetToken.value++;
+    }
+    settings.value = saved;
     notice.value = '原始压缩包区配置已保存并通过四区拓扑校验。';
+    validation.value = null;
     validation.value = await validateUpstreamUnpackEnv();
   } catch (err) {
     error.value = formatError(err);
@@ -1253,6 +1264,7 @@ async function handleValidateEnv() {
   error.value = '';
   notice.value = '';
   try {
+    validation.value = null;
     validation.value = await validateUpstreamUnpackEnv();
   } catch (err) {
     error.value = formatError(err);
