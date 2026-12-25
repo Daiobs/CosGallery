@@ -162,9 +162,12 @@ let requestToken = 0;
 let generation = reading.generation;
 let navigationIntent: 'filter' | 'page' | null = null;
 const initialRating = Array.isArray(route.query.rating) ? route.query.rating[0] : route.query.rating;
-const initialQuery = Array.isArray(route.query.q) ? route.query.q[0] : route.query.q;
+const appliedQuery = computed(() => {
+  const q = Array.isArray(route.query.q) ? route.query.q[0] : route.query.q;
+  return q ?? '';
+});
 const initialPage = Array.isArray(route.query.page) ? route.query.page[0] : route.query.page;
-const query = ref(typeof initialQuery === 'string' ? initialQuery : '');
+const query = ref(appliedQuery.value);
 const rating = ref<RatingFilter>(['R15','R18','unclassified','unlinked','inactive'].includes(initialRating ?? '') ? initialRating as RatingFilter : 'all');
 const preference = ref<PreferenceFilter>('all');
 const page = ref(typeof initialPage === 'string' && /^\d+$/.test(initialPage) && Number(initialPage) > 0 ? Number(initialPage) : 1);
@@ -229,9 +232,7 @@ async function loadCreators(scroll: 'restore' | 'top' | 'preserve', force = fals
     return;
   }
   try {
-    const routeQuery = Array.isArray(route.query.q) ? route.query.q[0] : route.query.q;
-    const appliedQuery = typeof routeQuery === 'string' ? routeQuery : '';
-    const payload = await fetchCosGalleryCreators(label.value || rating.value === 'all' ? undefined : rating.value, appliedQuery, page.value, PAGE_SIZE, !admin || label.value || preference.value === 'all' ? undefined : preference.value, label.value);
+    const payload = await fetchCosGalleryCreators(label.value || rating.value === 'all' ? undefined : rating.value, appliedQuery.value, page.value, PAGE_SIZE, !admin || label.value || preference.value === 'all' ? undefined : preference.value, label.value);
     if (!isCurrent()) return;
     if (await correctOutOfRangePage(payload.total)) return;
     if (!isCurrent()) return;
@@ -262,7 +263,7 @@ async function syncLocation(intent: 'filter' | 'page') {
       ...(page.value > 1 ? { page: String(page.value) } : {})
     }
   };
-  const active = { q: typeof route.query.q === 'string' ? route.query.q : '', rating: route.query.rating ?? 'all', preference: route.query.preference ?? 'all', page: String(route.query.page ?? '1') };
+  const active = { q: appliedQuery.value, rating: route.query.rating ?? 'all', preference: route.query.preference ?? 'all', page: String(route.query.page ?? '1') };
   if (active.q === query.value.trim() && active.rating === rating.value && active.preference === preference.value && active.page === String(page.value)) return;
   navigationIntent = intent;
   await router.push(location);
@@ -290,6 +291,7 @@ async function setPreference(value: PreferenceFilter) {
 }
 
 async function setPage(value: number) {
+  if (query.value.trim() !== appliedQuery.value.trim()) return applyFilters();
   page.value = value;
   await syncLocation('page');
 }
@@ -319,8 +321,7 @@ watch(() => [route.fullPath, reading.generation, reading.libraryResetVersion, au
     void router.replace({ name: 'library', query: cleanQuery });
     return;
   }
-  const routeQuery = Array.isArray(route.query.q) ? route.query.q[0] : route.query.q;
-  query.value = typeof routeQuery === 'string' ? routeQuery : '';
+  query.value = appliedQuery.value;
   rating.value = !label.value && typeof route.query.rating === 'string' && validRatings.includes(route.query.rating) ? route.query.rating as RatingFilter : 'all';
   preference.value = auth.isAdmin && !label.value && (route.query.preference === 'liked' || route.query.preference === 'kept') ? route.query.preference : 'all';
   page.value = typeof route.query.page === 'string' && /^\d+$/.test(route.query.page) && Number(route.query.page) > 0 ? Number(route.query.page) : 1;

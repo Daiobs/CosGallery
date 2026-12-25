@@ -62,6 +62,23 @@ describe('managed gallery classifications', () => {
     expect(wrapper.text()).toContain('Last valid page creator');
     wrapper.unmount();
   });
+  it('starts a changed search on page one instead of requesting the old list’s next page', async () => {
+    vi.mocked(fetchCosGalleryCreators).mockImplementation(async (_rating, q, page = 1) =>
+      creatorPage(q ? 56 : 217, page));
+    const wrapper = mount(CosGalleryHomeView, { global: { stubs: { RouterLink: true } } });
+    await flushPromises();
+    const next = () => wrapper.get('nav[aria-label="博主分页"] button:last-child').trigger('click');
+    await next();
+    await flushPromises();
+    expect(routerState.route.query).toEqual({ page: '2' });
+    await wrapper.get('input[type=search]').setValue('  a  ');
+    await next();
+    await flushPromises();
+    expect(routerState.route.query).toEqual({ q: 'a' });
+    expect(fetchCosGalleryCreators).toHaveBeenCalledTimes(3);
+    expect(fetchCosGalleryCreators).toHaveBeenLastCalledWith(undefined, 'a', 1, 60, undefined, undefined);
+  });
+
   it('hides cards from a previous filter when the next filter request fails', async () => {
     vi.mocked(fetchCosGalleryCreators).mockResolvedValueOnce(creatorPage(1, 1)).mockRejectedValueOnce(new Error('New filter failed')).mockResolvedValueOnce(creatorPage(1, 1));
     const wrapper = mount(CosGalleryHomeView, { global: { stubs: { RouterLink: { template: '<a><slot /></a>' } } } });
