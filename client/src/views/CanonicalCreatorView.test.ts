@@ -200,6 +200,26 @@ describe('CanonicalCreatorView', () => {
     expect(wrapper.get('h1').text()).toBe('桜桃喵');
   });
 
+  it('keeps recently saved numeric creator IDs when the ten-page cache is full', async () => {
+    const reading = useCreatorReadingStore();
+    const save = (id: number, scrollY: number) => reading.save(String(id), {
+      creator: { ...creator(), id }, items: payload(1).items, total: 25, nextPage: 2, hasMore: true, scrollY
+    });
+    for (let id = 200; id < 210; id++) save(id, 100);
+    save(200, 400);
+    save(166, 1500);
+    expect(Object.keys(reading.pages)).toHaveLength(10);
+    expect(reading.pages['200']?.scrollY).toBe(400);
+    expect(reading.pages['201']).toBeUndefined();
+
+    const router = galleryTestRouter();
+    await router.push('/library/166');
+    mount(CanonicalCreatorView, { props: { creatorId: '166' }, global: { plugins: [router] } });
+    await flushPromises();
+    expect(fetchWorks).not.toHaveBeenCalled();
+    expect(window.scrollTo).toHaveBeenCalledWith({ top: 1500 });
+  });
+
   it('restores loaded works and scroll without requesting the same page again', async () => {
     useCreatorReadingStore().save('166', { creator: creator(), items: payload(1).items, total: 50, nextPage: 3, hasMore: true, scrollY: 1500 });
     const router = galleryTestRouter();
