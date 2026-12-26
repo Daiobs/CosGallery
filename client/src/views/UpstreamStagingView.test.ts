@@ -570,6 +570,46 @@ describe('UpstreamStagingView', () => {
     }
   });
 
+  it('keeps the first cleanup receipt when the inbox settings are still loading', async () => {
+    let finish!: (value: { batches: [] }) => void;
+    apiMocks.fetchUpstreamStagingBatches.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const { wrapper } = await mountStagingView();
+    onTestFinished(() => wrapper.unmount());
+    const scan = wrapper.get('[data-test="unpack-scan-btn"]');
+    await scan.trigger('click');
+    await flushPromises();
+    finish({ batches: [] });
+    await flushPromises();
+    expect(wrapper.find('[data-test="alert-retry-cleanup-job-501"]').exists()).toBe(true);
+    expect(apiMocks.scanUpstreamUnpackInbox).not.toHaveBeenCalled();
+    expect(scan.attributes('disabled')).toBeUndefined();
+  });
+
+  it('does not discard a valid history read when a newer manual scan cannot fetch jobs', async () => {
+    const { wrapper } = await mountStagingView();
+    onTestFinished(() => wrapper.unmount());
+    let finish!: (value: unknown) => void;
+    apiMocks.fetchUpstreamStagingBatches.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    apiMocks.fetchUpstreamUnpackJobs
+      .mockResolvedValueOnce({ jobs: [{
+        id: 99, status: 'ingested', cleanupStatus: 'failed', sourceArchiveName: 'test.7z',
+        sourceArchivePath: 'R:/originals/test.7z', creatorId: 1, source: 'ecytt'
+      }] })
+      .mockRejectedValueOnce(new Error('read failed'));
+    await wrapper.get('[data-test="staging-refresh-btn"]').trigger('click');
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="staging-refresh-warning"]').text()).toContain('解包记录');
+    expect(wrapper.find('[data-test="alert-retry-cleanup-job-501"]').exists()).toBe(true);
+    finish({ batches: [{
+      id: 'b', status: 'staged', creators: [], counts: { total: 1, staged: 1, downloaded: 0 }
+    }] });
+    await flushPromises();
+    expect(wrapper.find('[data-test="alert-retry-cleanup-job-99"]').exists()).toBe(true);
+    expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(1);
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+  });
+
   it('pages older failed cleanups independently, retains the page on error, and drops stale responses', async () => {
     apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [] });
     const jobs = Array.from({ length: 200 }, (_, i) => ({

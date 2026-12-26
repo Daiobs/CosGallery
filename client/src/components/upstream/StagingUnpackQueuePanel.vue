@@ -20,7 +20,7 @@
         <button
           type="button"
           class="btn-primary text-xs"
-          :disabled="working"
+          :disabled="working || !settings"
           data-test="unpack-scan-btn"
           @click="$emit('scan-inbox')"
         >

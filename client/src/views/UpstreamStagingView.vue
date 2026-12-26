@@ -653,6 +653,7 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
   const current = () => !unmounted && seq === refreshSeq && readVersion === pipelineVersion.value;
   const historyRequest = ++historySeq;
   invalidateCleanupRead();
+  const scanAtStart = scanRequestSeq;
   const shouldRefreshScan = scanResult.value !== null;
   const settingsAtStart = settings.value;
   loading.value = true;
@@ -694,7 +695,7 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
 
     // b2 polish #1: auto-scan inbox silently when active batches have staged/downloaded packages ready
     let scan = refreshedScan;
-    if (!shouldRefreshScan && settingsUnchanged) {
+    if (!shouldRefreshScan && settingsUnchanged && scanAtStart === scanRequestSeq) {
       const hasStagedOrDownloadedActiveBatch = batchRes.batches.some(
         (b) =>
           b.status !== 'completed' &&
@@ -1012,9 +1013,9 @@ async function handleInvalidateDelivery(subscriptionId: number) {
 }
 
 async function handleScanInbox() {
-  if (working.value) return;
+  if (working.value || !initialLoaded.value) return;
   const seq = ++scanRequestSeq;
-  const historyRequest = ++historySeq;
+  const historyRequest = historySeq;
   invalidateCleanupRead();
   working.value = true;
   scanning.value = true;
@@ -1027,9 +1028,15 @@ async function handleScanInbox() {
     ]);
     if (unmounted || seq !== scanRequestSeq) return;
     if (!acceptInboxScan(scanned)) return;
-    if (jobsRes && historyRequest === historySeq) {
-      jobs.value = jobsRes.jobs;
-      acceptCleanupPage(jobsRes.cleanupFailures);
+    if (historyRequest === historySeq) {
+      if (jobsRes) {
+        // Only a usable receipt supersedes a still-pending history read.
+        historySeq++;
+        jobs.value = jobsRes.jobs;
+        acceptCleanupPage(jobsRes.cleanupFailures);
+      } else {
+        scanWarning.value = '扫描已完成，解包记录未能更新，请刷新状态后核对。';
+      }
     }
     const ambiguousCount = scanned.manualItems.filter((item) => item.ambiguousTarget).length;
     notice.value =
