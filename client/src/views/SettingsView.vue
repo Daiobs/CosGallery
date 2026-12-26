@@ -2326,6 +2326,7 @@ import {
 } from '../api/gallery';
 import { SUPPORTED_LOCALES, type SupportedLocale } from '../locales';
 import { writeRememberedHomeFeedMode } from '../utils/home-feed-cache';
+import { readPreference, writePreference } from '../utils/optional-preferences';
 import { scanResultIdentityKey, useAppStore } from '../stores/app';
 import { useAppearanceStore } from '../stores/appearance';
 import { useAuthStore } from '../stores/auth';
@@ -3705,9 +3706,7 @@ async function acknowledgeScanNoticeResults(results: readonly ScanRunSummary[]) 
     };
   }
 
-  if (typeof window !== 'undefined') {
-    window.localStorage.removeItem(SCAN_ERROR_NOTICE_STORAGE_KEY);
-  }
+  writePreference(SCAN_ERROR_NOTICE_STORAGE_KEY, null);
 }
 
 async function dismissScanErrorNotice() {
@@ -3731,11 +3730,7 @@ async function acknowledgeEarlierScanIssues() {
 }
 
 function loadDismissedIgnoredRootMediaNotice(): { galleryRoot: string; ignoredRootMediaCount: number; dismissedUntil: number } | null {
-  if (typeof window === 'undefined') {
-    return null;
-  }
-
-  const rawValue = window.localStorage.getItem(IGNORED_ROOT_MEDIA_NOTICE_STORAGE_KEY);
+  const rawValue = readPreference(IGNORED_ROOT_MEDIA_NOTICE_STORAGE_KEY);
   if (!rawValue) {
     return null;
   }
@@ -3779,47 +3774,33 @@ function dismissIgnoredRootMediaNotice() {
   };
 
   dismissedIgnoredRootMediaNotice.value = nextDismissal;
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem(IGNORED_ROOT_MEDIA_NOTICE_STORAGE_KEY, JSON.stringify(nextDismissal));
-  }
+  writePreference(IGNORED_ROOT_MEDIA_NOTICE_STORAGE_KEY, JSON.stringify(nextDismissal));
 }
 
 function loadDismissedStoriesNotice(storageKey: string): boolean {
-  if (typeof window === 'undefined') {
-    return false;
-  }
-
-  return window.localStorage.getItem(storageKey) === '1';
+  return readPreference(storageKey) === '1';
 }
 
 function dismissStoriesMigrationNotice() {
   dismissedStoriesMigrationNotice.value = true;
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem(STORIES_MIGRATION_NOTICE_STORAGE_KEY, '1');
-  }
+  writePreference(STORIES_MIGRATION_NOTICE_STORAGE_KEY, '1');
 }
 
 function dismissStoriesAnnouncement() {
   dismissedStoriesAnnouncement.value = true;
   showStoriesAnnouncementStructure.value = false;
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem(STORIES_ANNOUNCEMENT_STORAGE_KEY, '1');
-  }
+  writePreference(STORIES_ANNOUNCEMENT_STORAGE_KEY, '1');
 }
 
 function dismissCarouselsAnnouncement() {
   dismissedCarouselsAnnouncement.value = true;
   showCarouselsAnnouncementStructure.value = false;
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem(CAROUSELS_ANNOUNCEMENT_STORAGE_KEY, '1');
-  }
+  writePreference(CAROUSELS_ANNOUNCEMENT_STORAGE_KEY, '1');
 }
 
 function dismissPlacesOnboardingBanner() {
   dismissedPlacesOnboardingBanner.value = true;
-  if (typeof window !== 'undefined') {
-    window.localStorage.setItem(PLACES_ONBOARDING_STORAGE_KEY, '1');
-  }
+  writePreference(PLACES_ONBOARDING_STORAGE_KEY, '1');
 }
 
 function openPlacesTab() {

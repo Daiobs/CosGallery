@@ -32,6 +32,7 @@ import {
   type ScanRunSummary
 } from '../types/api';
 import { clearCachedGalleryStatistics, clearCachedModeCovers } from '../utils/home-feed-cache';
+import { readPreference, writePreference } from '../utils/optional-preferences';
 import { useAuthStore } from './auth';
 import { usePlacesStore } from './places';
 
@@ -108,25 +109,6 @@ function accessContextKey() {
 
 export function scanResultIdentityKey(result: Pick<ScanRunSummary, 'id' | 'started_at' | 'finished_at'>): string {
   return `${result.id}/${result.started_at}/${result.finished_at ?? ''}`;
-}
-
-// A missing key (null) may be initialized. A denied read (undefined) must
-// never authorize overwriting history, even on later route changes.
-function readPreference(key: string): string | null | undefined {
-  try {
-    return window.localStorage.getItem(key);
-  } catch {
-    return undefined;
-  }
-}
-
-function writePreference(key: string, value: string | null) {
-  try {
-    if (value === null) window.localStorage.removeItem(key);
-    else window.localStorage.setItem(key, value);
-  } catch {
-    // Browser storage is optional. The current session still uses Pinia.
-  }
 }
 
 function parseStoredRecentFolderSlugs(value: string | null | undefined): string[] | undefined {

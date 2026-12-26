@@ -245,9 +245,10 @@ function createPlacesStatus(prepared = false): PlacesStatus {
   };
 }
 
-function mountSettingsView() {
+function mountSettingsView(onError?: (error: unknown) => void) {
   return mount(SettingsView, {
     global: {
+      config: onError ? { errorHandler: onError } : {},
       stubs: {
         ConfirmDialog: true,
         ApplicationRecoveryPanel: true,
@@ -293,6 +294,59 @@ describe('SettingsView', () => {
     vi.spyOn(galleryApi, 'fetchAdminStats').mockResolvedValue(createAppStats());
     vi.spyOn(galleryApi, 'fetchHealth').mockResolvedValue(createHealthResponse());
     vi.spyOn(galleryApi, 'fetchAdminDiagnostics').mockResolvedValue(createAdminDiagnosticsResponse());
+  });
+
+  it('opens settings when browser storage access is denied', async () => {
+    useAppStore().$patch({ stats: createAppStatus() });
+    vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+    const denied = vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+      throw new DOMException('Storage unavailable', 'SecurityError');
+    });
+    try {
+      const wrapper = mountSettingsView();
+      await flushPromises();
+      expect(wrapper.find('application-recovery-panel-stub').exists()).toBe(true);
+      expect(wrapper.find('button[aria-label="Dismiss places announcement"]').exists()).toBe(true);
+      await openGeneralSettingsSidebarTab(wrapper);
+      expect(wrapper.find('[data-test="sidebar-interaction"]').exists()).toBe(true);
+      wrapper.unmount();
+    } finally {
+      denied.mockRestore();
+    }
+  });
+
+  it.each([false, true])('dismisses notices for this page when browser storage is full (legacy stories: %s)', async legacy => {
+    const stats = createAppStats();
+    stats.libraryIndex.ignoredRootMediaCount = 2;
+    stats.storiesMigration = { hasLegacyStoriesCandidates: legacy, decisionPending: true };
+    stats.carouselsMigration = { hasLegacyCarouselsCandidates: false, decisionPending: true };
+    useAppStore().$patch({ stats });
+    vi.spyOn(galleryApi, 'fetchAdminStats').mockResolvedValue(stats);
+    vi.spyOn(galleryApi, 'fetchPlacesStatus').mockResolvedValue(createPlacesStatus());
+    const onError = vi.fn();
+    const wrapper = mountSettingsView(onError);
+    await flushPromises();
+    const writes = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Storage full', 'QuotaExceededError');
+    });
+    const dismiss = async (label: string) => {
+      const selector = `button[aria-label="Dismiss ${label}"]`;
+      await wrapper.get(selector).trigger('click');
+      expect(wrapper.find(selector).exists()).toBe(false);
+    };
+    await dismiss('gallery root warning');
+    await dismiss('places announcement');
+    await openGeneralSettingsSidebarTab(wrapper);
+    await dismiss(legacy ? 'stories migration notice' : 'stories announcement');
+    await dismiss('carousel posts announcement');
+    expect(writes).toHaveBeenCalledTimes(4);
+    expect(onError).not.toHaveBeenCalled();
+    wrapper.unmount();
+    writes.mockRestore();
+    const reopened = mountSettingsView();
+    await flushPromises();
+    expect(reopened.find('button[aria-label="Dismiss places announcement"]').exists()).toBe(true);
+    reopened.unmount();
   });
 
   it('places recovery points and storage volumes in the default library controls rather than access settings', async () => {
@@ -2201,7 +2255,7 @@ describe('SettingsView', () => {
       wrapper.unmount();
     });
 
-    it('persists scan warning acknowledgements to the server, retries failures, and surfaces new warnings', async () => {
+    it.each([false, true])('persists scan warning acknowledgements to the server, retries failures, and surfaces new warnings (browser storage cleanup denied: %s)', async denied => {
       const warningScan = {
         id: 21,
         started_at: '2026-12-01T10:00:00.000Z',
@@ -2239,22 +2293,28 @@ describe('SettingsView', () => {
         .mockResolvedValueOnce({ ok: true, recentIssues: [earlierFailure] })
         .mockResolvedValueOnce({ ok: true, recentIssues: [] });
 
-      const wrapper = mountSettingsView();
+      const onError = vi.fn();
+      const wrapper = mountSettingsView(onError);
       await flushPromises();
 
       expect(wrapper.find('[data-test="scan-warning-banner"]').exists()).toBe(true);
       expect(wrapper.find('[data-test="earlier-scan-issues-notice"]').exists()).toBe(true);
+      const cleanup = vi.spyOn(Storage.prototype, 'removeItem');
+      if (denied) cleanup.mockImplementation(() => { throw new DOMException('Storage unavailable', 'SecurityError'); });
 
       // Failed save keeps the warning visible and shows an inline alert.
       await wrapper.get('[data-test="dismiss-scan-warning-button"]').trigger('click');
       await flushPromises();
       expect(wrapper.get('[data-test="scan-acknowledgement-error"]').text()).toContain('Could not save the acknowledgement');
       expect(wrapper.find('[data-test="scan-warning-banner"]').exists()).toBe(true);
+      expect(cleanup).not.toHaveBeenCalledWith('foldergram-scan-error-notice-dismissal');
 
       // Retry succeeds and hides the warning banner while leaving the earlier issue visible.
       await wrapper.get('[data-test="dismiss-scan-warning-button"]').trigger('click');
       await flushPromises();
       expect(acknowledgeSpy).toHaveBeenCalledTimes(2);
+      expect(cleanup).toHaveBeenCalledWith('foldergram-scan-error-notice-dismissal');
+      expect(wrapper.find('[data-test="scan-acknowledgement-error"]').exists()).toBe(false);
       expect(wrapper.find('[data-test="scan-warning-banner"]').exists()).toBe(false);
       expect(wrapper.find('[data-test="earlier-scan-issues-notice"]').exists()).toBe(true);
 
@@ -2262,6 +2322,8 @@ describe('SettingsView', () => {
       await wrapper.get('[data-test="acknowledge-earlier-scan-issues-button"]').trigger('click');
       await flushPromises();
       expect(wrapper.find('[data-test="earlier-scan-issues-notice"]').exists()).toBe(false);
+      expect(acknowledgeSpy).toHaveBeenCalledTimes(3);
+      expect(onError).not.toHaveBeenCalled();
       wrapper.unmount();
     });
   });
