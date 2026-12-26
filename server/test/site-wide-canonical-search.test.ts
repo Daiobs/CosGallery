@@ -1117,18 +1117,24 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
       database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL
     });
     const expected = [[filenameOnly, 258], [combined, 234], [separate, 198], [exifOnly, 76]];
-    expect(search().map(row => [row.postId, row.searchRank])).toEqual(expected);
-
-    // Repeat through the broad filename fallback. No additional media is required.
-    database.exec(`
-      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
-      INSERT INTO search_filename_dict(filename_lc) SELECT 'photon-' || i FROM n
-    `);
     const { rescanned, spy } = traceImageRescans(database);
     try {
       expect(search().map(row => [row.postId, row.searchRank])).toEqual(expected);
       expect(rescanned).not.toContain(filenameOnly);
       expect(rescanned.sort()).toEqual([separate, combined, exifOnly].sort());
+      rescanned.length = 0;
+
+      // Repeat through the broad filename fallback. No additional media is required.
+      database.exec(`
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
+        INSERT INTO search_filename_dict(filename_lc) SELECT 'photon-' || i FROM n
+      `);
+      expect(search().map(row => [row.postId, row.searchRank])).toEqual(expected);
+      expect(rescanned).toEqual([]);
+      // A hidden member cannot contribute either score, even when its EXIF still matches.
+      database.prepare("UPDATE images SET is_trashed=1 WHERE filename='frame-photon-two.jpg'").run();
+      expect(search().find(row => row.postId === combined)?.searchRank).toBe(198);
+      expect(rescanned).toEqual([]);
     } finally {
       spy.mockRestore();
     }
@@ -1149,12 +1155,16 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     update.run(JSON.stringify({ cameraMake: 'x\0sony' }), 'sony-a.jpg');
     update.run(JSON.stringify({ cameraMake: 'sony' }), 'frame.jpg');
     update.run(JSON.stringify({ cameraMake: 'x\0sony' }), 'other.jpg');
-    const results = searchVisiblePostMatches('sony', {
+    const search = () => searchVisiblePostMatches('sony', {
       database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL
-    });
-    expect(results.map(row => [row.postId, row.searchRank])).toEqual([
-      [combined, 224], [filenameOnly, 198], [hiddenSuffix, 26], [exifOnly, 26]
-    ]);
+    }).map(row => [row.postId, row.searchRank]);
+    const expected = [[combined, 224], [filenameOnly, 198], [hiddenSuffix, 26], [exifOnly, 26]];
+    expect(search()).toEqual(expected);
+    database.exec(`
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
+      INSERT INTO search_filename_dict(filename_lc) SELECT 'sony-' || i FROM n
+    `);
+    expect(search()).toEqual(expected);
   });
 
   it('narrows a broad leading filename term without changing phrase scores or matched member positions', async () => {
