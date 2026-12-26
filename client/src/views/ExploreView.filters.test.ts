@@ -150,6 +150,71 @@ describe('ExploreView dual-mode Work tag & structured discovery filters (Wave 1B
     vi.useRealTimers();
   });
 
+  it.each(['default', 'sort-only'])('keeps the %s random feed unsorted until a filter is selected', async mode => {
+    if (mode === 'sort-only') routerState.route.query = { sort: 'oldest' };
+    const wrapper = mountExplore();
+    try {
+      await wrapper.get('[data-test="explore-filters-toggle"]').trigger('click');
+      await flushPromises();
+      expect(fetchFeed).toHaveBeenCalledWith(1, 30, 'random', expect.any(Number));
+      expect(fetchFeedSearch).not.toHaveBeenCalled();
+      expect(routerState.replace).not.toHaveBeenCalled();
+      expect.soft(wrapper.find('[data-test^="explore-filter-sort-"]').exists()).toBe(false);
+      await wrapper.get('[data-test="explore-pinned-tag"]').trigger('click');
+      await vi.advanceTimersByTimeAsync(180);
+      expect(fetchFeedSearch).toHaveBeenCalledWith('', 1, 30, { tags: ['ip:stellar'] });
+      expect(routerState.route.query).toEqual({ tags: 'ip:stellar' });
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('applies explicit order only to filtered results and drops it when the last filter is toggled off', async () => {
+    routerState.route.query = { rating: 'R18', sort: 'oldest' };
+    const wrapper = mountExplore();
+    try {
+      await wrapper.get('[data-test="explore-filters-toggle"]').trigger('click');
+      await vi.advanceTimersByTimeAsync(180);
+      expect(fetchFeedSearch).toHaveBeenLastCalledWith('', 1, 30, { rating: 'R18', sort: 'oldest' });
+      const oldest = wrapper.get('[data-test="explore-filter-sort-oldest"]');
+      expect(oldest.classes()).toContain('explore-filters__pill--active');
+
+      await wrapper.get('[data-test="explore-filter-sort-media_count_desc"]').trigger('click');
+      await vi.advanceTimersByTimeAsync(180);
+      expect(fetchFeedSearch).toHaveBeenLastCalledWith('', 1, 30, { rating: 'R18', sort: 'media_count_desc' });
+      expect(routerState.route.query).toEqual({ rating: 'R18', sort: 'media_count_desc' });
+      await oldest.trigger('click');
+      await vi.advanceTimersByTimeAsync(180);
+      expect(fetchFeedSearch).toHaveBeenLastCalledWith('', 1, 30, { rating: 'R18', sort: 'oldest' });
+      await wrapper.get('[data-test="explore-filter-rating-R18"]').trigger('click');
+      await flushPromises();
+      expect.soft(routerState.route.query).toEqual({});
+      expect.soft(wrapper.find('[data-test^="explore-filter-sort-"]').exists()).toBe(false);
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+
+      await wrapper.get('[data-test="explore-filter-has-video"]').trigger('click');
+      await vi.advanceTimersByTimeAsync(180);
+      expect(fetchFeedSearch).toHaveBeenLastCalledWith('', 1, 30, { hasVideo: true });
+      expect(routerState.route.query).toEqual({ hasVideo: '1' });
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('preserves text relevance and ignores conflicting sort parameters without rewriting the initial URL', async () => {
+    routerState.route.query = { q: 'sample', rating: 'R18', sort: 'oldest' };
+    const wrapper = mountExplore();
+    try {
+      await wrapper.get('[data-test="explore-filters-toggle"]').trigger('click');
+      await vi.advanceTimersByTimeAsync(180);
+      expect(wrapper.find('[data-test^="explore-filter-sort-"]').exists()).toBe(false);
+      expect(fetchFeedSearch).toHaveBeenCalledWith('sample', 1, 30, { rating: 'R18' });
+      expect(routerState.replace).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it('supports pure tag/facet filtering with empty q, hides folders tab, refreshes on tag generation change, and hides preference for non-admin', async () => {
     const authStore = useAuthStore();
     authStore.$patch({

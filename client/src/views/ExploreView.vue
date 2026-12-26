@@ -488,8 +488,7 @@ import type {
   FolderSummary,
   SmartCollectionFilter,
   SmartCollectionSummary,
-  WorkDiscoveryFilters,
-  WorkDiscoverySort
+  WorkDiscoveryFilters
 } from '../types/api';
 import { buildSmartCollectionFilterFromExplore } from '../utils/smart-collections';
 import { findMatchedFolderAlias, searchFolders, rankExploreItems } from '../utils/explore';
@@ -1440,8 +1439,13 @@ function parseDiscoveryFiltersFromRoute(
   }
 
   const sort = readRouteQueryValue(query.sort);
-  if (sort === 'oldest' || sort === 'media_count_desc') {
-    next.sort = sort as WorkDiscoverySort;
+  // The default feed is random and text matches are ranked by relevance.
+  if (
+    (sort === 'oldest' || sort === 'media_count_desc') &&
+    hasActiveExploreFilters(next) &&
+    !readRouteQueryValue(query.q).trim()
+  ) {
+    next.sort = sort;
   }
 
   return next;
