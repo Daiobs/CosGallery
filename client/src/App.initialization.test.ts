@@ -243,6 +243,21 @@ describe('protected initial hydration versus business invalidation', () => {
     expect(wrapper.text()).toContain('No folders found yet');
   });
 
+  it('offers a manual retry when a new role has no status and the first read really fails', async () => {
+    vi.spyOn(galleryApi, 'fetchFeed').mockResolvedValue({ items: [], page: 1, limit: 18, total: 0, hasMore: false });
+    const { wrapper, getStatus } = await mountAfterStatusFailure(HomeView);
+    getStatus.mockClear().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(stats(0));
+    vi.mocked(fetchAuthStatus).mockResolvedValueOnce(accessStatus('public'));
+    await wrapper.get('[data-test=access-status-retry]').trigger('click');
+    await flushPromises();
+    expect(getStatus).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain('Could not load library status');
+    await wrapper.get('.home-layout .btn-primary').trigger('click');
+    await flushPromises();
+    expect(getStatus).toHaveBeenCalledTimes(2);
+    expect(wrapper.text()).toContain('No folders found yet');
+  });
+
   it('retries a failed public status on the next poll and leaves the page mounted', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const { wrapper, getStatus, getProgress } = await mountAfterStatusFailure();

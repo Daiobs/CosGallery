@@ -667,7 +667,8 @@ export const useAppStore = defineStore('app', {
         if (pending) return pending;
         if (this.stats && this.statsContext === accessContextKey()) return Promise.resolve();
       }
-      const promise = this.fetchStats({ lightweight: true, background: force });
+      // After a role reset there is nothing to display. Keep the first failure retryable.
+      const promise = this.fetchStats({ lightweight: true, background: force && this.stats !== null });
       const entry = { key: statusRequestKey(this), promise };
       initialStatusRequests.set(this, entry);
       void promise.finally(() => {
