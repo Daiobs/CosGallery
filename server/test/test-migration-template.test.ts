@@ -192,6 +192,25 @@ describe('test migration template cache guardrails and parity', () => {
     ).toBe(false);
   });
 
+  it('preserves a database created by another worker after the startup precheck', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-template-copy-'));
+    tempRoots.push(root);
+    vi.stubEnv(TEST_MIGRATION_TEMPLATE_ENV, '1');
+    const databasePath = path.join(root, 'gallery.sqlite');
+    const marker = Buffer.from('created by another worker');
+    const copy = fsSync.copyFileSync;
+    const publish = vi.spyOn(fsSync, 'copyFileSync').mockImplementation((source, target, flags) => {
+      if (target === databasePath) fsSync.writeFileSync(databasePath, marker, { flag: 'wx' });
+      copy(source, target, flags);
+    });
+    try {
+      expect.soft(() => runStartupMigrations({ databasePath })).toThrow(expect.objectContaining({ code: 'EEXIST' }));
+      expect(fsSync.readFileSync(databasePath).equals(marker)).toBe(true);
+    } finally {
+      publish.mockRestore();
+    }
+  });
+
   it('produces schema and schema_migrations identical to direct dbmate execution', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-template-parity-'));
     tempRoots.push(root);

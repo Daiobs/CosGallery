@@ -1588,6 +1588,7 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
     if (useTemplate) {
       copyTestMigrationTemplate(databasePath, {
         migrationsDirectory: effectiveMigrationsDirectory,
+        exclusive: true,
         materialize: (tempDbPath, migrationsDir) => {
           runDbmateUpInternal(tempDbPath, { migrationsDirectory: migrationsDir }, true);
           const templateDb = new DatabaseSync(tempDbPath);
