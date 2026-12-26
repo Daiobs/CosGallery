@@ -770,6 +770,8 @@ watch(homeAccessKey, async () => {
   // The new role's status may arrive before the original mount request settles.
   awaitingInitialStatus = false;
   speculativeMode = null;
+  // Both roles can have null stats, so the stats watcher alone cannot clear the old covers.
+  cachedModeCovers.value = [];
   cancelHomeWork();
   firstFeedSettled.value = false;
   initialFeedReady.value = false;

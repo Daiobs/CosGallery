@@ -175,16 +175,24 @@ describe('protected initial hydration versus business invalidation', () => {
 
   it.each([false, true])('loads the public feed while the former status is still pending (remembered mode: %s)', async remembered => {
     if (remembered) window.localStorage.setItem('cosgallery-home-feed-mode', 'recent');
+    vi.mocked(fetchFolders).mockResolvedValueOnce([{ id: 7, name: 'Earlier', avatarUrl: '/previous-cover.webp' } as FolderSummary]);
     const feed = vi.spyOn(galleryApi, 'fetchFeed').mockResolvedValue({ items: [], page: 1, limit: 18, total: 0, hasMore: false });
     const old = deferred<AppStatus>();
     const { wrapper, getStatus } = await mountAfterStatusFailure(HomeView, old.promise);
+    const previousCover = () => wrapper.find('img[src="/previous-cover.webp"]').exists();
+    expect(previousCover()).toBe(true);
     expect(feed).toHaveBeenCalledTimes(remembered ? 1 : 0);
     feed.mockClear();
-    getStatus.mockResolvedValueOnce(stats(0));
+    const current = deferred<AppStatus>();
+    getStatus.mockReturnValueOnce(current.promise);
     vi.mocked(fetchAuthStatus).mockResolvedValueOnce(accessStatus('public'));
     await wrapper.get('[data-test=access-status-retry]').trigger('click');
     await flushPromises();
     expect(getStatus).toHaveBeenCalledTimes(2);
+    expect(useAppStore().stats).toBeNull();
+    expect(previousCover()).toBe(false);
+    current.resolve(stats(0));
+    await flushPromises();
     expect(useAppStore().stats?.folders).toBe(0);
     const beforeOldResponse = {
       skeleton: wrapper.findComponent(SkeletonCard).exists(), ready: wrapper.text().includes('No folders found yet'),
