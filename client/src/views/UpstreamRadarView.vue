@@ -302,6 +302,9 @@
           >
             {{ formatPeerSkipEntriesSummary(lastPeerSkipEntries) }}
           </div>
+          <p v-if="pendingPeerDuplicateRetry?.kind === 'whole_creator'" class="m-0">
+            将重新核对 {{ pendingPeerDuplicateRetry.creatorName }} 在 {{ pendingPeerDuplicateRetry.source }} 的整个订阅，新增待补项也可能加入批次。
+          </p>
         </div>
         <div class="flex shrink-0 items-center gap-2">
           <button
@@ -322,7 +325,7 @@
             data-test="force-peer-duplicate-btn"
             @click="retryPendingPeerDuplicateOverride"
           >
-            仍强制加入批次
+            {{ pendingPeerDuplicateRetry.kind === 'whole_creator' ? '仍强制加入整个订阅' : '仅强制加入跳过项' }}
           </button>
         </div>
       </div>
@@ -623,6 +626,7 @@ import {
   isEntryUnpackOccupied,
   isOwnedItem,
   isStagingBatchAppendable,
+  isUpstreamMissingPlaceholder,
   parseTimestampMs,
   unpackStatusText,
   type RadarCartItem
@@ -1795,35 +1799,36 @@ function formatPeerSkipEntriesSummary(entries: readonly SkippedPeerInFlightEntry
     .join('；') + (entries.length > 5 ? ` 等共 ${entries.length} 条` : '');
 }
 
-function extractPeerSkipEntriesFromError(cause: unknown): SkippedPeerInFlightEntry[] {
-  const payload =
-    cause instanceof RequestError
-      ? cause.payload
-      : cause && typeof cause === 'object' && 'payload' in cause
-        ? (cause as { payload?: unknown }).payload
-        : null;
-  if (payload && typeof payload === 'object' && Array.isArray((payload as { skippedPeerInFlightEntries?: unknown }).skippedPeerInFlightEntries)) {
-    return (payload as { skippedPeerInFlightEntries: SkippedPeerInFlightEntry[] }).skippedPeerInFlightEntries;
-  }
-  return [];
+function readPeerConflict(cause: unknown) {
+  if (!(cause instanceof RequestError) || cause.status !== 409) return null;
+  const payload = cause.payload as {
+    code?: string;
+    skippedPeerInFlightCount?: number;
+    skippedPeerInFlightEntries?: SkippedPeerInFlightEntry[];
+  } | null;
+  if (payload?.code !== 'PEER_SOURCE_ALREADY_IN_FLIGHT') return null;
+  return {
+    count: payload.skippedPeerInFlightCount,
+    entries: Array.isArray(payload.skippedPeerInFlightEntries) ? payload.skippedPeerInFlightEntries : []
+  };
 }
 
-function isPeerDuplicateError(cause: unknown): boolean {
-  if (cause instanceof RequestError) {
-    const payloadCode =
-      cause.payload && typeof cause.payload === 'object' ? (cause.payload as { code?: unknown }).code : undefined;
-    if (payloadCode === 'PEER_SOURCE_ALREADY_IN_FLIGHT') return true;
-  }
-  if (cause && typeof cause === 'object') {
-    const payload = 'payload' in cause ? (cause as { payload?: unknown }).payload : undefined;
-    if (payload && typeof payload === 'object' && (payload as { code?: unknown }).code === 'PEER_SOURCE_ALREADY_IN_FLIGHT') {
-      return true;
-    }
-    if ('code' in cause && (cause as { code?: unknown }).code === 'PEER_SOURCE_ALREADY_IN_FLIGHT') {
-      return true;
-    }
-  }
-  return false;
+const isPositiveId = (value: number) => Number.isSafeInteger(value) && value > 0;
+const isSourceId = (value: string) => typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,59}$/i.test(value);
+
+function matchesPeerTarget(
+  item: SkippedPeerInFlightEntry,
+  target: Pick<RadarCartItem, 'creatorId' | 'source' | 'subscriptionId'> | undefined
+) {
+  return target !== undefined && isPositiveId(item?.entryId) &&
+    isPositiveId(item.creatorId) && item.creatorId === target.creatorId &&
+    isSourceId(item.source) && item.source === target.source &&
+    Array.isArray(item.peerMatches) && item.peerMatches.length > 0 &&
+    item.peerMatches.every(peer =>
+      isSourceId(peer?.source) && peer.source.toLowerCase() !== item.source.toLowerCase() &&
+      isPositiveId(peer.entryId) && peer.entryId !== item.entryId &&
+      isPositiveId(peer.subscriptionId) && peer.subscriptionId !== target.subscriptionId
+    );
 }
 
 function beginEnqueue() {
@@ -1896,10 +1901,22 @@ async function enqueueSelectedToStaging(
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '加入转存批次失败';
-    if (!options.allowPeerDuplicate && isPeerDuplicateError(cause)) {
-      recordPeerSkip(extractPeerSkipEntriesFromError(cause), {
+    const conflict = !options.allowPeerDuplicate && readPeerConflict(cause);
+    if (conflict) {
+      // Other requested entries may have been occupied or ineligible. Only retry
+      // the skipped side of each reported pair, never its peer or the full cart.
+      const requested = new Set(entryIds);
+      const skipped = conflict.entries.filter(item =>
+        requested.has(item?.entryId) && matchesPeerTarget(item, cartSelection.value.get(item.entryId))
+      );
+      if (!skipped.length) {
+        error.value += ' 无法核对跨站跳过明细，请重新读取后再提交。';
+        return;
+      }
+      const skippedIds = new Set(skipped.map(item => item.entryId));
+      recordPeerSkip(skipped, {
         kind: 'entries',
-        entryIds: [...entryIds],
+        entryIds: entryIds.filter(id => skippedIds.has(id)),
         explicitSource,
         batchId: effectiveBatchId || undefined
       });
@@ -1944,6 +1961,10 @@ async function enqueueWholeCreatorToStaging(
   if (!resolvedTarget) return;
   const { creatorId: targetCreatorId, source: targetSource, creatorName: targetCreatorName, subscriptionId: targetSubscriptionId } =
     resolvedTarget;
+  // The subscription endpoint skips placeholders even when the user explicitly checked one.
+  const placeholderIds = reconciliation.value?.subscriptionId === targetSubscriptionId
+    ? reconciliation.value.buckets.netMissing.filter(isUpstreamMissingPlaceholder).map(entry => entry.entryId)
+    : [];
   const effectiveBatchId = options.batchId !== undefined ? options.batchId : targetStagingBatchId.value;
   const recordPeerSkip = beginEnqueue();
   try {
@@ -1957,6 +1978,7 @@ async function enqueueWholeCreatorToStaging(
     const skippedAmbiguous = res.skippedAmbiguousTargets ?? [];
     const skippedPeers = res.skippedPeerInFlightEntries ?? [];
     const retainedIds = new Set<number>([
+      ...placeholderIds,
       ...skippedAmbiguous.map((item) => item.entryId),
       ...skippedPeers.map((item) => item.entryId)
     ]);
@@ -1999,8 +2021,16 @@ async function enqueueWholeCreatorToStaging(
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '整位博主加入转存批次失败';
-    if (!options.allowPeerDuplicate && isPeerDuplicateError(cause)) {
-      recordPeerSkip(extractPeerSkipEntriesFromError(cause), {
+    const conflict = !options.allowPeerDuplicate && readPeerConflict(cause);
+    if (conflict) {
+      // A subscription retry cannot be narrowed to the trustworthy subset of a partial receipt.
+      const { entries, count } = conflict;
+      if (!entries.length || count !== entries.length || !entries.every(item => matchesPeerTarget(item, resolvedTarget)) ||
+          new Set(entries.map(item => item.entryId)).size !== entries.length) {
+        error.value += ' 无法核对跨站跳过明细，请重新读取后再提交。';
+        return;
+      }
+      recordPeerSkip(entries, {
         kind: 'whole_creator',
         creatorId: targetCreatorId,
         source: targetSource,

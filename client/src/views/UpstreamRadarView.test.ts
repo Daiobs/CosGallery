@@ -1810,10 +1810,139 @@ describe('UpstreamRadarView', () => {
   const peerSkipResult = {
     skippedPeerInFlightCount: 1,
     skippedPeerInFlightEntries: [{
-      entryId: 2, source: 'ecytt', sourceOrder: 2, cleanTitle: '新增A', creatorName: 'SynthAlpha',
-      peerMatches: [{ source: 'synth-beta', stagingBatchId: 'in-flight' }]
+      entryId: 2, source: 'ecytt', sourceOrder: 2, cleanTitle: '新增A', creatorId: 11, creatorName: 'SynthAlpha',
+      peerMatches: [{ source: 'synth-beta', entryId: 90, subscriptionId: 9, stagingStatus: 'pending', stagingBatchId: 'in-flight' }]
     }]
   };
+  const skipped = peerSkipResult.skippedPeerInFlightEntries[0]!;
+  const peer = skipped.peerMatches[0]!;
+
+  it.each(['detail', 'cart', 'cart-mixed', 'subscription'])('limits a 409 retry to the displayed %s scope', async mode => {
+    const submit = apiMocks.createOrAppendUpstreamStagingBatch;
+    const { batch } = await submit.getMockImplementation()!();
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [batch] });
+    const details = mode === 'cart-mixed'
+      ? [skipped, { ...skipped, entryId: 3, peerMatches: [{ ...peer, entryId: undefined }] }]
+      : [skipped];
+    submit.mockRejectedValueOnce(new RequestError('跨站防重', 409, {
+      code: 'PEER_SOURCE_ALREADY_IN_FLIGHT', skippedPeerInFlightEntries: details, skippedPeerInFlightCount: details.length
+    }));
+    const rec = await apiMocks.fetchCreatorReconciliation.getMockImplementation()!();
+    const first = rec.buckets.netMissing[0];
+    const entries = [first, { ...first, entryId: 3, sourceOrder: 3, cleanTitle: '新增B' }];
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue({ ...rec, buckets: { ...rec.buckets, netMissing: entries } });
+    const feed = mode === 'cart' || mode === 'cart-mixed';
+    if (feed) {
+      localStorage.removeItem('cosgallery:radar-view-mode');
+      apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({ creators: [{ ...rec, entries }], totalCreators: 1, totalEntries: 2 });
+    }
+    const { wrapper } = await mountRadar();
+    try {
+      const get = (id: string) => wrapper.get(`[data-test="${id}"]`);
+      const whole = mode === 'subscription';
+      if (!whole) {
+        for (const id of [2, 3]) await get(`${feed ? 'feed-entry' : 'staging'}-check-${id}`).setValue(true);
+      }
+      await get(feed ? 'cart-target-batch-select' : 'target-staging-batch-select').setValue(batch.id);
+      await get(feed ? 'cart-submit-btn' : whole ? 'enqueue-creator-staging-btn' : 'enqueue-selected-staging-btn').trigger('click');
+      await flushPromises();
+      const target = { batchId: batch.id, source: 'ecytt' };
+      expect(submit).toHaveBeenNthCalledWith(1, { ...target, ...(whole ? { subscriptionIds: [1] } : { entryIds: [2, 3] }) });
+      expect(get('peer-skip-error-details').text()).toContain('in-flight');
+      if (whole) expect(get('radar-error').text()).toMatch(/ecytt.*整个订阅.*新增.*也可能加入/);
+      await get('force-peer-duplicate-btn').trigger('click');
+      await flushPromises();
+      // Entry 3 may have become available again. Only entry 2 was skipped by the peer guard.
+      expect(submit).toHaveBeenNthCalledWith(2, {
+        ...target, ...(whole ? { subscriptionIds: [1] } : { entryIds: [2] }), allowPeerDuplicate: true
+      });
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it.each([
+    ['absent', null],
+    ['foreign', { entryId: 90 }],
+    ['wrong-source', { source: 'costuan' }],
+    ['wrong-creator', { creatorId: 12 }],
+    ['string-id', { entryId: '2' }],
+    ['missing peer', { peerMatches: [] }],
+    ['missing peer ID', { peerMatches: [{ ...peer, entryId: undefined }] }],
+    ['same entry', { peerMatches: [{ ...peer, entryId: 2 }] }],
+    ['unsafe ID', { peerMatches: [{ ...peer, entryId: Number.MAX_SAFE_INTEGER + 1 }] }],
+    ['same subscription', { peerMatches: [{ ...peer, subscriptionId: 1 }] }],
+    ['same source', { peerMatches: [{ ...peer, source: 'ECYTT' }] }],
+    ['malformed source', { peerMatches: [{ ...peer, source: 'other source' }] }]
+  ] as const)('does not authorize a 409 retry with %s skip details', async (_, invalid) => {
+    const submit = apiMocks.createOrAppendUpstreamStagingBatch;
+    submit.mockRejectedValueOnce(new RequestError('跨站防重', 409, {
+      code: 'PEER_SOURCE_ALREADY_IN_FLIGHT',
+      ...(invalid ? { skippedPeerInFlightEntries: [{ ...peerSkipResult.skippedPeerInFlightEntries[0], ...invalid }] } : {})
+    }));
+    const { wrapper } = await mountRadar();
+    try {
+      await wrapper.get('[data-test="staging-check-2"]').setValue(true);
+      await wrapper.get('[data-test="enqueue-selected-staging-btn"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.get('[data-test="radar-error"]').text()).toContain('跨站防重');
+      expect(wrapper.find('[data-test="force-peer-duplicate-btn"]').exists()).toBe(false);
+      expect((wrapper.get('[data-test="staging-check-2"]').element as HTMLInputElement).checked).toBe(true);
+      expect(submit).toHaveBeenCalledTimes(1);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it.each([
+    ['missing', undefined, 1],
+    ['different creator', [{ ...skipped, creatorId: 12 }], 1],
+    ['different source', [{ ...skipped, source: 'costuan' }], 1],
+    ['inconsistent count', [skipped], 2],
+    ['duplicate', [skipped, skipped], 2],
+    ['mixed', [skipped, { ...skipped, entryId: 3, peerMatches: [{ ...peer, entryId: 0 }] }], 2]
+  ] as const)('requires a reread for %s subscription-level 409 details', async (_, entries, count) => {
+    const submit = apiMocks.createOrAppendUpstreamStagingBatch;
+    submit.mockRejectedValueOnce(new RequestError('跨站防重', 409, {
+      code: 'PEER_SOURCE_ALREADY_IN_FLIGHT', skippedPeerInFlightEntries: entries, skippedPeerInFlightCount: count
+    }));
+    const { wrapper } = await mountRadar();
+    try {
+      await wrapper.get('[data-test="enqueue-creator-staging-btn"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-test="force-peer-duplicate-btn"]').exists()).toBe(false);
+      expect(wrapper.get('[data-test="radar-error"]').text()).toContain('重新读取');
+      expect(submit).toHaveBeenCalledTimes(1);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('retains a manually selected numbered placeholder when the whole subscription submits only ordinary entries', async () => {
+    const rec = await apiMocks.fetchCreatorReconciliation.getMockImplementation()!();
+    const normal = rec.buckets.netMissing[0];
+    const placeholder = { ...normal, entryId: 3, sourceOrder: 3, cleanTitle: '暂缺', isUpstreamPlaceholder: true };
+    const entries = [normal, placeholder];
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue({ ...rec, buckets: { ...rec.buckets, netMissing: entries } });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({ creators: [{ ...rec, entries }], totalCreators: 1, totalEntries: 2 });
+    const { wrapper } = await mountRadar();
+    try {
+      const get = (id: string) => wrapper.get(`[data-test="${id}"]`);
+      await get('staging-check-3').setValue(true);
+      await get('select-all-staging-entries-btn').trigger('click');
+      await get('enqueue-creator-staging-btn').trigger('click');
+      await flushPromises();
+      const submit = apiMocks.createOrAppendUpstreamStagingBatch;
+      expect(submit).toHaveBeenCalledWith({ source: 'ecytt', subscriptionIds: [1] });
+      expect((get('staging-check-2').element as HTMLInputElement).checked).toBe(false);
+      expect((get('staging-check-3').element as HTMLInputElement).checked).toBe(true);
+      await get('enqueue-selected-staging-btn').trigger('click');
+      await flushPromises();
+      expect(submit).toHaveBeenNthCalledWith(2, { source: 'ecytt', entryIds: [3] });
+    } finally {
+      wrapper.unmount();
+    }
+  });
 
   it.each(['409', '409-return', '201'])('keeps only the receipt after a subscription switch during a delayed %s', async scenario => {
     const first = (await apiMocks.fetchUpstreamSources.getMockImplementation()!()).sources[0];
