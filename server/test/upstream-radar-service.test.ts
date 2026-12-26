@@ -2587,6 +2587,49 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
     return { service, subscriptionId: sub! };
   }
 
+  it('keeps the upstream volume label separate from a reused local title and preserves subscription order', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { service, subscriptionId } = seedPendingRadar(db);
+      db.exec(`UPDATE upstream_catalog_entries SET clean_title='Existing', raw_title='Existing', source_order_label='VOL.01';
+               INSERT INTO folders(id,slug,name,folder_path,role) VALUES(1,'synth','Synth','Synth','normal');
+               INSERT INTO posts(id,folder_id,source_path,sort_timestamp) VALUES(1,1,'Synth/Existing',1);
+               INSERT INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,
+                 mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
+                 VALUES(1,1,'1.jpg','.jpg','Synth/Existing/1.jpg','/fixture/Synth/Existing/1.jpg',10,10,10,
+                   'image/jpeg','fp',1,'now',1,'t','p');
+               INSERT INTO post_items(post_id,image_id,position) VALUES(1,1,1);
+               UPDATE archive_catalog_local_creator_folders SET gallery_folder_id=1;
+               UPDATE archive_catalog_local_works SET post_id=1;
+               INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,seed_source,seed_source_creator_id)
+                 VALUES(2,'Other','other','fixture','two');
+               INSERT INTO upstream_sources(source,adapter_kind,display_name,enabled,mirror_domains_json,active_domain,
+                 category_slugs_json,excluded_category_ids_json,created_at,updated_at)
+                 VALUES('costuan','wordpress-zibll','Site B',1,'["other.example"]','other.example','[]','[]','now','now');
+               INSERT INTO upstream_subscriptions(id,source,creator_id,source_collection_id,wp_post_id,
+                 collection_title,is_active,created_at,updated_at)
+                 VALUES(22,'ecytt',2,'post:9102',9102,'Other',1,'now','now'),
+                       (33,'costuan',1,'post:9103',9103,'Synth',1,'now','now');
+               INSERT INTO upstream_catalog_entries(subscription_id,source,entry_key,source_order,source_order_label,
+                 raw_title,clean_title,content_hash)
+                 VALUES(33,'costuan','ord:2',2,'VOL.02','Existing','Existing','two')`);
+      const ids = [subscriptionId, 22, 33];
+      const results = service.getSubscriptionsReconciliationBatch(ids);
+      expect([...results.keys()]).toEqual(ids);
+      expect(results.get(subscriptionId)?.buckets.likelyOwnedUnaccepted[0]).toMatchObject({
+        subKind: 'local_exact_match',
+        canOneClickConfirm: true
+      });
+      expect(results.get(33)?.counts.likelyOwnedConfirmable).toBe(0);
+      expect(results.get(33)?.buckets.likelyOwnedUnaccepted.some((e) => e.subKind === 'local_exact_match')).toBe(false);
+      const overview = service.getOverview();
+      expect(overview.map((row) => row.subscriptionId)).toEqual([subscriptionId, 33, 22]);
+      for (const row of overview) expect(row.counts).toEqual(results.get(row.subscriptionId)?.counts);
+    } finally {
+      db.close();
+    }
+  });
+
   it('keeps pending entries for an owned subscription even when the only Work is in trash', () => {
     const db = new DatabaseSync(':memory:');
     try {
@@ -2686,6 +2729,209 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       expect(service.getPendingFeed().totalEntries).toBe(0);
       expect(service.getSummary().rosterOnlyNetMissing).toBe(3);
       expect(service.getSummary(0).rosterOnlyNetMissing).toBe(3);
+    } finally {
+      db.close();
+    }
+  });
+
+  // Force the elapsed-time checkpoints without a slow fixture or wall-clock assertions.
+  function forceReadSlices() {
+    let tick = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => (tick += 20));
+  }
+
+  it('shares cold reads across callers and replaces an in-flight generation on a manual reread', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { service } = seedPendingRadar(db);
+      const other = new UpstreamRadarService(db);
+      const load = vi.spyOn(service as unknown as { loadRadarInputs(): unknown }, 'loadRadarInputs');
+      forceReadSlices();
+      const first = service.prepareRadarRead();
+      const joined = other.prepareRadarRead();
+      const filtered = other.prepareRadarRead({ source: 'ecytt' });
+      const refreshed = service.prepareRadarRead({ source: 'ecytt', refresh: true });
+      await UpstreamRadarService.waitForIdle();
+      expect(await Promise.all([first, joined, filtered, refreshed])).toEqual([true, true, true, true]);
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(service.getOverview()[0]?.counts.netMissing).toBe(1);
+      expect(service.getPendingFeed({ source: 'ecytt' }).totalEntries).toBe(1);
+      expect(service.getSummary().totalNetMissing).toBe(1);
+      expect(load).toHaveBeenCalledTimes(2);
+      await expect(service.prepareRadarRead({ source: 'unknown', refresh: true })).rejects.toMatchObject({ status: 404, code: 'UNSUPPORTED_SOURCE' });
+      expect(await service.prepareRadarRead()).toBe(true);
+      expect(load).toHaveBeenCalledTimes(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('holds no cursor when yielding and discards partial reads after another connection commits', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-radar-slices-'));
+    tempRoots.push(root);
+    const file = path.join(root, 'isolated.sqlite');
+    const db = new DatabaseSync(file);
+    const writer = new DatabaseSync(file);
+    try {
+      const { service } = seedPendingRadar(db);
+      forceReadSlices();
+      const first = service.prepareRadarRead();
+      writer.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE; UPDATE upstream_catalog_entries SET is_active=0; COMMIT');
+      expect(await first).toBe(true);
+      expect(service.getPendingFeed().totalEntries).toBe(0);
+      expect(service.getOverview()[0]?.counts.totalActiveEntries).toBe(0);
+      expect(service.getSummary().totalNetMissing).toBe(0);
+      const next = service.prepareRadarRead({ refresh: true });
+      db.exec('BEGIN; UPDATE upstream_catalog_entries SET is_active=1');
+      expect(await service.prepareRadarRead()).toBe(false);
+      db.exec('ROLLBACK');
+      expect(await next).toBe(true);
+      expect(service.getPendingFeed().totalEntries).toBe(0);
+      db.exec('UPDATE upstream_catalog_entries SET is_active=1');
+      expect(await service.prepareRadarRead()).toBe(true);
+      expect(service.getPendingFeed().totalEntries).toBe(1);
+    } finally {
+      writer.close();
+      db.close();
+    }
+  });
+
+  it('never caches read failures or resumes against a closed connection', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { service } = seedPendingRadar(db);
+      forceReadSlices();
+      vi.spyOn(service as unknown as { buildOverviewPayload(): unknown }, 'buildOverviewPayload')
+        .mockImplementationOnce(() => { throw new Error('synthetic read failure'); });
+      await expect(service.prepareRadarRead()).rejects.toThrow('synthetic read failure');
+      expect(await service.prepareRadarRead()).toBe(true);
+      const interrupted = service.prepareRadarRead({ refresh: true });
+      db.close();
+      await expect(interrupted).rejects.toMatchObject({ status: 503, code: 'DATABASE_UNAVAILABLE' });
+    } finally {
+      if (db.isOpen) db.close();
+    }
+  });
+
+  it('waits for a replacement cold read if a write lands after draining has begun', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { service } = seedPendingRadar(db);
+      forceReadSlices();
+      const built = vi.spyOn(service as unknown as { buildOverviewPayload(): unknown }, 'buildOverviewPayload');
+      const first = service.prepareRadarRead();
+      const idle = UpstreamRadarService.waitForIdle();
+      db.exec('UPDATE upstream_catalog_entries SET is_active=0');
+      await idle;
+      const completedAtIdle = built.mock.calls.length;
+      await first;
+      expect(completedAtIdle).toBe(1);
+      expect(service.getPendingFeed().totalEntries).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('does not rebuild a cold feed just to serve a younger, still valid summary', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { service } = seedPendingRadar(db);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+      service.getPendingFeed();
+      clock.mockReturnValue(51_000);
+      expect(service.getSummary().totalNetMissing).toBe(1);
+      const build = vi.spyOn(service as unknown as { buildOverviewPayload(): unknown }, 'buildOverviewPayload');
+      clock.mockReturnValue(62_000);
+      await service.prepareRadarRead({ view: 'summary' });
+      expect(service.getSummary().totalNetMissing).toBe(1);
+      expect(build).not.toHaveBeenCalled();
+      await service.prepareRadarRead();
+      expect(build).toHaveBeenCalledTimes(1);
+      db.exec('UPDATE upstream_catalog_entries SET is_active=0');
+      await service.prepareRadarRead({ view: 'summary' });
+      expect(service.getSummary().totalNetMissing).toBe(0);
+      expect(build).toHaveBeenCalledTimes(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  function seedTwoSites(db: DatabaseSync) {
+    const { service } = seedPendingRadar(db);
+    db.exec(`INSERT INTO upstream_sources(source,adapter_kind,display_name,enabled,mirror_domains_json,active_domain,
+                 category_slugs_json,excluded_category_ids_json,created_at,updated_at)
+                 VALUES('costuan','wordpress-zibll','Site B',1,'["other.example"]','other.example','[]','[]','now','now');
+               INSERT INTO upstream_subscriptions(id,source,creator_id,source_collection_id,wp_post_id,
+                 collection_title,is_active,created_at,updated_at)
+                 VALUES(33,'costuan',1,'post:9103',9103,'Synth',1,'now','now');
+               INSERT INTO upstream_catalog_entries(subscription_id,source,entry_key,source_order,
+                 raw_title,clean_title,content_hash)
+                 VALUES(33,'costuan','ord:2',2,'New set','New set','two')`);
+    return service;
+  }
+
+  it('waits for other scopes without exhausting the invalidation budget', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const service = seedTwoSites(db);
+      forceReadSlices();
+      const readers = await Promise.all([
+        service.prepareRadarRead({ source: 'ecytt' }),
+        service.prepareRadarRead({ source: 'costuan' }),
+        service.prepareRadarRead({ view: 'summary' })
+      ]);
+      expect(readers).toEqual([true, true, true]);
+      const sync = vi.spyOn(service as unknown as { reconcileSubscriptionsBatch(): unknown }, 'reconcileSubscriptionsBatch');
+      expect(service.getOverview()).toHaveLength(2);
+      expect(service.getSummary().totalNetMissing).toBeGreaterThan(0);
+      expect(sync).not.toHaveBeenCalled();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('also prepares the pending projection of a warm scoped overview without blocking the next request', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const service = seedTwoSites(db);
+      const source = 'ecytt';
+      const reference = service.getPendingFeed({ source }, 0);
+      expect(reference.totalEntries).toBe(1);
+      forceReadSlices();
+      await service.prepareRadarRead({ source, view: 'overview' });
+      const sync = vi.spyOn(service as unknown as { reconcileSubscriptionsBatch(): unknown }, 'reconcileSubscriptionsBatch');
+      const read = service.prepareRadarRead({ source });
+      await expect(read).resolves.toBe(true);
+      expect(service.getPendingFeed({ source })).toEqual(reference);
+      expect(sync).not.toHaveBeenCalled();
+      invalidateUpstreamRadarCache();
+      await service.prepareRadarRead({ source, view: 'overview' });
+      const interrupted = service.prepareRadarRead({ source });
+      db.exec("UPDATE upstream_catalog_entries SET is_active=0 WHERE source='ecytt'");
+      expect(await interrupted).toBe(true);
+      expect(service.getPendingFeed({ source }).totalEntries).toBe(0);
+      expect(sync).not.toHaveBeenCalled();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('prepares a scoped cold projection without widening it or warming the other source', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const service = seedTwoSites(db);
+      const expected = service.getPendingFeed({ source: 'ecytt' }, 0);
+      const build = vi.spyOn(service as unknown as { loadRadarInputs(source?: string): unknown }, 'loadRadarInputs');
+      expect(await service.prepareRadarRead({ source: 'ecytt' })).toBe(true);
+      expect(service.getPendingFeed({ source: 'ecytt' })).toEqual(expected);
+      expect(service.getOverview('ecytt')).toHaveLength(1);
+      expect(build.mock.calls).toEqual([['ecytt']]);
+      expect(await service.prepareRadarRead({ view: 'overview', source: 'costuan' })).toBe(true);
+      expect(service.getOverview('costuan')).toHaveLength(1);
+      expect(build.mock.calls).toEqual([['ecytt'], ['costuan']]);
+      expect(await service.prepareRadarRead({ source: 'costuan', refresh: true })).toBe(true);
+      expect(service.getOverview()).toHaveLength(2);
+      expect(build).toHaveBeenCalledTimes(3);
     } finally {
       db.close();
     }

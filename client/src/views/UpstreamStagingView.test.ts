@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { useAuthStore } from '../stores/auth';
 import { pinia } from '../stores/pinia';
-import { resetAdmissionPipelineStateForTest, sharedAdmissionPipelineState } from '../utils/admission-pipeline-events';
+import { notifyAdmissionPipelineUpdated, resetAdmissionPipelineStateForTest, sharedAdmissionPipelineState } from '../utils/admission-pipeline-events';
 import UpstreamStagingView from './UpstreamStagingView.vue';
 
 const apiMocks = vi.hoisted(() => ({
@@ -29,6 +29,7 @@ const apiMocks = vi.hoisted(() => ({
   executeUpstreamUnpackItem: vi.fn(),
   executeUpstreamUnpackBatch: vi.fn(),
   fetchUpstreamUnpackJobs: vi.fn(),
+  fetchUpstreamCleanupFailures: vi.fn(),
   retryUpstreamUnpackCleanup: vi.fn(),
   dismissStaleUpstreamUnpackJob: vi.fn(),
   acknowledgeUpstreamCleanupFailure: vi.fn()
@@ -57,7 +58,7 @@ function scanBatch(size: number) {
   };
 }
 
-async function mountStagingView(keepAlive = false) {
+async function mountStagingView(keepAlive = false, attachTo?: HTMLElement) {
   const StubView = defineComponent({ template: '<div data-test="other-view">Other</div>' });
   const ShellView = defineComponent({
     components: { RouterView },
@@ -86,6 +87,7 @@ async function mountStagingView(keepAlive = false) {
   await router.push('/creator-admission/staging');
   await router.isReady();
   const wrapper = mount(RouterView, {
+    attachTo,
     global: { plugins: [router] }
   });
   await flushPromises();
@@ -363,6 +365,47 @@ describe('UpstreamStagingView', () => {
     apiMocks.removeUpstreamUnpackPassword.mockResolvedValue({ ok: true });
   });
 
+  it.each([false, true])('does not consume a new batch with an older staging read (early return: %s)', async early => {
+    let finish!: (response: unknown) => void;
+    apiMocks.fetchUpstreamStagingBatches.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const { wrapper, router } = await mountStagingView(true);
+    onTestFinished(() => wrapper.unmount());
+    await router.push('/creator-admission/radar');
+    notifyAdmissionPipelineUpdated({ sourceTab: 'radar' });
+    notifyAdmissionPipelineUpdated({ sourceTab: 'radar' });
+    if (early) await router.push('/creator-admission/staging');
+    await flushPromises();
+    expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(1);
+    finish({ batches: [] });
+    await flushPromises();
+    if (!early) {
+      expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(1);
+      await router.push('/creator-admission/staging');
+      await flushPromises();
+    }
+    expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(2);
+    expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledTimes(2);
+    expect(wrapper.find('[data-test="staging-batch-row-2026-12-10-b01"]').exists()).toBe(true);
+    expect(apiMocks.scanUpstreamUnpackInbox).not.toHaveBeenCalled();
+  });
+
+  it('does not re-fetch for its own notifications or loop after a failed staging refresh', async () => {
+    const { wrapper } = await mountStagingView();
+    onTestFinished(() => wrapper.unmount());
+    notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
+    await flushPromises();
+    expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledTimes(1);
+    apiMocks.fetchUpstreamUnpackJobs.mockRejectedValueOnce(new Error('状态读取失败'));
+    notifyAdmissionPipelineUpdated({ sourceTab: 'local' });
+    await flushPromises();
+    expect(wrapper.find('[data-test="staging-refresh-warning"]').exists()).toBe(true);
+    expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledTimes(2);
+    await wrapper.get('[data-test="staging-refresh-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledTimes(3);
+    expect(wrapper.find('[data-test="staging-refresh-warning"]').exists()).toBe(false);
+  });
+
   it('retires old inbox actions and validation when a saved root changes during refresh', async () => {
     const { wrapper } = await mountStagingView();
     const get = (id: string) => wrapper.get('[data-test="' + id + '"]');
@@ -527,6 +570,146 @@ describe('UpstreamStagingView', () => {
     }
   });
 
+  it('keeps the first cleanup receipt when the inbox settings are still loading', async () => {
+    let finish!: (value: { batches: [] }) => void;
+    apiMocks.fetchUpstreamStagingBatches.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const { wrapper } = await mountStagingView();
+    onTestFinished(() => wrapper.unmount());
+    const scan = wrapper.get('[data-test="unpack-scan-btn"]');
+    await scan.trigger('click');
+    await flushPromises();
+    finish({ batches: [] });
+    await flushPromises();
+    expect(wrapper.find('[data-test="alert-retry-cleanup-job-501"]').exists()).toBe(true);
+    expect(apiMocks.scanUpstreamUnpackInbox).not.toHaveBeenCalled();
+    expect(scan.attributes('disabled')).toBeUndefined();
+  });
+
+  it('does not discard a valid history read when a newer manual scan cannot fetch jobs', async () => {
+    const { wrapper } = await mountStagingView();
+    onTestFinished(() => wrapper.unmount());
+    let finish!: (value: unknown) => void;
+    apiMocks.fetchUpstreamStagingBatches.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    apiMocks.fetchUpstreamUnpackJobs
+      .mockResolvedValueOnce({ jobs: [{
+        id: 99, status: 'ingested', cleanupStatus: 'failed', sourceArchiveName: 'test.7z',
+        sourceArchivePath: 'R:/originals/test.7z', creatorId: 1, source: 'ecytt'
+      }] })
+      .mockRejectedValueOnce(new Error('read failed'));
+    await wrapper.get('[data-test="staging-refresh-btn"]').trigger('click');
+    await wrapper.get('[data-test="unpack-scan-btn"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="staging-refresh-warning"]').text()).toContain('解包记录');
+    expect(wrapper.find('[data-test="alert-retry-cleanup-job-501"]').exists()).toBe(true);
+    finish({ batches: [{
+      id: 'b', status: 'staged', creators: [], counts: { total: 1, staged: 1, downloaded: 0 }
+    }] });
+    await flushPromises();
+    expect(wrapper.find('[data-test="alert-retry-cleanup-job-99"]').exists()).toBe(true);
+    expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(1);
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+  });
+
+  it.each(['recycled', 'already_absent'])('names the remaining working directory after the archive is %s', async sourceArchive => {
+    const job = {
+      id: 39, status: 'ingested', cleanupStatus: 'failed', creatorId: 1, source: 'ecytt',
+      sourceArchiveName: 'test.7z', sourceArchivePath: 'R:/originals/test.7z',
+      cleanupTargets: { sourceArchive, processingDir: 'failed' }
+    };
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({ jobs: [job], cleanupFailures: { jobs: [job], total: 1, hasMore: false } });
+    apiMocks.retryUpstreamUnpackCleanup.mockResolvedValueOnce({ job });
+    const { wrapper } = await mountStagingView();
+    onTestFinished(() => wrapper.unmount());
+    const banner = wrapper.get('[data-test="failed-cleanup-alert-banner"]');
+    expect(banner.text()).not.toContain('原压缩包回收失败');
+    expect(banner.text()).toContain('工作目录');
+    expect(wrapper.get('[data-test="retry-cleanup-job-39"]').text()).toContain('工作目录');
+    expect(wrapper.get('[data-test="unpack-job-row-39"]').text()).toContain('工作目录清理失败');
+    await wrapper.get('[data-test="alert-retry-cleanup-job-39"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.retryUpstreamUnpackCleanup).toHaveBeenCalledWith(39);
+    expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('工作目录清理仍失败');
+    expect(apiMocks.acknowledgeUpstreamCleanupFailure).not.toHaveBeenCalled();
+  });
+
+  it('pages older failed cleanups independently, retains the page on error, and drops stale responses', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [] });
+    const jobs = Array.from({ length: 200 }, (_, i) => ({
+      id: 500 - i, status: 'ingested', cleanupStatus: 'recycled', sourceArchivePath: `R:/old/${i}.7z`
+    }));
+    const failed = (id: number) => ({
+      id, status: 'ingested', cleanupStatus: 'failed', sourceArchiveName: `failed-${id}.7z`, creatorId: 1
+    });
+    const first = { jobs: Array.from({ length: 20 }, (_, i) => failed(21 - i)), total: 21, hasMore: true };
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({ jobs, cleanupFailures: first });
+    const { wrapper } = await mountStagingView();
+    const find = (name: string) => wrapper.find(`[data-test="${name}"]`);
+    try {
+      expect(find('alert-retry-cleanup-job-21').exists()).toBe(true);
+      expect(find('failed-cleanup-alert-banner').text()).toContain('21 项');
+      expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledWith({ limit: 200, includeCleanupFailures: true });
+      apiMocks.fetchUpstreamCleanupFailures.mockRejectedValueOnce(new Error('禁止访问'));
+      await find('cleanup-failures-more').trigger('click');
+      await flushPromises();
+      expect(find('failed-cleanup-alert-banner').text()).toContain('禁止访问');
+      expect(find('alert-ack-cleanup-job-21').exists()).toBe(true);
+
+      apiMocks.fetchUpstreamCleanupFailures.mockResolvedValueOnce({ jobs: [failed(1)], total: 20, hasMore: false });
+      await find('cleanup-failures-more').trigger('click');
+      await flushPromises();
+      expect(apiMocks.fetchUpstreamCleanupFailures).toHaveBeenLastCalledWith(2);
+      expect(find('alert-retry-cleanup-job-1').exists()).toBe(true);
+      expect(find('alert-retry-cleanup-job-21').exists()).toBe(false);
+      expect(find('cleanup-failures-more').exists()).toBe(false);
+      expect(find('unpack-history-details').text()).toContain('最近 200 条执行记录 · 已入库 200');
+      expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledTimes(1);
+      expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(1);
+
+      let late!: () => void;
+      apiMocks.fetchUpstreamCleanupFailures.mockImplementationOnce(() => new Promise(resolve => {
+        late = () => resolve(first);
+      }));
+      await find('cleanup-failures-reload').trigger('click');
+      apiMocks.fetchUpstreamUnpackJobs.mockResolvedValueOnce({ jobs, cleanupFailures: { jobs: [], total: 0, hasMore: false } });
+      await find('staging-refresh-btn').trigger('click');
+      await flushPromises();
+      late();
+      await flushPromises();
+      expect(find('failed-cleanup-alert-banner').exists()).toBe(false);
+      expect(apiMocks.scanUpstreamUnpackInbox).not.toHaveBeenCalled();
+      expect(apiMocks.retryUpstreamUnpackCleanup).not.toHaveBeenCalled();
+      expect(apiMocks.acknowledgeUpstreamCleanupFailure).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('reanchors at the latest cleanup failures when another tab resolves the last page', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [] });
+    const jobs = Array.from({ length: 21 }, (_, i) => ({
+      id: 21 - i, status: 'ingested', cleanupStatus: 'failed',
+      sourceArchiveName: `failed-${i}.7z`, sourceArchivePath: `R:/failed-${i}.7z`
+    }));
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({
+      jobs, cleanupFailures: { jobs: jobs.slice(0, 20), total: 21, hasMore: true }
+    });
+    const { wrapper } = await mountStagingView();
+    try {
+      apiMocks.fetchUpstreamCleanupFailures
+        .mockResolvedValueOnce({ jobs: [], total: 1, hasMore: false })
+        .mockResolvedValueOnce({ jobs: [jobs[0]], total: 1, hasMore: false });
+      await wrapper.get('[data-test="cleanup-failures-more"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.fetchUpstreamCleanupFailures.mock.calls).toEqual([[2], []]);
+      expect(wrapper.get('[data-test="failed-cleanup-alert-banner"]').text()).toContain('1 项');
+      expect(wrapper.find('[data-test="cleanup-failures-more"]').exists()).toBe(false);
+      expect(apiMocks.scanUpstreamUnpackInbox).not.toHaveBeenCalled();
+      expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledTimes(1);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it('requires an explicit cross-batch confirmation and never expands to manual or processed files', async () => {
     const batches = ['A', 'B'].map((id, i) => ({
       id, status: 'staged', creatorCount: 1, maxCreators: 50, creators: [],
@@ -652,6 +835,172 @@ describe('UpstreamStagingView', () => {
     expect((wrapper.get('[data-test="vault-password-input"]').element as HTMLInputElement).value).toBe('');
     expect(wrapper.text()).not.toContain(secret);
     wrapper.unmount();
+  });
+
+  async function manualDrop() {
+    const { wrapper } = await mountStagingView();
+    onTestFinished(() => wrapper.unmount());
+    const get = (id: string) => wrapper.get(`[data-test="${id}"]`);
+    const scan = async () => {
+      await get('unpack-scan-btn').trigger('click');
+      await flushPromises();
+    };
+    await scan();
+    return { get, scan, select: () => get('manual-entry-select'), submit: () => get('unpack-manual-btn') };
+  }
+
+  it('revalidates manual matches after a failed scan even if a staging batch completes next', async () => {
+    const { get, scan, select, submit } = await manualDrop();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+    apiMocks.scanUpstreamUnpackInbox.mockRejectedValueOnce(new Error('offline'));
+    await scan();
+    expect(submit().attributes('disabled')).toBeDefined();
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue({ buckets: { netMissing: [] } });
+    await get('unpack-all-staging-btn').trigger('click');
+    await flushPromises();
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(1);
+    expect(submit().attributes('disabled')).toBeDefined();
+    expect(get('manual-entry-review').text()).toContain('重新选择');
+  });
+
+  it('manual binding keeps an explicit unbound choice after a rescan', async () => {
+    const { select, scan, submit } = await manualDrop();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+    await select().setValue('0');
+    await scan();
+    expect((select().element as HTMLSelectElement).value).toBe('0');
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(1);
+    expect(apiMocks.executeUpstreamUnpackItem.mock.calls[0]![0]).not.toHaveProperty('entryId');
+  });
+
+  it.each(['quiet', 'refresh', 'manual'])('holds the old manual binding until a successful rescan after a failed %s read', async mode => {
+    const { get, select, scan, submit } = await manualDrop();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+    if (mode === 'refresh') apiMocks.fetchUpstreamStagingBatches.mockRejectedValueOnce(new Error('offline'));
+    else apiMocks.scanUpstreamUnpackInbox.mockRejectedValueOnce(new Error('offline'));
+    if (mode === 'manual') await scan();
+    else await get('staging-refresh-btn').trigger('click');
+    await flushPromises();
+    expect(submit().attributes('disabled')).toBeDefined();
+    expect(get('staging-refresh-warning').text()).toContain('重新扫描');
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+    await scan();
+    expect(submit().attributes('disabled')).toBeUndefined();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+  });
+
+  it.each(['size', 'mtimeMs'])('requires a new choice after a same-path manual package changes %s', async field => {
+    const { get, select, submit, scan } = await manualDrop();
+    const first = await apiMocks.scanUpstreamUnpackInbox.mock.results[0]!.value;
+    const original = first.manualItems[0];
+    await select().setValue('9291');
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce({
+      ...first, manualItems: [{ ...original, [field]: original[field] + 1 }]
+    });
+    await scan();
+    expect(get('manual-entry-review').text()).toContain('重新选择');
+    expect(submit().attributes('disabled')).toBeDefined();
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+  });
+
+  it.each(['ambiguous', 'same-order', 'occupied', 'collision'])('manual binding asks again when the automatic match becomes %s', async reason => {
+    const { get, select, scan, submit } = await manualDrop();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+    const initial = await apiMocks.scanUpstreamUnpackInbox.mock.results[0]!.value;
+    const entry = { entryId: 9291, sourceOrder: 291, cleanTitle: 'Same', orderCollision: reason === 'collision',
+      unpackStatus: reason === 'occupied' ? 'unpacked' : null };
+    const entries = reason === 'same-order' ? [entry, { ...entry, entryId: 9380 }] : [entry];
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({ buckets: { netMissing: entries } });
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce({
+      ...initial, manualItems: [{ ...initial.manualItems[0], ambiguousTarget: reason === 'ambiguous' }]
+    });
+    await scan();
+    expect(submit().attributes('disabled')).toBeDefined();
+    expect(get('manual-entry-review').text()).toContain('重新选择');
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+    await select().setValue('0');
+    expect(submit().attributes('disabled')).toBeUndefined();
+  });
+
+  it('manual binding preserves an explicit valid entry but blocks an obsolete choice', async () => {
+    const { get, select, scan, submit } = await manualDrop();
+    await select().setValue('0');
+    await select().setValue('9291');
+    const explicit = { entryId: 9291, sourceOrder: 291, cleanTitle: 'Same', orderCollision: true };
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({ buckets: { netMissing: [explicit] } });
+    await scan();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+    expect(submit().attributes('disabled')).toBeUndefined();
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({ buckets: { netMissing: [] } });
+    await scan();
+    expect(submit().attributes('disabled')).toBeDefined();
+    expect(get('manual-entry-review').text()).toContain('重新选择');
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+  });
+
+  it('manual binding keeps the current request pending when an older response arrives first', async () => {
+    let old!: (data: unknown) => void;
+    let fresh!: (data: unknown) => void;
+    apiMocks.fetchCreatorReconciliation
+      .mockReturnValueOnce(new Promise(resolve => { old = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { fresh = resolve; }));
+    const { select, scan, submit } = await manualDrop();
+    await scan();
+    old({ buckets: { netMissing: [{ entryId: 10, sourceOrder: 291, cleanTitle: 'Stale' }] } });
+    await flushPromises();
+    expect(select().text()).not.toContain('Stale');
+    expect(submit().attributes('disabled')).toBeDefined();
+    fresh({ buckets: { netMissing: [{ entryId: 11, sourceOrder: 291, cleanTitle: 'New' }] } });
+    await flushPromises();
+    expect((select().element as HTMLSelectElement).value).toBe('11');
+  });
+
+  it('manual binding allows an explicit failed-task fallback but never auto-selects it', async () => {
+    const task = { entryId: 41, sourceOrder: 291, cleanTitle: 'Fallback', stagingStatus: 'failed' };
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue({ buckets: { netMissing: [task] } });
+    const { select, scan, submit } = await manualDrop();
+    expect((select().element as HTMLSelectElement).value).toBe('0');
+    await select().setValue('41');
+    await scan();
+    expect(submit().attributes('disabled')).toBeUndefined();
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledWith(expect.objectContaining({ entryId: 41 }));
+  });
+
+  it('manual binding blocks the old target during a background rescan while keeping manual scan available', async () => {
+    const { get, submit } = await manualDrop();
+    let release!: (data: unknown) => void;
+    apiMocks.scanUpstreamUnpackInbox.mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    await get('staging-refresh-btn').trigger('click');
+    expect(get('unpack-scan-btn').attributes('disabled')).toBeUndefined();
+    expect(submit().attributes('disabled')).toBeDefined();
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+    release(await apiMocks.scanUpstreamUnpackInbox.mock.results[0]!.value);
+    await flushPromises();
+    expect(submit().attributes('disabled')).toBeUndefined();
+  });
+
+  it('manual binding blocks submission during reread and ignores a superseded response', async () => {
+    const { select, scan, submit } = await manualDrop();
+    let finish!: (data: unknown) => void;
+    apiMocks.fetchCreatorReconciliation.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await scan();
+    expect(submit().attributes('disabled')).toBeDefined();
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+    await scan();
+    expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledTimes(3);
+    finish({ buckets: { netMissing: [] } });
+    await flushPromises();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+    expect(submit().attributes('disabled')).toBeUndefined();
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledWith(expect.objectContaining({ entryId: 9291 }));
   });
 
   it('loads net-missing candidates when creator is selected manually, auto-preselects 010.7z, and keeps unmatched files unbound', async () => {
@@ -1157,6 +1506,38 @@ describe('UpstreamStagingView', () => {
     expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('已停止后续解包：已处理 1 / 3 个（成功 1 · 失败 0）');
     expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 2 · 已解包待入库 1');
     wrapper.unmount();
+  });
+
+  it('moves between settings, link and cache by keyboard without starting a scan or saving changes', async () => {
+    const { wrapper } = await mountStagingView(false, document.body);
+    const scans = apiMocks.scanUpstreamUnpackInbox.mock.calls.length;
+    const get = (id: string) => wrapper.get<HTMLElement>(`[data-test="${id}"]`);
+    const trigger = get('staging-more-menu-btn');
+    try {
+      trigger.element.focus();
+      await trigger.trigger('keydown', { key: 'ArrowDown' });
+      await flushPromises();
+      expect(document.activeElement).toBe(get('open-staging-env-btn').element);
+      await get('open-staging-env-btn').trigger('keydown', { key: 'ArrowDown' });
+      expect(document.activeElement).toBe(get('goto-bridge-token-settings-link').element);
+      await get('goto-bridge-token-settings-link').trigger('keydown', { key: 'ArrowDown' });
+      expect(document.activeElement).toBe(get('open-delivery-cache-btn').element);
+      await get('open-delivery-cache-btn').trigger('click');
+      await flushPromises();
+      expect(document.activeElement).toBe(get('staging-panel-deliveries').element);
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      await flushPromises();
+      expect(document.activeElement).toBe(trigger.element);
+      await trigger.trigger('click');
+      await flushPromises();
+      await get('open-staging-env-btn').trigger('keydown', { key: 'Tab' });
+      expect(trigger.attributes('aria-expanded')).toBe('false');
+      expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(scans);
+      expect(apiMocks.saveUpstreamUnpackSettings).not.toHaveBeenCalled();
+      expect(apiMocks.invalidateUpstreamDelivery).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it('Round 1 P1-1 & P2-3: shows modal errors/notices inside env and delivery-cache modals, clears stale feedback on open, and closes more-menu on Escape/outside click', async () => {

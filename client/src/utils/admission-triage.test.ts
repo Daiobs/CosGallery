@@ -138,13 +138,13 @@ describe('admission-triage helpers & safety guardrails', () => {
       exactMatch: true,
       imageDelta: 0,
       videoDelta: 0,
-      label: '正片数量一致'
+      label: '与登记数量一致'
     });
     expect(compareAdmissionCounts(pending, makeWork({ images: 17, videos: 2 }))).toEqual({
       exactMatch: false,
       imageDelta: 3,
       videoDelta: -1,
-      label: '待入库比已有 +3 图 / -1 视频'
+      label: '待入库比登记数 +3 图 / -1 视频'
     });
 
     const peerSame = makeItem({

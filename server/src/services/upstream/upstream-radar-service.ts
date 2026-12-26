@@ -821,6 +821,32 @@ function extractEmbeddedOrderTail(raw: string): string | null {
   return tail.length >= 2 ? tail : null;
 }
 
+// One reconciliation only. Subscriptions can share local titles, but inferred
+// aliases and upstream VOL labels can change a profile for the very same text.
+function prepareRadarTitles(creatorNames: string[], aliases: string[]) {
+  const parse = createWorkTitleParser(creatorNames);
+  const matcher = createCreatorNameMatcher([...creatorNames, ...aliases]);
+  const titles = new Map<string, ReturnType<typeof parse>>();
+  const profiles = new Map<string, NormalizedTitleProfile>();
+  return {
+    parseTitle(raw: string) {
+      const cached = titles.get(raw);
+      if (cached) return cached;
+      const title = parse(raw);
+      titles.set(raw, title);
+      return title;
+    },
+    profile(raw: string, sourceOrderLabel?: string | null) {
+      if (sourceOrderLabel != null) return buildNormalizedTitleProfile(raw, matcher, { sourceOrderLabel });
+      const cached = profiles.get(raw);
+      if (cached) return cached;
+      const profile = buildNormalizedTitleProfile(raw, matcher);
+      profiles.set(raw, profile);
+      return profile;
+    }
+  };
+}
+
 interface CanonicalDeclarationSnapshot {
   entryKey: string;
   sourceOrder: number | null;
@@ -1060,6 +1086,17 @@ interface RadarSnapshot extends CachedOverviewPayload {
   pendingCreators?: UpstreamPendingFeedCreatorGroup[];
 }
 
+type ReconciliationOptions = { view: 'overview' | 'feed' | 'detail'; includePeerMatches?: boolean };
+type ReconciliationBatch = Map<number, {
+  collectionUrl: string | null;
+  localWorkCount: number;
+  counts: CreatorReconciliationResult['counts'];
+  netMissingEntryIds: number[];
+  netMissingCandidates: CrossSiteNetMissingCandidate[];
+  creatorNames: string[];
+  buckets?: CreatorReconciliationResult['buckets'];
+}>;
+
 interface UpstreamDbReadCache {
   radarWriteVersion: number;
   galleryStatsVersion: number;
@@ -1067,6 +1104,7 @@ interface UpstreamDbReadCache {
   totalChanges: number;
   summary?: CachedUpstreamEntry<UpstreamRadarSummary>;
   bySource: Map<string, CachedUpstreamEntry<RadarSnapshot>>;
+  loading?: Promise<void>;
 }
 
 let upstreamRadarWriteVersion = 0;
@@ -1084,6 +1122,7 @@ onUpstreamAdapterRegistryChanged(() => {
 // during reconciliation, the next reader discards this generation, including
 // any overview, feed or summary derived from the older rows.
 function getRadarReadCache(db: DatabaseSync, ttlMs: number, refresh = false): UpstreamDbReadCache | undefined {
+  if (db.isOpen === false) throw new UpstreamRadarError('图库连接已关闭，请重新加载。', 'DATABASE_UNAVAILABLE', 503);
   const inTransaction = (db as DatabaseSync & { isTransaction?: boolean }).isTransaction !== false;
   if (inTransaction || refresh) readCacheByDb.delete(db);
   if (inTransaction || !(ttlMs > 0)) return;
@@ -1114,6 +1153,11 @@ function getRadarReadCache(db: DatabaseSync, ttlMs: number, refresh = false): Up
 
 function freshValue<T>(entry: CachedUpstreamEntry<T> | undefined, now: number): T | undefined {
   return entry && now < entry.expiresAt ? entry.value : undefined;
+}
+
+function cachedRadarSnapshot(cache: UpstreamDbReadCache | undefined, source: string | undefined, now: number) {
+  return freshValue(cache?.bySource.get('*'), now)
+    ?? (source ? freshValue(cache?.bySource.get(source), now) : undefined);
 }
 
 function isDatabaseQueryOnly(db: DatabaseSync): boolean {
@@ -1172,7 +1216,7 @@ function computeLocalDirectoryFingerprint(
 
 export class UpstreamRadarService {
   private static readonly activeSyncsByDb = new WeakMap<DatabaseSync, Map<string, Promise<UpstreamSyncResult>>>();
-  private static readonly activeSyncPromises = new Set<Promise<UpstreamSyncResult>>();
+  private static readonly activeOperations = new Set<Promise<unknown>>();
   private static readonly fullSyncSeqByDb = new WeakMap<
     DatabaseSync,
     Map<string, { nextSeq: number; lastCommittedSeq: number }>
@@ -1188,7 +1232,10 @@ export class UpstreamRadarService {
   ) {}
 
   static async waitForIdle(): Promise<void> {
-    await Promise.allSettled([...UpstreamRadarService.activeSyncPromises]);
+    // A write during a sliced read can replace the operation being drained.
+    while (UpstreamRadarService.activeOperations.size) {
+      await Promise.allSettled([...UpstreamRadarService.activeOperations]);
+    }
   }
 
   private getDbActiveSyncMap(): Map<string, Promise<UpstreamSyncResult>> {
@@ -2483,10 +2530,10 @@ export class UpstreamRadarService {
       if (dbActiveSyncs.get(lockKey) === trackedPromise) {
         dbActiveSyncs.delete(lockKey);
       }
-      UpstreamRadarService.activeSyncPromises.delete(trackedPromise);
+      UpstreamRadarService.activeOperations.delete(trackedPromise);
     });
     dbActiveSyncs.set(lockKey, trackedPromise);
-    UpstreamRadarService.activeSyncPromises.add(trackedPromise);
+    UpstreamRadarService.activeOperations.add(trackedPromise);
     return trackedPromise;
   }
 
@@ -3205,31 +3252,22 @@ export class UpstreamRadarService {
   private reconcileSubscriptionsBatch(
     subscriptions: SubscriptionRow[],
     configBySource: ReadonlyMap<string, UpstreamSourceSummaryView>,
-    options: { view: 'overview' | 'feed' | 'detail'; includePeerMatches?: boolean }
-  ): Map<
-    number,
-    {
-      collectionUrl: string | null;
-      localWorkCount: number;
-      counts: CreatorReconciliationResult['counts'];
-      netMissingEntryIds: number[];
-      netMissingCandidates: CrossSiteNetMissingCandidate[];
-      creatorNames: string[];
-      buckets?: CreatorReconciliationResult['buckets'];
-    }
-  > {
-    const results = new Map<
-      number,
-      {
-        collectionUrl: string | null;
-        localWorkCount: number;
-        counts: CreatorReconciliationResult['counts'];
-        netMissingEntryIds: number[];
-        netMissingCandidates: CrossSiteNetMissingCandidate[];
-        creatorNames: string[];
-        buckets?: CreatorReconciliationResult['buckets'];
-      }
-    >();
+    options: ReconciliationOptions
+  ): ReconciliationBatch {
+    // Transactional callers must never yield or use the shared read cache.
+    const steps = this.reconciliationSteps(subscriptions, configBySource, options);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+  }
+
+  private *reconciliationSteps(
+    subscriptions: SubscriptionRow[],
+    configBySource: ReadonlyMap<string, UpstreamSourceSummaryView>,
+    options: ReconciliationOptions,
+    cooperative = false
+  ): Generator<void, ReconciliationBatch> {
+    const results: ReconciliationBatch = new Map();
     if (subscriptions.length === 0) return results;
 
     const includeDetails = options.view === 'detail';
@@ -3310,12 +3348,13 @@ export class UpstreamRadarService {
       }
     }
 
-    // 2. Batch load active snapshot entries for all subscriptions (trim heavy columns in overview mode; keep O(1) SQL)
+    // 2. Keep each subscription together, including equal-order and unnumbered entries.
     const entriesBySubId = new Map<number, SnapshotEntryRow[]>();
     const entrySelectCols = `id, subscription_id, entry_key, source_order, source_order_label, raw_title,
       clean_title, media_summary, declared_images, declared_videos, declared_bytes, metadata_json
       ${options.view === 'overview' ? '' : ', order_collision, first_seen_at, last_seen_at'}`;
-    for (const chunk of chunkArray(subscriptionIds, SQLITE_IN_CHUNK_SIZE)) {
+    for (const chunk of chunkArray(subscriptionIds, cooperative ? 64 : SQLITE_IN_CHUNK_SIZE)) {
+      if (cooperative) yield;
       const ph = chunk.map(() => '?').join(',');
       const rows = this.db
         .prepare(
@@ -3334,6 +3373,7 @@ export class UpstreamRadarService {
       }
     }
 
+    if (cooperative) yield;
     // 3. Batch load active non-removed authoritative Works for all subscribed creators
     const worksByCreatorId = new Map<number, WorkRow[]>();
     const workCreatorById = new Map<number, number>();
@@ -3359,6 +3399,7 @@ export class UpstreamRadarService {
       }
     }
 
+    if (cooperative) yield;
     // 4. Batch load active matched local copies for all subscribed creators
     const localsByWorkId = new Map<number, LocalRow[]>();
     const localWorkIdsByCreatorId = new Map<number, Set<number>>();
@@ -3422,7 +3463,9 @@ export class UpstreamRadarService {
           localWorkIdsByCreatorId.set(l.creator_id, creatorWorkSet);
         }
         creatorWorkSet.add(l.work_id);
-        if (l.gallery_folder_id !== null) folderIdSet.add(l.gallery_folder_id);
+        // Only unbound copies need path resolution. Step 12 still checks every
+        // competing owner and copy in each of those folders.
+        if (l.post_id === null && l.gallery_folder_id !== null) folderIdSet.add(l.gallery_folder_id);
         let arr = localsByWorkId.get(l.work_id);
         if (!arr) {
           arr = [];
@@ -3432,6 +3475,7 @@ export class UpstreamRadarService {
       }
     }
 
+    if (cooperative) yield;
     // 5. Batch load local_work_ids referenced by any work decision (in-memory exact legacyLocalCoverageSql equivalence)
     const decisionLocalWorkIds = new Set<number>();
     for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
@@ -3520,10 +3564,13 @@ export class UpstreamRadarService {
     // 9. fulfillmentValidSql already requires an active receipt. Starting at the unique source
     // work avoids joining its receipts twice and deduplicating wide rows for multi-task accepts.
     //    Also captures inactive (is_active=0) rows that STILL satisfy an active fulfillment (P1-R2-1) in the
-    //    same single query (0 extra SQL statements) so declaration drift emits declarationFingerprint symmetrically.
+    //    same pass so declaration drift emits declarationFingerprint symmetrically.
+    //    Bound the expensive media snapshot SQL on HTTP reads only. All creators
+    //    still contribute to one shared set before any matching takes place.
     const fulfilledSourceWorkIds = new Set<number>();
     const inactiveFulfilledSourceWorksByCreatorId = new Map<number, SourceWorkRow[]>();
-    for (const chunk of chunkArray(creatorIds, SQLITE_IN_CHUNK_SIZE)) {
+    for (const chunk of chunkArray(creatorIds, cooperative ? 8 : SQLITE_IN_CHUNK_SIZE)) {
+      if (cooperative) yield;
       const ph = chunk.map(() => '?').join(',');
       const rows = this.db
         .prepare(
@@ -3703,6 +3750,7 @@ export class UpstreamRadarService {
       strippedKeys: Set<string>;
       candidateKeys: Set<string>;
       profiles: NormalizedTitleProfile[];
+      volumes: number[];
       dates: DateSignature[];
       tier5Tokens?: Tier5TokenProfile[];
       localMedia: EffectiveMediaCounts;
@@ -3807,7 +3855,7 @@ export class UpstreamRadarService {
       w: IndexedAuthoritativeWork,
       options?: { strictAsymmetricNonFirst?: boolean }
     ): boolean => {
-      const workVols = w.profiles.map((p) => p.volNumber).filter((v): v is number => v !== null);
+      const workVols = w.volumes;
       if (entryProfile.volNumber === null) {
         if (options?.strictAsymmetricNonFirst && workVols.some((v) => v > 1)) {
           return true;
@@ -3900,8 +3948,14 @@ export class UpstreamRadarService {
       };
     };
 
-    // Pass 1: Pure in-memory title matching & bucketing across all subscriptions
-    for (const sub of effectiveSubs) {
+    // Pass 1: group the pure matching work so only one creator's parsed titles
+    // are retained. Preserve the original order for peer grouping and output.
+    const byCreator = effectiveSubs.map((sub, position) => ({ sub, position }));
+    byCreator.sort((a, b) => a.sub.creator_id - b.sub.creator_id);
+    let tools: ReturnType<typeof prepareRadarTitles> | undefined;
+    let previousKey: string | undefined;
+    for (const { sub, position } of byCreator) {
+      if (cooperative) yield;
       const adapter = getUpstreamAdapter(sub.source);
       const cfg = configBySource.get(sub.source);
       const collectionUrl = adapter && cfg ? adapter.buildCollectionUrl(cfg.activeDomain, sub.source_collection_id) : null;
@@ -3910,7 +3964,7 @@ export class UpstreamRadarService {
       const entries = entriesBySubId.get(sub.id) ?? [];
       const outlierCap = Math.max(2000, entries.length * 5);
       if (entries.length === 0) {
-        intermediates.push({
+        intermediates[position] = {
           sub,
           collectionUrl,
           localWorkCount,
@@ -3929,7 +3983,7 @@ export class UpstreamRadarService {
           hwmIgnoredCount: 0,
           pendingExactDecisions: [],
           ...(includeDetails ? { detailDecisions: [] } : {})
-        });
+        };
         continue;
       }
 
@@ -3977,7 +4031,7 @@ export class UpstreamRadarService {
             detailDecisions?.push({ kind: 'net_missing', entry, fallbackMedia });
           }
         }
-        intermediates.push({
+        intermediates[position] = {
           sub,
           collectionUrl,
           localWorkCount,
@@ -3996,19 +4050,21 @@ export class UpstreamRadarService {
           hwmIgnoredCount,
           pendingExactDecisions: [],
           detailDecisions
-        });
+        };
         continue;
       }
 
       const creatorNames = [sub.creator_name, ...(aliasesByCreatorId.get(sub.creator_id) ?? [])];
-      const parseTitle = createWorkTitleParser(creatorNames);
       const dynamicAliasPrefixes = detectFrequentSubscriptionAliasPrefixes(
         entries.map((e) => e.clean_title),
         creatorNames
       );
-      const creatorMatcher = createCreatorNameMatcher(
-        dynamicAliasPrefixes.length > 0 ? [...creatorNames, ...dynamicAliasPrefixes] : creatorNames
-      );
+      const titleKey = JSON.stringify([sub.creator_id, creatorNames, dynamicAliasPrefixes]);
+      if (!tools || previousKey !== titleKey) {
+        tools = prepareRadarTitles(creatorNames, dynamicAliasPrefixes);
+        previousKey = titleKey;
+      }
+      const { parseTitle, profile } = tools;
       const creatorSourceWorks = sourceWorksByCreatorId.get(sub.creator_id) ?? [];
 
       const sameSourceWorkByKey = new Map<string, SourceWorkRow>();
@@ -4069,7 +4125,7 @@ export class UpstreamRadarService {
             const es = strippedKeyOf(ep.exactKey);
             if (es.length >= 2) candidateKeys.add(es);
           }
-          profiles.push(buildNormalizedTitleProfile(raw, creatorMatcher));
+          profiles.push(profile(raw));
         };
         indexTitle(w.display_title);
         for (const l of locals) {
@@ -4107,6 +4163,7 @@ export class UpstreamRadarService {
           strippedKeys,
           candidateKeys,
           profiles,
+          volumes: profiles.map((p) => p.volNumber).filter((v) => v !== null),
           dates: profiles.map((p) => p.date),
           localMedia,
           locals,
@@ -4665,9 +4722,7 @@ export class UpstreamRadarService {
           }
         }
 
-        const entryProfile = buildNormalizedTitleProfile(entry.clean_title, creatorMatcher, {
-          sourceOrderLabel: entry.source_order_label
-        });
+        const entryProfile = profile(entry.clean_title, entry.source_order_label);
         const exactMatches = parsedTitle.exactKey ? (worksByExactKey.get(parsedTitle.exactKey) ?? []) : [];
         const rawExactLocalWorks = exactMatches.filter((w) => w.locals.length > 0);
         // Apply intrinsic work discriminators (VOL.<n>, date, part/version) BEFORE Tier 0 so a new
@@ -5118,7 +5173,7 @@ export class UpstreamRadarService {
         ? detailDecisionsByIdx.filter((d): d is PendingDetailDecision => d !== null)
         : pendingOnly;
 
-      intermediates.push({
+      intermediates[position] = {
         sub,
         collectionUrl,
         localWorkCount,
@@ -5137,7 +5192,7 @@ export class UpstreamRadarService {
         hwmIgnoredCount,
         pendingExactDecisions,
         detailDecisions
-      });
+      };
     }
 
     // 13. Single batched PK-seek + CROSS JOIN hasMedia check over ONLY the post IDs that require verification.
@@ -5272,6 +5327,7 @@ export class UpstreamRadarService {
       }
     }
 
+    if (cooperative) yield;
     // Pass 2: Finalize counts and the requested entries.
     for (const state of intermediates) {
       if (!requestedSubIds.has(state.sub.id)) {
@@ -5518,6 +5574,85 @@ export class UpstreamRadarService {
       .map((item) => ({ ...item, counts: { ...item.counts } }));
   }
 
+  // Serialize cold HTTP projections per connection and generation. A scoped
+  // overview must stay scoped, a manual reread must replace all projections.
+  async prepareRadarRead(
+    { source, refresh, view = 'feed' }: { source?: string; refresh?: boolean; view?: 'summary' | 'overview' | 'feed' } = {}
+  ): Promise<boolean> {
+    const validated = source ? this.requireAdapter(source).source : undefined;
+    const scope = refresh ? undefined : validated;
+    const ttl = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS;
+    const managed = databaseManager.getOpenConnectionOrNull() === this.db;
+    let generation = getRadarReadCache(this.db, ttl, refresh);
+    let invalidations = 0;
+    while (generation && invalidations < 2) {
+      const cache = generation;
+      if (!tableExists(this.db, 'upstream_subscriptions')) return false;
+      if (view === 'summary' && freshValue(cache.summary, Date.now())) return true;
+      const existing = cachedRadarSnapshot(cache, scope, Date.now());
+      if (existing && (view !== 'feed' || existing.pendingCreators)) return true;
+      const joined = cache.loading;
+      if (!joined) {
+        const loading = this.fillRadarCache(cache, ttl, scope, !scope || view === 'feed', existing).finally(() => {
+          delete cache.loading;
+          UpstreamRadarService.activeOperations.delete(loading);
+        });
+        cache.loading = loading;
+        UpstreamRadarService.activeOperations.add(loading);
+      }
+      await cache.loading;
+      if (this.db.isOpen === false || (managed && databaseManager.getOpenConnectionOrNull() !== this.db) || this.db.isTransaction) {
+        throw new UpstreamRadarError('图库连接已变化，请重新加载。', 'DATABASE_UNAVAILABLE', 503);
+      }
+      // Waiting for another scope does not consume a retry. Only a write or
+      // refresh can discard work. A fill that outlives its TTL must not loop.
+      generation = getRadarReadCache(this.db, ttl);
+      if (generation !== cache) invalidations++;
+      else if (!joined) return Boolean(cachedRadarSnapshot(cache, scope, Date.now()));
+    }
+    // Sustained writes: let the normal synchronous reader compute from scratch.
+    return false;
+  }
+
+  private async fillRadarCache(
+    cache: UpstreamDbReadCache, ttl: number, scope: string | undefined, withFeed: boolean, existing?: RadarSnapshot
+  ): Promise<void> {
+    const expiresAt = Date.now() + ttl;
+    let since = performance.now();
+    const inputs = existing ? this.loadPendingInputs(existing.items) : this.loadRadarInputs(scope);
+    if (!inputs) {
+      if (existing) existing.pendingCreators = [];
+      return;
+    }
+    const { activeSubs, configBySource } = inputs;
+    const steps = this.reconciliationSteps(activeSubs, configBySource, { view: withFeed ? 'feed' : 'overview' }, true);
+    for (;;) {
+      const step = steps.next();
+      if (step.done) {
+        if (existing) {
+          // Fill only the missing projection without extending the overview TTL.
+          const pending = this.buildBasePendingFeedCreators(activeSubs, step.value, this.loadScheduledStagingTaskMap());
+          if (getRadarReadCache(this.db, ttl) === cache) existing.pendingCreators = pending;
+        } else {
+          const value = this.buildRadarSnapshot(activeSubs, step.value, withFeed);
+          if (getRadarReadCache(this.db, ttl) === cache) this.cacheRadarSnapshot(cache, scope, { expiresAt, value });
+        }
+        return;
+      }
+      if (performance.now() - since < 10) continue;
+      // Never yield with an open cursor or transaction. Recheck before using
+      // partial results, including after a same-version manual refresh.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (getRadarReadCache(this.db, ttl) !== cache) return;
+      since = performance.now();
+    }
+  }
+
+  private cacheRadarSnapshot(cache: UpstreamDbReadCache, scope: string | undefined, entry: CachedUpstreamEntry<RadarSnapshot>) {
+    cache.bySource.set(scope ?? '*', entry);
+    if (scope && !this.hasOtherSourceActiveSubscriptions(scope)) cache.bySource.set('*', entry);
+  }
+
   // The header, overview and feed can arrive in any order. A cacheable all-site
   // read prepares both views. A site-only overview avoids peer and staging queries.
   // The snapshot stays private. Public readers copy only the rows they expose.
@@ -5527,17 +5662,26 @@ export class UpstreamRadarService {
     cache: UpstreamDbReadCache | undefined,
     needFeed = false
   ): RadarSnapshot {
-    const cacheKey = filterSource ?? '*';
     const now = Date.now();
     // A later all-site read may already have prepared the feed that the
     // site-only overview omitted. Both public views apply their own filter.
-    const cached = freshValue(cache?.bySource.get('*'), now)
-      ?? (filterSource ? freshValue(cache?.bySource.get(filterSource), now) : undefined);
+    const cached = cachedRadarSnapshot(cache, filterSource, now);
     if (cached) return cached;
     if (!tableExists(this.db, 'upstream_subscriptions')) {
       return { items: [], ownedNetMissingEntryIds: [], netMissingCandidates: [], creatorNamesByCreatorId: {}, pendingCreators: [] };
     }
 
+    const { activeSubs, configBySource } = this.loadRadarInputs(filterSource);
+    const withFeed = needFeed || (!filterSource && !!cache);
+    const batchResults = this.reconcileSubscriptionsBatch(activeSubs, configBySource, {
+      view: withFeed ? 'feed' : 'overview'
+    });
+    const snapshot = this.buildRadarSnapshot(activeSubs, batchResults, withFeed);
+    if (cache) this.cacheRadarSnapshot(cache, filterSource, { expiresAt: now + ttlMs, value: snapshot });
+    return snapshot;
+  }
+
+  private loadRadarInputs(filterSource?: string) {
     const sources = this.listSources();
     const configBySource = new Map(sources.map((s) => [s.source, s]));
     const rows = (
@@ -5563,29 +5707,28 @@ export class UpstreamRadarService {
     ) as unknown as SubscriptionRow[];
 
     const activeSubs = rows.filter((sub) => Boolean(getUpstreamAdapter(sub.source)));
-    const withFeed = needFeed || (!filterSource && !!cache);
-    const batchResults = this.reconcileSubscriptionsBatch(activeSubs, configBySource, {
-      view: withFeed ? 'feed' : 'overview'
-    });
+    return { activeSubs, configBySource };
+  }
+
+  private buildRadarSnapshot(
+    activeSubs: SubscriptionRow[],
+    batchResults: ReconciliationBatch,
+    withFeed: boolean
+  ): RadarSnapshot {
     const snapshot: RadarSnapshot = this.buildOverviewPayload(activeSubs, batchResults);
     if (withFeed) {
       snapshot.pendingCreators = this.buildBasePendingFeedCreators(activeSubs, batchResults, this.loadScheduledStagingTaskMap());
-    }
-    if (cache) {
-      const entry = { expiresAt: now + ttlMs, value: snapshot };
-      cache.bySource.set(cacheKey, entry);
-      if (filterSource && !this.hasOtherSourceActiveSubscriptions(filterSource)) cache.bySource.set('*', entry);
     }
     return snapshot;
   }
 
   // A scoped overview may already be warm. Limit any follow-up to owned
   // subscriptions with pending entries, including their peers during matching.
-  private buildPendingFromOverview(items: UpstreamRadarOverviewItem[]): UpstreamPendingFeedCreatorGroup[] {
+  private loadPendingInputs(items: UpstreamRadarOverviewItem[]) {
     const targetSubIds = items
       .filter((item) => item.trackingGroup === 'owned' && item.counts.netMissing > 0)
       .map((item) => item.subscriptionId);
-    if (!targetSubIds.length) return [];
+    if (!targetSubIds.length) return;
     const configBySource = new Map(this.listSources().map((s) => [s.source, s]));
     const targetSubs: SubscriptionRow[] = [];
     for (const chunk of chunkArray(targetSubIds, SQLITE_IN_CHUNK_SIZE)) {
@@ -5601,11 +5744,14 @@ export class UpstreamRadarService {
         .all(...chunk) as unknown as SubscriptionRow[];
       targetSubs.push(...rows);
     }
-    const activeTargetSubs = targetSubs.filter((sub) => Boolean(getUpstreamAdapter(sub.source)));
-    const batchResults = this.reconcileSubscriptionsBatch(activeTargetSubs, configBySource, {
-      view: 'feed'
-    });
-    return this.buildBasePendingFeedCreators(activeTargetSubs, batchResults, this.loadScheduledStagingTaskMap());
+    return { activeSubs: targetSubs.filter((sub) => Boolean(getUpstreamAdapter(sub.source))), configBySource };
+  }
+
+  private buildPendingFromOverview(items: UpstreamRadarOverviewItem[]): UpstreamPendingFeedCreatorGroup[] {
+    const inputs = this.loadPendingInputs(items);
+    if (!inputs) return [];
+    const batchResults = this.reconcileSubscriptionsBatch(inputs.activeSubs, inputs.configBySource, { view: 'feed' });
+    return this.buildBasePendingFeedCreators(inputs.activeSubs, batchResults, this.loadScheduledStagingTaskMap());
   }
 
   private hasOtherSourceActiveSubscriptions(excludeSource: string): boolean {
@@ -5623,18 +5769,7 @@ export class UpstreamRadarService {
 
   private buildOverviewPayload(
     activeSubs: readonly SubscriptionRow[],
-    batchResults: Map<
-      number,
-      {
-        collectionUrl: string | null;
-        localWorkCount: number;
-        counts: CreatorReconciliationResult['counts'];
-        netMissingEntryIds: number[];
-        netMissingCandidates: CrossSiteNetMissingCandidate[];
-        creatorNames: string[];
-        buckets?: CreatorReconciliationResult['buckets'];
-      }
-    >
+    batchResults: ReconciliationBatch
   ): CachedOverviewPayload {
     const ownedNetMissingEntryIds: number[] = [];
     const netMissingCandidates: CrossSiteNetMissingCandidate[] = [];
@@ -5710,16 +5845,7 @@ export class UpstreamRadarService {
 
   private buildBasePendingFeedCreators(
     subs: readonly SubscriptionRow[],
-    batchResults: Map<
-      number,
-      {
-        collectionUrl: string | null;
-        localWorkCount: number;
-        counts: CreatorReconciliationResult['counts'];
-        netMissingEntryIds: number[];
-        buckets?: CreatorReconciliationResult['buckets'];
-      }
-    >,
+    batchResults: ReconciliationBatch,
     scheduledTaskByEntryId: ReadonlyMap<number, { batchId: string; status: string }>
   ): UpstreamPendingFeedCreatorGroup[] {
     const creators: UpstreamPendingFeedCreatorGroup[] = [];
@@ -5932,7 +6058,7 @@ export class UpstreamRadarService {
    * Shares the all-site reconciliation with getOverview() and getSummary().
    */
   getPendingFeed(
-    options: UpstreamPendingFeedOptions = {},
+    options: UpstreamPendingFeedOptions & { refreshStarted?: boolean } = {},
     ttlMs = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS
   ): UpstreamPendingFeedResult {
     if (!tableExists(this.db, 'upstream_subscriptions')) {
@@ -5957,7 +6083,9 @@ export class UpstreamRadarService {
     // The caller still receives only its selected source and filters.
     const readSource = options.refresh ? undefined : filterSource;
     const nowMs = Date.now();
-    const cache = getRadarReadCache(this.db, ttlMs, options.refresh);
+    // An HTTP reread may have already rotated the cache before yielding. Keep
+    // its all-site scope and recheck the current version without rotating twice.
+    const cache = getRadarReadCache(this.db, ttlMs, options.refresh && !options.refreshStarted);
     const snapshot = this.readRadarSnapshot(readSource, ttlMs, cache, true); // Request the pending projection on a miss.
     snapshot.pendingCreators ??= this.buildPendingFromOverview(snapshot.items);
     return this.filterPendingFeedCreators(snapshot.pendingCreators, {

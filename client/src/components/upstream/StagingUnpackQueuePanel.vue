@@ -20,7 +20,7 @@
         <button
           type="button"
           class="btn-primary text-xs"
-          :disabled="working"
+          :disabled="working || !settings"
           data-test="unpack-scan-btn"
           @click="$emit('scan-inbox')"
         >
@@ -189,8 +189,9 @@
               aria-label="关联雷达待补条目"
               :disabled="working || item.isUnpacking || !manualBinding(item).creatorId || manualCandidateState(item).loading"
               data-test="manual-entry-select"
-              @change="manualBinding(item).autoMatched = false"
+              @change="manualBinding(item).explicit = true"
             >
+              <option v-if="manualBinding(item).entryId === null" :value="null" disabled>请重新选择关联</option>
               <option :value="0">
                 {{ manualCandidateState(item).loading ? '加载待补条目中...' : '不绑定雷达条目（仅入库）' }}
               </option>
@@ -198,6 +199,7 @@
                 v-for="entry in manualCandidateState(item).entries"
                 :key="entry.entryId"
                 :value="entry.entryId"
+                :disabled="!canBindManually(entry)"
               >
                 {{ formatManualEntryOption(entry) }}
               </option>
@@ -205,14 +207,22 @@
             <button
               type="button"
               class="btn-primary px-2.5 py-1 text-xs"
-              :disabled="working || item.isUnpacking || !manualBinding(item).creatorId"
+              :disabled="!canSubmitManual(item)"
               data-test="unpack-manual-btn"
               @click="submitManualUnpack(item)"
             >
               {{ item.isUnpacking ? '解包中...' : '绑定并安全解包' }}
             </button>
             <span
-              v-if="manualBinding(item).autoMatched && manualBinding(item).entryId > 0"
+              v-if="manualBinding(item).entryId === null"
+              role="status"
+              class="text-[0.7rem] text-amber-700 dark:text-amber-300"
+              data-test="manual-entry-review"
+            >
+              原关联已变化或未能核实，请重新选择待补条目或仅入库。
+            </span>
+            <span
+              v-else-if="!manualBinding(item).explicit && manualBinding(item).entryId && !manualCandidateState(item).loading"
               class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[0.7rem] text-emerald-700 dark:text-emerald-300"
               data-test="manual-entry-auto-match-hint"
             >
@@ -258,7 +268,7 @@
                 <th class="px-2.5 py-1.5">ID / 来源</th>
                 <th class="px-2.5 py-1.5">博主 / 等待区目录</th>
                 <th class="px-2.5 py-1.5">解包状态</th>
-                <th class="px-2.5 py-1.5">原包回收</th>
+                <th class="px-2.5 py-1.5">入库后清理</th>
                 <th class="px-2.5 py-1.5 text-right">操作</th>
               </tr>
             </thead>
@@ -335,14 +345,14 @@
                       :data-test="`retry-cleanup-job-${job.id}`"
                       @click="$emit('retry-cleanup', job.id)"
                     >
-                      重试回收原包
+                      {{ onlyProcessingCleanupFailed(job) ? '重试清理工作目录' : '重试回收原包' }}
                     </button>
                     <button
                       v-if="job.status === 'ingested' && job.cleanupStatus === 'failed'"
                       type="button"
                       class="btn-ghost px-2 py-0.5 text-xs text-muted hover:text-foreground"
                       :disabled="working"
-                      title="确认已手工处理或保留原包，关闭回收失败告警（不删文件）"
+                      title="确认已手工处理或决定保留相关文件，关闭此告警（不删文件）"
                       :data-test="`ack-cleanup-job-${job.id}`"
                       @click="$emit('ack-cleanup', job.id)"
                     >
@@ -375,12 +385,14 @@ import {
   formatArchiveBytes,
   formatJobFailureReason,
   formatManualEntryOption,
+  onlyProcessingCleanupFailed,
   isEntryUnpackOccupied,
   type LiveManualArchiveItem,
   type LiveStagingArchiveItem
 } from '../../utils/upstream-radar-formatters';
 
 interface ManualReconciliationCacheEntry {
+  pending?: Promise<void>;
   loading: boolean;
   loaded: boolean;
   error: string;
@@ -408,6 +420,7 @@ const props = withDefaults(
     loadingCreatorOptions: boolean;
     manualCacheResetToken: number;
     registeredSources?: string[];
+    refreshing?: boolean;
     working: boolean;
     scanning: boolean;
   }>(),
@@ -463,6 +476,7 @@ function formatUnpackJobStatus(status: UpstreamUnpackJobView['status']): string 
 }
 
 function formatUnpackCleanupStatus(job: UpstreamUnpackJobView): string {
+  if (onlyProcessingCleanupFailed(job)) return '工作目录清理失败';
   if (job.cleanupOutcome === 'already_absent') return '原包已不存在';
   if (job.cleanupOutcome === 'manual_acknowledged') return '已手工确认';
   switch (job.cleanupStatus) {
@@ -479,11 +493,11 @@ function formatUnpackCleanupStatus(job: UpstreamUnpackJobView): string {
   }
 }
 
+// Zero is an intentional "local only" choice when explicit. Null requires a new decision.
 const manualBindings = reactive<
-  Record<string, { source: string; creatorId: number; entryId: number; autoMatched: boolean }>
+  Record<string, { source: string; creatorId: number; entryId: number | null; explicit: boolean }>
 >({});
 const manualReconciliations = reactive<Record<string, ManualReconciliationCacheEntry>>({});
-const inflightReconciliationRequests = new Map<string, Promise<void>>();
 
 const mergedCreatorOptions = computed(() => {
   const map = new Map<number, string>();
@@ -504,7 +518,7 @@ function manualBinding(item: ScannedManualArchiveItem) {
       source: item.inferredSource?.trim().toLowerCase() || 'ecytt',
       creatorId: item.inferredCreatorId ?? 0,
       entryId: 0,
-      autoMatched: false
+      explicit: false
     };
   }
   return manualBindings[item.archivePath]!;
@@ -520,47 +534,37 @@ function manualCandidateState(item: ScannedManualArchiveItem): ManualReconciliat
   return manualReconciliations[reconciliationCacheKey(binding.source, binding.creatorId)] ?? EMPTY_MANUAL_CANDIDATES;
 }
 
-async function ensureManualCandidatesLoaded(source: string, creatorId: number): Promise<ReconciledUpstreamEntry[]> {
-  if (!creatorId || !source) return [];
+function loadManualCandidates(source: string, creatorId: number) {
   const key = reconciliationCacheKey(source, creatorId);
   const existing = manualReconciliations[key];
-  if (existing?.loaded && !existing.loading) {
-    return existing.entries;
-  }
-  const inflight = inflightReconciliationRequests.get(key);
-  if (inflight) {
-    await inflight;
-    return manualReconciliations[key]?.entries ?? [];
-  }
-  manualReconciliations[key] = {
+  if (existing) return existing;
+  // Every request updates its own object. A reset detaches that object, so a
+  // late response can neither overwrite the new entries nor release their lock.
+  const state = reactive<ManualReconciliationCacheEntry>({
     loading: true,
     loaded: false,
     error: '',
     entries: []
-  };
-  const promise = (async () => {
+  });
+  manualReconciliations[key] = state;
+  state.pending = (async () => {
     try {
       const rec = await fetchCreatorReconciliation(creatorId, source);
-      manualReconciliations[key] = {
-        loading: false,
-        loaded: true,
-        error: '',
-        entries: rec.buckets?.netMissing ?? []
-      };
+      state.entries = rec.buckets?.netMissing ?? [];
     } catch {
-      manualReconciliations[key] = {
-        loading: false,
-        loaded: true,
-        error: '该博主在此来源暂无雷达订阅，可直接仅入库',
-        entries: []
-      };
+      state.error = '未能读取待补条目，可重新扫描或选择仅入库';
     } finally {
-      inflightReconciliationRequests.delete(key);
+      state.loading = false;
+      state.loaded = true;
     }
   })();
-  inflightReconciliationRequests.set(key, promise);
-  await promise;
-  return manualReconciliations[key]?.entries ?? [];
+  return state;
+}
+
+// A failed staging task can still allow a manual fallback. The server checks
+// save intent and cloud receipts before accepting that explicit choice.
+function canBindManually(entry: ReconciledUpstreamEntry): boolean {
+  return (!entry.stagingStatus || entry.stagingStatus === 'failed') && !isEntryUnpackOccupied(entry);
 }
 
 async function loadManualCandidatesAndAutoSelect(item: ScannedManualArchiveItem): Promise<void> {
@@ -570,37 +574,30 @@ async function loadManualCandidatesAndAutoSelect(item: ScannedManualArchiveItem)
   const targetCreatorId = binding.creatorId;
   if (!targetCreatorId || !targetSource) return;
 
-  const entries = await ensureManualCandidatesLoaded(targetSource, targetCreatorId);
-  if (binding.source !== targetSource || binding.creatorId !== targetCreatorId || binding.entryId > 0) {
-    return;
-  }
-  // Never auto-select a radar entry when the archive collided with multiple same-order/same-filename tasks.
-  if (item.ambiguousTarget) {
+  const scan = props.scanResult;
+  const state = loadManualCandidates(targetSource, targetCreatorId);
+  await state.pending;
+  if (scan !== props.scanResult || state !== manualCandidateState(item) || binding.entryId === null) return;
+  const entries = state.entries;
+  if (binding.explicit) {
+    if (binding.entryId && !entries.some(entry => entry.entryId === binding.entryId && canBindManually(entry))) {
+      binding.entryId = null;
+    }
     return;
   }
   const orderNumber = extractArchiveOrderNumber(item.archiveName);
-  if (orderNumber === null) return;
-  const sameOrderEntries = entries.filter((entry) => entry.sourceOrder === orderNumber);
-  // Refuse auto-matching if multiple entries share this sourceOrder (even if one is already in-flight)
-  // or if the server marked orderCollision on the entry.
-  if (sameOrderEntries.length !== 1) return;
-  const [candidate] = sameOrderEntries;
-  if (
-    !candidate ||
-    candidate.stagingStatus ||
-    isEntryUnpackOccupied(candidate) ||
-    candidate.orderCollision
-  ) {
-    return;
-  }
-  binding.entryId = candidate.entryId;
-  binding.autoMatched = true;
+  // Count occupied siblings too. A changed suggestion needs confirmation.
+  const sameOrder = item.ambiguousTarget || orderNumber === null ? [] : entries.filter(e => e.sourceOrder === orderNumber);
+  const candidate = sameOrder.length === 1 ? sameOrder[0] : undefined;
+  const suggested = candidate && !candidate.orderCollision && !candidate.stagingStatus && !isEntryUnpackOccupied(candidate)
+    ? candidate.entryId : 0;
+  binding.entryId = binding.entryId && binding.entryId !== suggested ? null : suggested;
 }
 
 function handleManualTargetChange(item: ScannedManualArchiveItem): void {
   const binding = manualBinding(item);
   binding.entryId = 0;
-  binding.autoMatched = false;
+  binding.explicit = false;
   if (binding.creatorId > 0) {
     void loadManualCandidatesAndAutoSelect(item);
   }
@@ -610,7 +607,6 @@ function resetManualReconciliationCache(): void {
   for (const key of Object.keys(manualReconciliations)) {
     delete manualReconciliations[key];
   }
-  inflightReconciliationRequests.clear();
 }
 
 function hydrateInferredManualCandidates(result: UpstreamUnpackScanResult | null): void {
@@ -625,24 +621,33 @@ function hydrateInferredManualCandidates(result: UpstreamUnpackScanResult | null
 }
 
 watch(
-  () => props.manualCacheResetToken,
-  () => {
-    resetManualReconciliationCache();
-    hydrateInferredManualCandidates(props.scanResult);
-  }
-);
-
-watch(
-  () => props.scanResult,
-  (next) => {
+  [() => props.scanResult, () => props.manualCacheResetToken],
+  ([next, token], [previous, previousToken]) => {
+    if (previous && previous !== next) {
+      const current = new Map(next?.manualItems.map(item => [item.archivePath, item]));
+      for (const old of previous.manualItems) {
+        const item = current.get(old.archivePath);
+        if (item && !item.alreadyProcessed && item.size === old.size && item.mtimeMs === old.mtimeMs) continue;
+        delete manualBindings[old.archivePath];
+        if (item && !item.alreadyProcessed) manualBinding(item).entryId = null;
+      }
+    }
+    if (token !== previousToken) resetManualReconciliationCache();
     hydrateInferredManualCandidates(next);
   },
   { immediate: true }
 );
 
-function submitManualUnpack(item: LiveManualArchiveItem) {
+function canSubmitManual(item: LiveManualArchiveItem): boolean {
   const binding = manualBinding(item);
-  if (!binding.creatorId || props.working || item.isUnpacking || item.isProcessed) return;
+  const state = manualCandidateState(item);
+  if (!binding.creatorId || props.working || props.refreshing || item.isUnpacking || item.isProcessed || !state.loaded) return false;
+  return binding.entryId === 0 || state.entries.some(entry => entry.entryId === binding.entryId && canBindManually(entry));
+}
+
+function submitManualUnpack(item: LiveManualArchiveItem) {
+  if (!canSubmitManual(item)) return;
+  const binding = manualBinding(item);
   emit('unpack-manual', {
     item,
     source: binding.source,

@@ -44,9 +44,18 @@
         </label>
       </div>
       <div v-if="feed && !stale" class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
-        <span>筛选结果 {{ visibleUniqueCreatorCount }} 位博主 · {{ visibleEntryTotal }} 条</span>
+        <span>筛选结果 {{ visibleUniqueCreatorCount }} 位博主 · {{ visibleEntryTotal }} 条来源记录</span>
         <span v-if="selectionLimitWarning" class="order-last w-full text-amber-700 dark:text-amber-300 lg:order-none lg:ml-auto lg:w-auto" data-test="feed-selection-limit">
-          全选后本批共 {{ selectionLimitWarning.projectedCreatorCount }} 位博主，上限 {{ selectionLimitWarning.limit }} 位。建议缩小范围或分批。
+          全选后本批共 {{ selectionLimitWarning.projectedCreatorCount }} 位博主，上限 {{ selectionLimitWarning.limit }} 位。
+          <button
+            v-if="firstBatchItems.length"
+            type="button"
+            class="font-medium text-accent underline underline-offset-2"
+            data-test="feed-select-first-batch"
+            :disabled="busy"
+            @click="$emit('set-cart-entries', { items: firstBatchItems, checked: true })"
+          >勾选前 {{ selectionLimitWarning.limit }} 位的展开项</button>
+          <template v-else>建议缩小范围或分批。</template>
         </span>
         <button
           v-if="visibleEntryTotal"
@@ -66,23 +75,6 @@
         展开项含 {{ visibleDisplayedHistoricalCount }} 条历史旧账，可筛选「仅真新更」
       </div>
       <div v-if="!stale && feed?.totalEntries && inFlightBannerCount > 0" class="text-xs text-muted">另有 {{ inFlightBannerCount }} 条已在转存/解包流程中</div>
-    </div>
-    <div
-      v-if="feed && feedError"
-      class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300"
-      role="alert"
-      data-test="feed-refresh-error-banner"
-    >
-      <span>刷新待补新更总览失败：{{ feedError }}</span>
-      <button
-        type="button"
-        class="btn-ghost px-2 py-0.5 text-xs font-semibold"
-        :disabled="loading"
-        data-test="feed-refresh-retry-btn"
-        @click="$emit('refresh')"
-      >
-        重试加载
-      </button>
     </div>
 
     <!-- Loading / Error / Stale / Empty States -->
@@ -446,6 +438,7 @@ import type {
 } from '../../api/upstream-radar';
 import {
   computeProjectedBatchCreatorCount,
+  MAX_CART_ENTRIES,
   formatDateShort,
   formatUpstreamMediaBadge,
   isEntryUnnumbered,
@@ -748,6 +741,19 @@ const selectionLimitWarning = computed(() => {
   const batch = props.openStagingBatches.find(item => item.id === props.targetStagingBatchId);
   const projected = computeProjectedBatchCreatorCount(batch, [...props.cartItems, ...visibleAutoSelectableItems.value]);
   return projected.exceedsLimit ? projected : null;
+});
+
+// Only offer a shortcut for an empty new batch. Keep later groups for the
+// same creators in their original order, including matches on other sites.
+const firstBatchItems = computed(() => {
+  const limit = selectionLimitWarning.value?.limit;
+  if (!limit || props.targetStagingBatchId || props.cartItems.length) return [];
+  const creators = new Set<number>();
+  const items = visibleAutoSelectableItems.value.filter(({ creatorId }) => {
+    if (creators.size < limit) creators.add(creatorId);
+    return creators.has(creatorId);
+  });
+  return items.length <= MAX_CART_ENTRIES ? items : [];
 });
 
 function isCreatorAllAutoSelected(group: UpstreamPendingFeedCreatorGroup): boolean {

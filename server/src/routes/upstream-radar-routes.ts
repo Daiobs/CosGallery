@@ -99,8 +99,10 @@ export function createUpstreamRadarRouter(
     next();
   };
 
-  router.get('/summary', settingsRead, (_req, res) => {
-    res.json(current().getSummary());
+  router.get('/summary', settingsRead, async (_req, res) => {
+    const radar = current();
+    await radar.prepareRadarRead({ view: 'summary' });
+    res.json(radar.getSummary());
   });
 
   router.get('/sources', settingsRead, (_req, res) => {
@@ -200,14 +202,16 @@ export function createUpstreamRadarRouter(
     }
   );
 
-  router.get('/overview', settingsRead, (req, res) => {
+  router.get('/overview', settingsRead, async (req, res) => {
     const src = typeof req.query.source === 'string' && req.query.source.trim()
       ? sourceParam.parse(req.query.source)
       : undefined;
-    res.json({ items: current().getOverview(src) });
+    const radar = current();
+    await radar.prepareRadarRead({ view: 'overview', source: src });
+    res.json({ items: radar.getOverview(src) });
   });
 
-  router.get('/pending-feed', settingsRead, (req, res) => {
+  router.get('/pending-feed', settingsRead, async (req, res) => {
     const src =
       typeof req.query.source === 'string' && req.query.source.trim()
         ? sourceParam.parse(req.query.source.trim())
@@ -225,12 +229,15 @@ export function createUpstreamRadarRouter(
         ? recentDaysParam.parse(req.query.recentDays.trim())
         : undefined;
     const refresh = req.query.refresh === undefined ? false : booleanQueryParam.parse(req.query.refresh);
+    const radar = current();
+    await radar.prepareRadarRead({ source: src, refresh });
     res.json(
-      current().getPendingFeed({
+      radar.getPendingFeed({
         source: src,
         onlyNew,
         recentDays,
         refresh,
+        refreshStarted: refresh,
         excludeInFlight
       })
     );
@@ -365,6 +372,11 @@ export function createUpstreamRadarRouter(
 
   // Safe multi-source archive unpack console & write-only password vault routes
   const unpackJobStatusFilter = z.enum(['queued', 'unpacking', 'unpacked', 'ingested', 'failed', 'cancelled']);
+  const unpackJobsLimit = z.coerce.number().int().min(1).max(200);
+  const cleanupQuery = z.discriminatedUnion('cleanupFailures', [
+    z.object({ cleanupFailures: z.literal('include'), limit: z.string().pipe(unpackJobsLimit).optional() }).strict(),
+    z.object({ cleanupFailures: z.literal('only'), beforeId: z.string().regex(/^[1-9]\d*$/).pipe(positiveId.safe()).optional() }).strict()
+  ]);
 
   router.get('/unpack/settings', settingsRead, (_req, res) => {
     res.json(currentUnpacker().getSettings());
@@ -518,6 +530,18 @@ export function createUpstreamRadarRouter(
   );
 
   router.get('/unpack/jobs', settingsRead, (req, res) => {
+    if (req.query.cleanupFailures !== undefined || req.query.beforeId !== undefined) {
+      const query = cleanupQuery.parse(req.query);
+      const unpacker = currentUnpacker();
+      if (query.cleanupFailures === 'only') {
+        res.json(unpacker.listFailedCleanups(query.beforeId));
+        return;
+      }
+      const limit = query.limit ?? 50;
+      const jobs = unpacker.listJobs({ limit });
+      res.json({ jobs, cleanupFailures: unpacker.listFailedCleanups(undefined, jobs.length < limit ? jobs : undefined) });
+      return;
+    }
     const status =
       typeof req.query.status === 'string' && req.query.status.trim()
         ? (unpackJobStatusFilter.parse(req.query.status.trim()) as UpstreamUnpackJobStatus)
@@ -528,7 +552,7 @@ export function createUpstreamRadarRouter(
         : undefined;
     const limit =
       typeof req.query.limit === 'string' && req.query.limit.trim()
-        ? z.coerce.number().int().min(1).max(200).parse(req.query.limit)
+        ? unpackJobsLimit.parse(req.query.limit)
         : 50;
     res.json({ jobs: currentUnpacker().listJobs({ status, creatorId, limit }) });
   });

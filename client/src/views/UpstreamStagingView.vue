@@ -19,20 +19,21 @@
           >
             {{ loading ? '刷新中...' : '刷新状态' }}
           </button>
-          <div ref="moreMenuContainerRef" class="relative">
+          <div ref="moreMenuContainerRef" class="relative" @keydown="onMenuKeydown">
             <button
               type="button"
               class="btn-ghost text-xs"
               :aria-expanded="showMoreMenu"
               aria-haspopup="menu"
               data-test="staging-more-menu-btn"
-              @click="showMoreMenu = !showMoreMenu"
+              @click="toggleMoreMenu"
             >
               更多设置 ▾
             </button>
             <div
               v-if="showMoreMenu"
               role="menu"
+              aria-label="更多设置"
               data-test="staging-more-menu"
               class="absolute right-0 z-30 mt-1.5 w-52 rounded-lg border border-border bg-surface p-1.5 text-xs shadow-lg"
             >
@@ -40,6 +41,7 @@
                 v-if="!needsSetup"
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover"
                 :disabled="working"
                 data-test="open-staging-env-btn"
@@ -50,6 +52,7 @@
               <RouterLink
                 :to="{ name: 'settings', hash: '#archive-bridge-token' }"
                 role="menuitem"
+                tabindex="-1"
                 class="block rounded-md px-2.5 py-2 no-underline hover:bg-surface-hover"
                 data-test="goto-bridge-token-settings-link"
                 @click="showMoreMenu = false"
@@ -59,6 +62,7 @@
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover"
                 data-test="open-delivery-cache-btn"
                 @click="openDeliveryCacheModal"
@@ -79,7 +83,7 @@
         data-test="failed-cleanup-alert-banner"
       >
         <div class="font-semibold">
-          原压缩包回收失败（{{ failedCleanupJobs.length }} 项）：已入库作品不受影响，可随时点击重试回收原包。
+          {{ cleanupAlertLabel }}（{{ cleanupPage?.total ?? failedCleanupJobs.length }} 项）。已入库作品不受影响，可逐项重试。
         </div>
         <div
           v-for="job in failedCleanupJobs"
@@ -90,29 +94,44 @@
             <span class="font-mono font-semibold">#{{ job.id }}</span>
             <span class="ml-1.5 font-medium">{{ job.creatorName || `#${job.creatorId}` }}</span>
             <span class="ml-1.5 font-mono text-muted">{{ job.sourceArchiveName }}</span>
+            <span v-if="onlyProcessingCleanupFailed(job)" class="ml-2">原包已处理，工作目录清理失败</span>
             <span v-if="job.cleanupError" class="ml-2 text-red-700 dark:text-red-300">· {{ job.cleanupError }}</span>
           </div>
           <div class="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               class="btn-ghost px-2 py-0.5 text-xs font-semibold text-amber-800 dark:text-amber-200"
-              :disabled="working"
+              :disabled="working || loading || cleanupLoading"
               :data-test="`alert-retry-cleanup-job-${job.id}`"
               @click="handleRetryCleanup(job.id)"
             >
-              重试回收原包
+              {{ onlyProcessingCleanupFailed(job) ? '重试清理工作目录' : '重试回收原包' }}
             </button>
             <button
               type="button"
               class="btn-ghost px-2 py-0.5 text-xs text-muted hover:text-foreground"
-              :disabled="working"
-              title="若已手工移动、删除或打算保留原压缩包，可关闭此告警（不操作磁盘文件）"
+              :disabled="working || loading || cleanupLoading"
+              title="确认已手工处理或决定保留相关文件，关闭此告警（不删文件）"
               :data-test="`alert-ack-cleanup-job-${job.id}`"
               @click="handleAcknowledgeCleanup(job.id)"
             >
               确认已手工处理
             </button>
           </div>
+        </div>
+        <div v-if="cleanupPage?.hasMore || cleanupCursors.length" class="flex flex-wrap items-center gap-2">
+          <span role="status">{{ cleanupLoading ? '读取中…' : `第 ${cleanupCursors.length + 1} 页` }}</span>
+          <button
+            v-if="cleanupCursors.length" type="button" class="btn-ghost text-xs"
+            :disabled="working || loading || cleanupLoading" data-test="cleanup-failures-reload"
+            @click="loadCleanupPage('previous')"
+          >上一页</button>
+          <button
+            v-if="cleanupPage?.hasMore" type="button" class="btn-ghost text-xs"
+            :disabled="working || loading || cleanupLoading" data-test="cleanup-failures-more"
+            @click="loadCleanupPage('next')"
+          >下一页</button>
+          <span v-if="cleanupError">翻页失败，已保留当前页。{{ cleanupError }}</span>
         </div>
       </div>
 
@@ -200,6 +219,7 @@
         :loading-creator-options="loadingCreatorOptions"
         :manual-cache-reset-token="manualCacheResetToken"
         :registered-sources="registeredSources"
+        :refreshing="manualReadBlocked"
         :working="working"
         :scanning="scanning"
         @scan-inbox="handleScanInbox"
@@ -242,6 +262,7 @@
 
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
+import { useUpstreamActionMenu } from '../composables/useUpstreamActionMenu';
 import { RouterLink, useRouter } from 'vue-router';
 
 import {
@@ -251,6 +272,7 @@ import {
   cancelUpstreamStagingTasks,
   dismissStaleUpstreamUnpackJob,
   executeUpstreamUnpackItem,
+  fetchUpstreamCleanupFailures,
   fetchUpstreamDeliveries,
   fetchUpstreamOverview,
   fetchUpstreamSources,
@@ -267,6 +289,7 @@ import {
   scanUpstreamUnpackInbox,
   validateUpstreamUnpackEnv,
   type CancelUpstreamStagingBatchResult,
+  type CleanupFailurePage,
   type RetryUpstreamStagingTasksResult,
   type ScannedManualArchiveItem,
   type ScannedStagingArchiveItem,
@@ -289,10 +312,12 @@ import { useAdmissionRoute } from '../utils/admission-route';
 import {
   getAdmissionPipelineDirtyVersion,
   notifyAdmissionPipelineUpdated,
-  sharedAdmissionPipelineState
+  sharedAdmissionPipelineState,
+  UPSTREAM_RADAR_UPDATED_EVENT
 } from '../utils/admission-pipeline-events';
 import {
   formatJobFailureReason,
+  onlyProcessingCleanupFailed,
   transferredCancellationCount,
   normalizeArchivePathKey,
   type BatchUnpackProgressState,
@@ -303,12 +328,15 @@ import {
 // Guardrail 3: KeepAlive route scope isolation
 const authStore = useAuthStore(pinia);
 const { current: routeCurrent } = useAdmissionRoute('upstream-staging');
-let seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('staging');
+const pipelineVersion = computed(() => getAdmissionPipelineDirtyVersion('staging'));
+let readVersion = pipelineVersion.value;
 
 const loading = ref(false);
 const initialLoaded = ref(false);
 const refreshWarning = ref('');
 const scanWarning = ref('');
+const manualReadBlocked = computed(() => loading.value || Boolean(scanWarning.value));
+const staleScanMessage = '原始包区扫描未更新，请重新扫描后核对。';
 const receiptWarning = ref('');
 let refreshSeq = 0;
 let checkingReceipts = false;
@@ -319,8 +347,10 @@ const error = ref('');
 
 const showEnvModal = ref(false);
 const showDeliveryCacheModal = ref(false);
-const showMoreMenu = ref(false);
-const moreMenuContainerRef = ref<HTMLElement | null>(null);
+const {
+  open: showMoreMenu, container: moreMenuContainerRef, toggle: toggleMoreMenu,
+  onKeydown: onMenuKeydown, onOutsideClick: handleDocumentClick
+} = useUpstreamActionMenu();
 
 const batches = ref<UpstreamStagingBatchView[]>([]);
 const deliveries = ref<UpstreamDeliveryCacheView[]>([]);
@@ -385,23 +415,59 @@ function openDeliveryCacheModal() {
   showDeliveryCacheModal.value = true;
 }
 
-function handleDocumentClick(event: MouseEvent) {
-  if (!showMoreMenu.value) return;
-  const target = event.target;
-  if (!(target instanceof Node) || !moreMenuContainerRef.value?.contains(target)) {
-    showMoreMenu.value = false;
-  }
-}
-
-function handleDocumentKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && showMoreMenu.value) {
-    showMoreMenu.value = false;
-  }
-}
-
-const failedCleanupJobs = computed(() =>
-  jobs.value.filter((job) => job.status === 'ingested' && job.cleanupStatus === 'failed')
+const cleanupPage = ref<CleanupFailurePage>();
+const cleanupCursors = ref<number[]>([]);
+const cleanupLoading = ref(false);
+const cleanupError = ref('');
+let cleanupSeq = 0;
+let historySeq = 0;
+const failedCleanupJobs = computed(() => cleanupPage.value?.jobs ??
+  jobs.value.filter(job => job.status === 'ingested' && job.cleanupStatus === 'failed'));
+const cleanupAlertLabel = computed(() =>
+  cleanupPage.value?.hasMore || cleanupCursors.value.length || failedCleanupJobs.value.some(onlyProcessingCleanupFailed)
+    ? '入库后清理失败' : '原压缩包回收失败'
 );
+
+function invalidateCleanupRead() {
+  cleanupSeq++;
+  cleanupLoading.value = false;
+  cleanupError.value = '';
+}
+
+function acceptCleanupPage(page: CleanupFailurePage | undefined, cursors: number[] = []) {
+  cleanupPage.value = page;
+  cleanupCursors.value = cursors;
+  // A second tab may have resolved a failure. Refresh badges only, never rescan the inbox on pagination.
+  if (page && !working.value && routeCurrent.value && sharedAdmissionPipelineState.hasSummary &&
+      sharedAdmissionPipelineState.recycleFailedCount !== page.total) {
+    window.dispatchEvent(new CustomEvent(UPSTREAM_RADAR_UPDATED_EVENT));
+  }
+}
+
+async function loadCleanupPage(direction: 'previous' | 'next') {
+  if (cleanupLoading.value || loading.value || working.value) return;
+  const last = failedCleanupJobs.value.at(-1);
+  if (!last) return;
+  const cursors = direction === 'next' ? [...cleanupCursors.value, last.id] : cleanupCursors.value.slice(0, -1);
+  const seq = ++cleanupSeq;
+  cleanupLoading.value = true;
+  cleanupError.value = '';
+  try {
+    const next = await fetchUpstreamCleanupFailures(cursors.at(-1));
+    if (unmounted || seq !== cleanupSeq) return;
+    if (cursors.length && next.total && !next.jobs.length) {
+      // The requested page disappeared since the previous read. Re-anchor at the newest failure.
+      const first = await fetchUpstreamCleanupFailures();
+      if (!unmounted && seq === cleanupSeq) acceptCleanupPage(first);
+    } else {
+      acceptCleanupPage(next, cursors);
+    }
+  } catch (err) {
+    if (!unmounted && seq === cleanupSeq) cleanupError.value = formatError(err);
+  } finally {
+    if (!unmounted && seq === cleanupSeq) cleanupLoading.value = false;
+  }
+}
 
 const latestJobByStagingTaskId = computed(() => {
   const map = new Map<number, UpstreamUnpackJobView>();
@@ -571,8 +637,8 @@ function matchesInboxRoot(root: string) {
 function acceptInboxScan(scanned: UpstreamUnpackScanResult, skipManualCandidateReset = false) {
   if (!matchesInboxRoot(scanned.unpackInboxRoot)) return false;
   scanResult.value = scanned;
+  if (!skipManualCandidateReset || scanWarning.value) manualCacheResetToken.value++;
   scanWarning.value = '';
-  if (!skipManualCandidateReset) manualCacheResetToken.value++;
   return true;
 }
 
@@ -590,6 +656,12 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     options && typeof options === 'object' && 'skipManualCandidateReset' in options && options.skipManualCandidateReset
   );
   const seq = ++refreshSeq;
+  // A late response cannot acknowledge changes made in another tab during this read.
+  readVersion = pipelineVersion.value;
+  const current = () => !unmounted && seq === refreshSeq && readVersion === pipelineVersion.value;
+  const historyRequest = ++historySeq;
+  invalidateCleanupRead();
+  const scanAtStart = scanRequestSeq;
   const shouldRefreshScan = scanResult.value !== null;
   const settingsAtStart = settings.value;
   loading.value = true;
@@ -602,13 +674,13 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
       fetchUpstreamDeliveries(),
       fetchUpstreamUnpackSettings(),
       fetchUpstreamUnpackPasswords(),
-      fetchUpstreamUnpackJobs({ limit: 200 }),
+      fetchUpstreamUnpackJobs({ limit: 200, includeCleanupFailures: true }),
       typeof fetchUpstreamSources === 'function'
         ? fetchUpstreamSources().catch(() => ({ sources: [] }))
         : Promise.resolve({ sources: [] }),
       shouldRefreshScan ? readInboxQuietly() : null
     ]);
-    if (unmounted || seq !== refreshSeq) return;
+    if (!current()) return;
     refreshWarning.value = '';
     receiptWarning.value = '';
     batches.value = batchRes.batches;
@@ -620,16 +692,18 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
       settings.value = settingsRes;
     }
     passwords.value = passwordRes.items;
-    jobs.value = jobsRes.jobs;
+    if (historyRequest === historySeq) {
+      jobs.value = jobsRes.jobs;
+      acceptCleanupPage(jobsRes.cleanupFailures);
+    }
     if (sourcesRes && Array.isArray(sourcesRes.sources)) {
       registeredSources.value = sourcesRes.sources.map((s) => s.source);
     }
     initialLoaded.value = true;
-    seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('staging');
 
     // b2 polish #1: auto-scan inbox silently when active batches have staged/downloaded packages ready
     let scan = refreshedScan;
-    if (!shouldRefreshScan && settingsUnchanged) {
+    if (!shouldRefreshScan && settingsUnchanged && scanAtStart === scanRequestSeq) {
       const hasStagedOrDownloadedActiveBatch = batchRes.batches.some(
         (b) =>
           b.status !== 'completed' &&
@@ -642,12 +716,14 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
       }
     }
     // Compare both responses together. Another tab may have changed the inbox.
-    if (scan && !unmounted && seq === refreshSeq && scan.seq === scanRequestSeq) {
+    if (scan && current() && scan.seq === scanRequestSeq) {
       if (scan.scanned) acceptInboxScan(scan.scanned, skipManualCandidateReset);
-      else scanWarning.value = '原始包区扫描未更新，请重新扫描后核对。';
+        else scanWarning.value = staleScanMessage;
     }
   } catch (err) {
-    if (!unmounted && seq === refreshSeq) {
+    if (current()) {
+      // Leave accepted receipts visible but do not submit an old binding.
+      if (shouldRefreshScan && scanRequestSeq === scanAtStart + 1) scanWarning.value = staleScanMessage;
       if (preserveMessages) refreshWarning.value = '操作后的状态未更新，请刷新状态后再继续。';
       else error.value = formatError(err);
     }
@@ -666,7 +742,7 @@ async function checkPluginReceipts() {
   checkingReceipts = true;
   try {
     const { batches: next } = await fetchUpstreamStagingBatches();
-    if (unmounted || !routeCurrent.value || seq !== refreshSeq || working.value) return;
+    if (unmounted || !routeCurrent.value || seq !== refreshSeq || working.value || readVersion !== pipelineVersion.value) return;
     receiptWarning.value = '';
     const changed = next.length !== batches.value.length || next.some((b, i) => {
       const old = batches.value[i];
@@ -947,8 +1023,10 @@ async function handleInvalidateDelivery(subscriptionId: number) {
 }
 
 async function handleScanInbox() {
-  if (working.value) return;
+  if (working.value || !initialLoaded.value) return;
   const seq = ++scanRequestSeq;
+  const historyRequest = historySeq;
+  invalidateCleanupRead();
   working.value = true;
   scanning.value = true;
   error.value = '';
@@ -956,12 +1034,19 @@ async function handleScanInbox() {
   try {
     const [scanned, jobsRes] = await Promise.all([
       scanUpstreamUnpackInbox(),
-      fetchUpstreamUnpackJobs({ limit: 200 }).catch(() => null)
+      fetchUpstreamUnpackJobs({ limit: 200, includeCleanupFailures: true }).catch(() => null)
     ]);
     if (unmounted || seq !== scanRequestSeq) return;
     if (!acceptInboxScan(scanned)) return;
-    if (jobsRes) {
-      jobs.value = jobsRes.jobs;
+    if (historyRequest === historySeq) {
+      if (jobsRes) {
+        // Only a usable receipt supersedes a still-pending history read.
+        historySeq++;
+        jobs.value = jobsRes.jobs;
+        acceptCleanupPage(jobsRes.cleanupFailures);
+      } else {
+        scanWarning.value = '扫描已完成，解包记录未能更新，请刷新状态后核对。';
+      }
     }
     const ambiguousCount = scanned.manualItems.filter((item) => item.ambiguousTarget).length;
     notice.value =
@@ -971,6 +1056,7 @@ async function handleScanInbox() {
   } catch (err) {
     if (!unmounted && seq === scanRequestSeq) {
       error.value = formatError(err);
+      if (scanResult.value) scanWarning.value = staleScanMessage;
     }
   } finally {
     if (!unmounted) {
@@ -1146,7 +1232,7 @@ async function handleUnpackManual(payload: {
   entryId?: number;
 }) {
   const { item, source, creatorId, entryId } = payload;
-  if (!creatorId || working.value || item.isUnpacking || item.isProcessed) return;
+  if (!creatorId || working.value || manualReadBlocked.value || item.isUnpacking || item.isProcessed) return;
   working.value = true;
   activeUnpackingArchivePath.value = item.archivePath;
   error.value = '';
@@ -1180,7 +1266,9 @@ async function handleRetryCleanup(jobId: number) {
   try {
     const res = await retryUpstreamUnpackCleanup(jobId);
     if (unmounted) return;
-    if (res.job.cleanupOutcome === 'already_absent') {
+    if (onlyProcessingCleanupFailed(res.job)) {
+      notice.value = `原包已处理，工作目录清理仍失败。${res.job.cleanupError ?? ''}`;
+    } else if (res.job.cleanupOutcome === 'already_absent') {
       notice.value = `解包记录 #${jobId} 原压缩包已不存在，已归档回收记录（未触发删除）。`;
     } else if (res.job.cleanupOutcome === 'manual_acknowledged') {
       notice.value = `解包记录 #${jobId} 已标记为手工处理完成。`;
@@ -1349,24 +1437,25 @@ onMounted(() => {
   if (typeof document !== 'undefined') {
     window.addEventListener('focus', checkPluginReceipts);
     document.addEventListener('visibilitychange', checkPluginReceipts);
-    document.addEventListener('click', handleDocumentClick);
-    document.addEventListener('keydown', handleDocumentKeydown);
   }
   void refreshAll();
 });
 
+watch(
+  [routeCurrent, pipelineVersion, loading, working, showEnvModal, showDeliveryCacheModal],
+  ([active, version, ...blocked]) => {
+    if (active && version !== readVersion && !blocked.some(Boolean)) void refreshAll({ preserveMessages: true });
+  }
+);
+
 onActivated(() => {
-  const nextDirty = getAdmissionPipelineDirtyVersion('staging');
-  if (nextDirty !== seenPipelineDirtyVersion && !working.value && !loading.value) {
-    seenPipelineDirtyVersion = nextDirty;
-    void refreshAll({ preserveMessages: true });
-  } else if (initialLoaded.value) {
+  if (initialLoaded.value && readVersion === pipelineVersion.value) {
     void checkPluginReceipts();
   }
 });
 
 onDeactivated(() => {
-  showMoreMenu.value = false;
+  invalidateCleanupRead();
 });
 
 onBeforeUnmount(() => {
@@ -1375,8 +1464,6 @@ onBeforeUnmount(() => {
   if (typeof document !== 'undefined') {
     window.removeEventListener('focus', checkPluginReceipts);
     document.removeEventListener('visibilitychange', checkPluginReceipts);
-    document.removeEventListener('click', handleDocumentClick);
-    document.removeEventListener('keydown', handleDocumentKeydown);
   }
   if (batchUnpackProgress.value?.active) {
     batchUnpackProgress.value = {

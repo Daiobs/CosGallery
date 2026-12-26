@@ -490,7 +490,7 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
       { order: 8, cleanTitle: '星穹铁道 下篇' }, // Veto: 上篇 vs 下篇
       { order: 9, cleanTitle: '神里绫华 温泉篇' }, // Veto: loose substring must NOT match
       { order: 10, cleanTitle: 'Beta 独占套图' },
-      { order: 11, cleanTitle: '重复标题测试' } // Matches at most 1 of ecytt's 2 colliding entries -> max(2,1) = 2
+      { order: 11, cleanTitle: '重复标题测试' } // Two direct peers, but only one can join this entry's cluster.
     ]);
 
     const radar = new UpstreamRadarService(db);
@@ -540,7 +540,7 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
 
     // 4. Summary: unique creator counts, disjoint-source cluster dedup, and per-source bySource
     // Raw: ecytt=8, synth-beta=7 (sum=15).
-    // Overlaps: (ecytt#12 <-> beta#5) = 1 cluster, (ecytt#18 <-> beta#11) = 1 cluster (ecytt#19 stays separate!).
+    // Overlaps: #12/#5 count once. The three entries #18/#19/#11 count as two distinct clusters.
     // Expected cluster-deduplicated total = 15 - 2 = 13.
     const summaryBefore = radar.getSummary();
     expect(summaryBefore.subscribedCreators).toBe(1);
@@ -596,8 +596,36 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
     expect(summaryAfterCancel.pipeline?.unscheduledOwnedNetMissing).toBe(13);
     expect(findEntry(radar.getCreatorReconciliation(creatorId, 'synth-beta'), 5).hasInFlightPeerStaging).toBe(false);
 
+    // One scheduled cluster can block both direct peers, regardless of selection order.
+    const peerId = findEntry(betaRec, 11).entryId;
+    const sameTitle = [18, 19].map((order) => findEntry(ecyttRec, order).entryId);
+    const peerBatch = staging.createOrAppendBatch({ entryIds: [peerId] });
+    const sameTitleFeed = () => radar.getPendingFeed({ source: 'ecytt' }).creators
+      .flatMap((group) => group.entries).filter((entry) => sameTitle.includes(entry.entryId));
+    expect(radar.getSummary().pipeline?.unscheduledOwnedNetMissing).toBe(12);
+    const blocked = sameTitleFeed();
+    expect(blocked).toHaveLength(2);
+    for (const entry of blocked) {
+      expect(entry.hasInFlightPeerStaging).toBe(true);
+      expect(entry.peerMatches).toMatchObject([{ entryId: peerId, stagingBatchId: peerBatch.batch.id }]);
+    }
+    for (const entryIds of [sameTitle, [...sameTitle].reverse()]) {
+      expect(() => staging.createOrAppendBatch({ entryIds })).toThrowError(expect.objectContaining({
+        status: 409,
+        code: 'PEER_SOURCE_ALREADY_IN_FLIGHT',
+        details: expect.objectContaining({ skippedPeerInFlightCount: 2 })
+      }));
+    }
+    expect(radar.getSummary().pipeline?.stagingInFlightCount).toBe(1);
+    staging.cancelBatch(peerBatch.batch.id);
+    expect(radar.getSummary().pipeline?.unscheduledOwnedNetMissing).toBe(13);
+    expect(sameTitleFeed().map((entry) => entry.hasInFlightPeerStaging)).toEqual([false, false]);
+    const recovered = staging.createOrAppendBatch({ entryIds: sameTitle });
+    expect(recovered.createdCount).toBe(2);
+    staging.cancelBatch(recovered.batch.id);
+
     // 6. Once source A (ecytt#12) is confirmed/fulfilled locally:
-    //    - ecytt's reliableHighWaterMark advances to 12 while synth-beta's stays strictly independent (null)!
+    //    - the sites advance their own reliableHighWaterMark independently.
     //    - synth-beta's overlapping NO.005 moves out of netMissing into likelyOwnedUnaccepted (NEVER confirmedSatisfied)!
     const localWorkId = Number(
       db

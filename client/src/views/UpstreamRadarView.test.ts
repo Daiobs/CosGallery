@@ -4,13 +4,16 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import UpstreamRadarView from './UpstreamRadarView.vue';
-import { UPSTREAM_RADAR_UPDATED_EVENT, getAdmissionPipelineDirtyVersion } from '../utils/admission-pipeline-events';
+import RadarCreatorDetailPanel from '../components/upstream/RadarCreatorDetailPanel.vue';
+import { UPSTREAM_RADAR_UPDATED_EVENT, getAdmissionPipelineDirtyVersion, notifyAdmissionPipelineUpdated } from '../utils/admission-pipeline-events';
 
-async function mountRadar() {
+async function mountRadar(attachTo?: HTMLElement, keepAlive = false) {
   const StagingStub = defineComponent({ template: '<div data-test="staging-route-stub">Staging</div>' });
   const Shell = defineComponent({
     components: { RouterView },
-    template: '<div><RouterView /></div>'
+    template: keepAlive
+      ? '<div><RouterView v-slot="{ Component }"><KeepAlive><component :is="Component" /></KeepAlive></RouterView></div>'
+      : '<div><RouterView /></div>'
   });
   const router = createRouter({
     history: createMemoryHistory(),
@@ -28,7 +31,7 @@ async function mountRadar() {
   });
   await router.push('/creator-admission/radar');
   await router.isReady();
-  const wrapper = mount(RouterView, { global: { plugins: [router] } });
+  const wrapper = mount(RouterView, { attachTo, global: { plugins: [router] } });
   await flushPromises();
   return { wrapper, router };
 }
@@ -1874,6 +1877,47 @@ describe('UpstreamRadarView', () => {
     wrapper.unmount();
   });
 
+  it('navigates enabled maintenance actions and returns focus from the menu and source dialog', async () => {
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({ items: [] });
+    const { wrapper } = await mountRadar(document.body);
+    const trigger = wrapper.get<HTMLButtonElement>('[data-test=radar-maintenance-menu-btn]');
+    const press = async (key: string) => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      await flushPromises();
+    };
+    try {
+      trigger.element.focus();
+      await press('ArrowUp');
+      expect(document.activeElement).toBe(wrapper.get('[data-test=radar-help-btn]').element);
+      await press('ArrowDown');
+      expect(document.activeElement).toBe(wrapper.get('[data-test=feed-refresh-btn]').element);
+      expect(wrapper.get('[data-test=force-full-sync-btn]').attributes('disabled')).toBeDefined();
+      await press('ArrowDown');
+      const settings = wrapper.get<HTMLButtonElement>('[data-test=toggle-config-btn]');
+      expect(document.activeElement).toBe(settings.element);
+      settings.element.click();
+      await flushPromises();
+      expect(trigger.attributes('aria-expanded')).toBe('false');
+      expect(document.activeElement).toBe(wrapper.get('[data-test=source-config-panel]').element);
+      await press('Escape');
+      expect(document.activeElement).toBe(trigger.element);
+
+      await trigger.trigger('click');
+      await flushPromises();
+      expect(document.activeElement).toBe(wrapper.get('[data-test=feed-refresh-btn]').element);
+      await press('End');
+      expect(document.activeElement).toBe(wrapper.get('[data-test=radar-help-btn]').element);
+      await press('Home');
+      expect(document.activeElement).toBe(wrapper.get('[data-test=feed-refresh-btn]').element);
+      await press('Escape');
+      expect(document.activeElement).toBe(trigger.element);
+      expect(apiMocks.triggerUpstreamSync).not.toHaveBeenCalled();
+      expect(apiMocks.updateUpstreamSource).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it('Round 1 P2-3: dismisses maintenance and detail-panel dropdown menus on Escape/outside click and enforces mutual exclusion across detail menus', async () => {
     const { wrapper } = await mountRadar();
 
@@ -2129,6 +2173,135 @@ describe('UpstreamRadarView', () => {
     wrapper.unmount();
   });
 
+  it.each([false, true])('does not consume a staging change with an older radar read (early return: %s)', async early => {
+    let finish!: (response: unknown) => void;
+    apiMocks.fetchUpstreamOverview.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const { wrapper, router } = await mountRadar(undefined, true);
+    try {
+      await router.push('/creator-admission/staging');
+      notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
+      notifyAdmissionPipelineUpdated({ sourceTab: 'local' });
+      if (early) await router.push('/creator-admission/radar');
+      await flushPromises();
+      expect(apiMocks.fetchUpstreamOverview).toHaveBeenCalledTimes(1);
+      finish({ items: [] });
+      await flushPromises();
+      if (!early) {
+        expect(apiMocks.fetchUpstreamOverview).toHaveBeenCalledTimes(1);
+        await router.push('/creator-admission/radar');
+        await flushPromises();
+      }
+      expect(apiMocks.fetchUpstreamOverview).toHaveBeenCalledTimes(2);
+      expect(apiMocks.fetchUpstreamPendingFeed).toHaveBeenCalledTimes(2);
+      expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(2);
+      expect(wrapper.text()).toContain('SynthAlpha');
+      expect(apiMocks.triggerUpstreamSync).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('keeps a still-eligible selection when obsolete creator details arrive after a staging change', async () => {
+    const { wrapper, router } = await mountRadar(undefined, true);
+    try {
+      const checkbox = '[data-test="staging-check-2"]';
+      await wrapper.get(checkbox).setValue(true);
+      const detail = await apiMocks.fetchCreatorReconciliation.mock.results[0]!.value;
+      apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({ creators: [{ entries: detail.buckets.netMissing }] });
+      let finish!: (response: unknown) => void;
+      apiMocks.fetchCreatorReconciliation.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      await wrapper.findAll('aside button').find(b => b.text() === '刷新')!.trigger('click');
+      await flushPromises();
+      await router.push('/creator-admission/staging');
+      notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
+      finish({ ...detail, buckets: { ...detail.buckets, netMissing: [] } });
+      await flushPromises();
+      await router.push('/creator-admission/radar');
+      await flushPromises();
+      expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledTimes(3);
+      expect((wrapper.get(checkbox).element as HTMLInputElement).checked).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('keeps explicit confirmation opt-outs across pages when another tab refreshes the same subscription', async () => {
+    const detail = await apiMocks.fetchCreatorReconciliation.getMockImplementation()!(11, 'ecytt');
+    const entries = Array.from({ length: 31 }, (_, i) => ({
+      ...detail.buckets.likelyOwnedUnaccepted[0], entryId: i + 100, sourceOrder: i + 1, recommendedLocalWorkId: i + 200
+    }));
+    detail.buckets.likelyOwnedUnaccepted = entries;
+    detail.counts.likelyOwnedConfirmable = detail.counts.likelyOwnedUnaccepted = entries.length;
+    const { wrapper } = await mountRadar();
+    try {
+      await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
+      await wrapper.get('[data-test="confirm-select-130"]').setValue(false);
+      await wrapper.get('[data-test="entry-next-page"]').trigger('click');
+      await wrapper.get('[data-test="confirm-select-100"]').setValue(false);
+      notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
+      await flushPromises();
+      expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledTimes(2);
+      await wrapper.get('[data-test="confirm-all-legacy-btn"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[0]![1].items).toEqual(
+        entries.slice(1, -1).map(({ entryId, recommendedLocalWorkId }) => ({ entryId, localWorkId: recommendedLocalWorkId }))
+      );
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('resets manual approvals on every reread and scopes exclusions to one creator, site and subscription', async () => {
+    const rec = await apiMocks.fetchCreatorReconciliation.getMockImplementation()!(11, 'ecytt');
+    const item = rec.buckets.likelyOwnedUnaccepted[0];
+    rec.buckets.likelyOwnedUnaccepted.push({
+      ...item, entryId: 40, canOneClickConfirm: false, recommendedLocalWorkId: null, subKind: 'ambiguous_local_candidate',
+      candidates: [{ ...item.candidates[0], canAssignDirectly: true, localWorkId: 102 }]
+    });
+    const wrapper = mount(RadarCreatorDetailPanel, { props: {
+      reconciliation: rec, hasConfiguredDomain: true, busy: false, openStagingBatches: [], targetStagingBatchId: '',
+      confirmingRemoveSubId: null, confirmingIgnoreAllMissing: false
+    } });
+    try {
+      await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
+      const exact = wrapper.get<HTMLInputElement>('[data-test="confirm-select-1"]');
+      const manual = wrapper.get<HTMLInputElement>('[data-test="manual-select-40"]');
+      await exact.setValue(false);
+      await manual.setValue(true);
+      await wrapper.setProps({ reconciliation: { ...rec } });
+      expect(exact.element.checked).toBe(false);
+      expect(manual.element.checked).toBe(false);
+      for (const change of [{ creatorId: 12 }, { source: 'costuan' }, { subscriptionId: 99 }]) {
+        await wrapper.setProps({ reconciliation: { ...rec, ...change } });
+        expect(exact.element.checked).toBe(true);
+        await wrapper.setProps({ reconciliation: rec });
+        await exact.setValue(false);
+      }
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('consumes a late change once, leaving a failed refresh for explicit retry', async () => {
+    const { wrapper } = await mountRadar();
+    try {
+      notifyAdmissionPipelineUpdated({ sourceTab: 'radar' });
+      await flushPromises();
+      expect(apiMocks.fetchUpstreamOverview).toHaveBeenCalledTimes(1);
+      apiMocks.fetchUpstreamOverview.mockRejectedValueOnce(new Error('站点读取失败'));
+      notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
+      await flushPromises();
+      expect(wrapper.get('[data-test="radar-error"]').text()).toContain('站点读取失败');
+      expect(apiMocks.fetchUpstreamOverview).toHaveBeenCalledTimes(2);
+      await wrapper.get('[data-test="radar-error-retry-btn"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.fetchUpstreamOverview).toHaveBeenCalledTimes(3);
+      expect(wrapper.find('[data-test="radar-error"]').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it('refreshes local data from either explicit control without syncing or dirtying the other tabs', async () => {
     const { wrapper } = await mountRadar();
     const request = apiMocks.fetchUpstreamPendingFeed;
@@ -2266,22 +2439,116 @@ describe('UpstreamRadarView', () => {
     wrapper.unmount();
   });
 
-  it('previews the creator cap for expanded matches before selection without truncating the cart', async () => {
+  function mockOverLimitFeed() {
     localStorage.removeItem('cosgallery:radar-view-mode');
     const creators = Array.from({ length: 51 }, (_, i) => ({
-      subscriptionId: i + 1, creatorId: i + 1, creatorName: `Synth-${i + 1}`, source: 'ecytt', localWorkCount: 1,
+      subscriptionId: i + 2, creatorId: i + 2, creatorName: `Synth-${i + 2}`, source: 'ecytt', localWorkCount: 1,
       entries: [{ entryId: 1000 + i, sourceOrder: 1, cleanTitle: '样例新作', declaredImages: 10 }]
     }));
     apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({ creators, totalCreators: 51, totalEntries: 51 });
+  }
+
+  it('blocks stale feed actions on a partial reread failure and retains selections through retry', async () => {
+    mockOverLimitFeed();
+    const { wrapper } = await mountRadar();
+    try {
+      const find = (id: string) => wrapper.find(`[data-test="${id}"]`);
+      expect(find('feed-select-first-batch').exists()).toBe(true);
+      await find('feed-entry-check-1000').setValue(true);
+      await find('feed-entry-check-1001').setValue(true);
+      apiMocks.fetchUpstreamPendingFeed.mockRejectedValueOnce(new Error('feed offline'));
+      notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
+      await flushPromises();
+      expect(find('feed-select-all-visible-btn').exists()).toBe(false);
+      expect(find('feed-entry-check-1001').exists()).toBe(false);
+      expect(find('feed-error-state').text()).toContain('feed offline');
+      expect(find('cart-submit-btn').attributes('disabled')).toBeDefined();
+      await find('radar-view-mode-creators').trigger('click');
+      await flushPromises();
+      expect(find('cart-submit-btn').attributes('disabled')).toBeDefined();
+      expect(find('cart-clear-btn').attributes('disabled')).toBeUndefined();
+      expect(find('cart-review-warning').text()).toContain('重新读取');
+      await find('cart-submit-btn').trigger('click');
+      await find('radar-view-mode-feed').trigger('click');
+      await find('feed-retry-btn').trigger('click');
+      await flushPromises();
+      expect((find('feed-entry-check-1000').element as HTMLInputElement).checked).toBe(true);
+      expect((find('feed-entry-check-1001').element as HTMLInputElement).checked).toBe(true);
+      expect(find('cart-submit-btn').attributes('disabled')).toBeUndefined();
+      expect(apiMocks.createOrAppendUpstreamStagingBatch).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it.each(['offline', 'malformed'])('does not approve failed cart entries on a successful read of a different source (%s)', async failure => {
+    mockOverLimitFeed();
+    const first = (await apiMocks.fetchUpstreamSources.getMockImplementation()!()).sources[0];
+    apiMocks.fetchUpstreamSources.mockResolvedValue({ sources: [first, { ...first, source: 'synth-beta' }] });
+    const { wrapper } = await mountRadar();
+    try {
+      const get = (id: string) => wrapper.get(`[data-test="${id}"]`);
+      await get('feed-entry-check-1001').setValue(true);
+      if (failure === 'offline') apiMocks.fetchUpstreamPendingFeed.mockRejectedValueOnce(new Error('offline'));
+      else apiMocks.fetchUpstreamPendingFeed.mockResolvedValueOnce({});
+      notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
+      await flushPromises();
+      expect(get('feed-error-state').text()).toContain(failure === 'offline' ? 'offline' : '格式无效');
+      apiMocks.fetchUpstreamPendingFeed.mockResolvedValueOnce({ creators: [], totalEntries: 0 });
+      await get('radar-source-filter-synth-beta').trigger('click');
+      await flushPromises();
+      expect(get('cart-submit-btn').attributes('disabled')).toBeDefined();
+      await get('radar-source-filter-all').trigger('click');
+      await flushPromises();
+      expect(get('cart-submit-btn').attributes('disabled')).toBeUndefined();
+      expect((get('feed-entry-check-1001').element as HTMLInputElement).checked).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('previews the creator cap for expanded matches before selection without truncating the cart', async () => {
+    mockOverLimitFeed();
     const { wrapper } = await mountRadar();
     expect(wrapper.get('[data-test="feed-selection-limit"]').text()).toContain('51 位博主');
     expect(wrapper.get('[data-test="feed-selection-limit"]').text()).toContain('上限 50 位');
     expect(wrapper.find('[data-test="radar-cart-bar"]').exists()).toBe(false);
     await wrapper.get('[data-test="feed-select-all-visible-btn"]').trigger('click');
     expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 51 位博主');
+    expect(wrapper.find('[data-test="feed-select-first-batch"]').exists()).toBe(false);
     expect(wrapper.get('[data-test="cart-creator-limit-warning"]').text()).toContain('51 位博主');
+    expect(wrapper.get('[data-test="cart-creator-limit-warning"]').text()).not.toContain('改选新建批次');
     expect(apiMocks.createOrAppendUpstreamStagingBatch).not.toHaveBeenCalled();
     wrapper.unmount();
+  });
+
+  it('offers one explicit selection of the first eligible creators without dropping sources or submitting', async () => {
+    localStorage.removeItem('cosgallery:radar-view-mode');
+    const creators = Array.from({ length: 52 }, (_, i) => ({
+      subscriptionId: i + 1, creatorId: i + 1, creatorName: `Synth-${i + 1}`, source: 'ecytt', localWorkCount: 1,
+      entries: [{ entryId: 1000 + i, sourceOrder: 1, cleanTitle: '样例新作', declaredImages: 10, orderCollision: i === 0 }]
+    }));
+    // The second source for creator 2 comes after creator 52, with one collapsed item.
+    creators.push({ ...creators[1]!, subscriptionId: 99, source: 'costuan',
+      entries: Array.from({ length: 6 }, (_, i) => ({
+        entryId: 2000 + i, sourceOrder: 10 + i, cleanTitle: '同博主另一来源', declaredImages: 10, orderCollision: false
+      })) });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({ creators, totalCreators: 52, totalEntries: 58 });
+    const { wrapper } = await mountRadar();
+    try {
+      await wrapper.get('[data-test="feed-select-first-batch"]').trigger('click');
+      expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 50 位博主 · 55 条');
+      expect(wrapper.find('[data-test="feed-select-first-batch"]').exists()).toBe(false);
+      const checked = (id: number) => (wrapper.get(`[data-test="feed-entry-check-${id}"]`).element as HTMLInputElement).checked;
+      expect(checked(1000)).toBe(false);
+      expect(checked(1050)).toBe(true);
+      expect(checked(1051)).toBe(false);
+      expect(checked(2004)).toBe(true);
+      expect(wrapper.get('[data-test="cart-submit-btn"]').attributes('disabled')).toBeUndefined();
+      expect(apiMocks.createOrAppendUpstreamStagingBatch).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it('Phase 3: enforces 50-creator batch pre-check, shares cart across feed <-> creators, retains cart on enqueue error, and hides sticky cart bar when modals open', async () => {

@@ -125,12 +125,12 @@ pnpm build:docs
 
 `server/db/migrations/*.sql` 是按序迁移；`server/src/db/schema.ts` 及引用的子 schema 描述当前结构。新变化应新增兼容的增量迁移并保持快照一致，不改写已在真实数据库应用的迁移。
 
-迁移测试在副本或夹具数据库进行，覆盖升级、幂等、受支持恢复和异常拒绝。不能用删除迁移表、清空真实数据库或自动 down 解决开发不一致。恢复本地解压密码还需要对应 private key，见[密码设置](/local-ingest-password-settings)。
+迁移测试在副本或夹具数据库进行，覆盖升级、幂等、受支持恢复和异常拒绝。不能用删除迁移表、清空真实数据库或自动 down 解决开发不一致。恢复本地解压密码还需要对应 private key，见[解压密码与连接凭据](/security#解压密码与连接凭据)。
 
 ## 页面、插件与文档协作
 
 - 新正常路由以[入口与导航](/creator-admission-navigation)为准，旧入口只保留兼容。
 - 图库摘要与完整 Work 详情分工保持；Viewer 复用当前详情不等于跨路由永久缓存。
-- Script 的 CostuanArchiveManager 是独立仓库配套插件；服务端能力存在，不代表用户浏览器已经安装对应插件。
+- **CosGallery 多源转存助手**（`CosGalleryUpstreamStager`）由独立的 Script 仓库维护。通过 `/api/archive-bridge` 领取转存任务并回写进度。核对[桥接接口](/api)与实际加载的插件版本，勿将服务端构建成功当作扩展已安装或已重载。
 - 翻译键位于 `client/src/locales/`，修改共享界面文本时遵守现有语言键一致性测试。
 - 文档站复用 VitePress。修改 README 或当前指南时同步主页与导航；阶段性能和发布记录保留历史范围，不能改写旧测量为今天的结果。

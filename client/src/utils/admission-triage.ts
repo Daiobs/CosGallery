@@ -203,7 +203,7 @@ export function compareAdmissionCounts(
   const imageDelta = net.netImages - candidate.images;
   const videoDelta = net.videos - candidate.videos;
   if (imageDelta === 0 && videoDelta === 0) {
-    return { exactMatch: true, imageDelta: 0, videoDelta: 0, label: '正片数量一致' };
+    return { exactMatch: true, imageDelta: 0, videoDelta: 0, label: '与登记数量一致' };
   }
   const parts: string[] = [];
   if (imageDelta !== 0) parts.push(`${imageDelta > 0 ? '+' : ''}${imageDelta} 图`);
@@ -212,7 +212,7 @@ export function compareAdmissionCounts(
     exactMatch: false,
     imageDelta,
     videoDelta,
-    label: `待入库比已有 ${parts.join(' / ')}`
+    label: `待入库比登记数 ${parts.join(' / ')}`
   };
 }
 

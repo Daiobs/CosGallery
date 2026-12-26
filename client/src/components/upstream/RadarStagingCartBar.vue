@@ -7,10 +7,10 @@
     data-test="radar-cart-bar"
   >
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="min-w-0 flex-1 space-y-1">
+      <div class="cart-summary min-w-0 space-y-1">
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold text-foreground" data-test="cart-summary-text">
-            已选 {{ selectedCreatorCount }} 位博主 · {{ cartItems.length }} 条
+            已选 {{ selectedCreatorCount }} 位博主 · {{ cartItems.length }} 条来源记录
           </span>
           <span
             v-if="sourceBreakdown.length >= 2"
@@ -32,19 +32,25 @@
             data-test="cart-target-batch-select"
             @change="$emit('update:targetStagingBatchId', ($event.target as HTMLSelectElement).value)"
           >
-            <option value="">自动新建今日批次（每批最多 50 位博主）</option>
+            <option value="">今日新批次（最多 50 位博主）</option>
             <option v-for="b in openStagingBatches" :key="b.id" :value="b.id">
               追加到 {{ b.id }}（{{ b.creatorCount }}/{{ b.maxCreators }} 博主）
             </option>
           </select>
         </div>
+        <p v-if="needsReview" class="m-0 text-amber-700 dark:text-amber-300" role="status" data-test="cart-review-warning">
+          部分勾选项未能核对，请重新读取相关站点或打开对应博主核对后再加入批次。
+        </p>
+        <p v-if="sourceBreakdown.length >= 2" class="m-0 text-muted" data-test="cart-peer-policy">
+          同批跨站重合时，默认按提交顺序防重。实际加入数以回执为准。
+        </p>
         <p
           v-if="projection.exceedsLimit"
           class="m-0 font-semibold text-red-600 dark:text-red-400"
           role="alert"
           data-test="cart-creator-limit-warning"
         >
-          超出单批博主上限：合并后将达到 {{ projection.projectedCreatorCount }} 位博主（上限 {{ projection.limit }} 位），请改选新建批次或减少勾选。
+          本批共 {{ projection.projectedCreatorCount }} 位博主，超过上限 {{ projection.limit }} 位。{{ selectedTargetBatch ? '请减少勾选或改选新建批次。' : '请减少勾选，分批提交。' }}
         </p>
         <p
           v-if="exceedsEntryLimit"
@@ -93,7 +99,7 @@
         </div>
       </div>
 
-      <div class="flex shrink-0 flex-wrap items-center gap-2">
+      <div class="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2">
         <button
           type="button"
           class="btn-ghost px-2.5 py-1 text-xs"
@@ -106,7 +112,7 @@
         <button
           type="button"
           class="btn-primary px-3 py-1.5 text-xs font-semibold"
-          :disabled="busy || cartItems.length === 0 || projection.exceedsLimit || exceedsEntryLimit || unsupportedSourcesInCart.length > 0 || unnumberedItemsInCart.length > 0"
+          :disabled="busy || needsReview || cartItems.length === 0 || projection.exceedsLimit || exceedsEntryLimit || unsupportedSourcesInCart.length > 0 || unnumberedItemsInCart.length > 0"
           data-test="cart-submit-btn"
           @click="$emit('submit')"
         >
@@ -122,10 +128,9 @@ import { computed } from 'vue';
 import type { SkippedAmbiguousStagingTarget, UpstreamStagingBatchView } from '../../api/upstream-radar';
 import {
   computeProjectedBatchCreatorCount,
+  MAX_CART_ENTRIES,
   type RadarCartItem
 } from '../../utils/upstream-radar-formatters';
-
-const MAX_CART_ENTRIES = 2000;
 
 const props = withDefaults(
   defineProps<{
@@ -150,6 +155,7 @@ defineEmits<{
   (e: 'switch-to-new-batch'): void;
 }>();
 
+const needsReview = computed(() => props.cartItems.some(item => item.needsReview));
 const selectedCreatorCount = computed(() => {
   const ids = new Set<number>();
   for (const item of props.cartItems) {
@@ -199,6 +205,10 @@ const ambiguousSampleText = computed(() =>
   position: sticky;
   bottom: 0.75rem;
   z-index: 40;
+}
+
+.cart-summary {
+  flex: 1 1 19rem;
 }
 
 @media (max-width: 767.98px) {

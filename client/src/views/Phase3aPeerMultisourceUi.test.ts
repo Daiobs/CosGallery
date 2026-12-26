@@ -648,10 +648,14 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & R
     expect(wrapper.find('[data-test="feed-entry-peer-badge-201"]').exists()).toBe(true);
 
     // Select both 101 & 201 and submit -> hits 201 partial skip!
+    expect(wrapper.get('[data-test="pending-feed-toolbar"]').text()).toContain('条来源记录');
     await wrapper.get('[data-test="feed-entry-check-101"]').setValue(true);
+    expect(wrapper.find('[data-test="cart-peer-policy"]').exists()).toBe(false);
     await wrapper.get('[data-test="feed-entry-check-201"]').setValue(true);
     await flushPromises();
     expect(wrapper.find('[data-test="cart-source-breakdown"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="cart-peer-policy"]').text()).toContain('提交顺序');
+    expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('2 条来源记录');
 
     await wrapper.get('[data-test="cart-submit-btn"]').trigger('click');
     await flushPromises();
@@ -661,6 +665,8 @@ describe('Phase 3A: Peer multi-source UI, deduped sidebar, mixed-source cart & R
     });
     // [P1-1]: 201 partial skip displays peer-skip-notice & force-peer-duplicate-btn AND keeps entry 201 checked!
     expect(wrapper.find('[data-test="peer-skip-notice"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="peer-skip-notice"]').text()).toContain('跨站防重');
+    expect(wrapper.find('[data-test="cart-peer-policy"]').exists()).toBe(false);
     expect(wrapper.find('[data-test="force-peer-duplicate-btn"]').exists()).toBe(true);
     expect((wrapper.get('[data-test="feed-entry-check-201"]').element as HTMLInputElement).checked).toBe(true);
     expect((wrapper.get('[data-test="feed-entry-check-101"]').element as HTMLInputElement).checked).toBe(false);

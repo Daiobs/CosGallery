@@ -14,7 +14,7 @@
           >
             {{ syncing ? '检查中…' : '检查上游' }}
           </button>
-          <div ref="maintenanceMenuContainerRef" class="relative">
+          <div ref="maintenanceMenuContainerRef" class="relative" @keydown="onMenuKeydown">
             <button
               type="button"
               class="btn-ghost px-2.5 py-1.5 text-xs"
@@ -22,19 +22,21 @@
               aria-haspopup="menu"
               :aria-expanded="showMaintenanceMenu"
               data-test="radar-maintenance-menu-btn"
-              @click="showMaintenanceMenu = !showMaintenanceMenu"
+              @click="toggleMaintenanceMenu"
             >
               更多维护 ▾
             </button>
             <div
               v-if="showMaintenanceMenu"
               role="menu"
+              aria-label="更多维护"
               data-test="radar-maintenance-menu"
               class="absolute right-0 z-30 mt-1.5 w-60 max-w-[80vw] rounded-lg border border-border bg-surface p-1.5 text-xs shadow-lg"
             >
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
                 :disabled="busy"
                 data-test="feed-refresh-btn"
@@ -46,6 +48,7 @@
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
                 :disabled="viewActionsBlocked || !hasConfiguredDomain || overview.length === 0"
                 data-test="force-full-sync-btn"
@@ -56,6 +59,7 @@
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
                 :disabled="busy"
                 data-test="toggle-config-btn"
@@ -66,6 +70,7 @@
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
                 :disabled="viewActionsBlocked || !hasConfiguredDomain"
                 data-test="open-cold-start-btn"
@@ -76,6 +81,7 @@
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
                 :disabled="viewActionsBlocked || ownedOverviewItems.length === 0"
                 data-test="open-global-backlog-btn"
@@ -92,6 +98,7 @@
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full rounded-md px-2.5 py-2 text-left hover:bg-surface-hover"
                 data-test="radar-help-btn"
                 @click="showMaintenanceMenu = false; showHelpModal = true"
@@ -261,7 +268,7 @@
       >
         <div class="space-y-0.5">
           <div>
-            已自动防重跳过 <strong>{{ lastPeerSkipEntries.length }}</strong> 条跨站已在途条目（已保留购物车勾选，避免误重复转存）：
+            跨站防重跳过 <strong>{{ lastPeerSkipEntries.length }}</strong> 条来源记录。请核对已加入批次或正在解包的对应条目。
           </div>
           <div class="text-[0.72rem] text-amber-800/90 dark:text-amber-200/90">
             {{ formatPeerSkipEntriesSummary(lastPeerSkipEntries) }}
@@ -546,7 +553,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue';
+import { useUpstreamActionMenu } from '../composables/useUpstreamActionMenu';
 import { RouterLink } from 'vue-router';
 
 import { RequestError } from '../api/http';
@@ -624,8 +632,9 @@ function readStoredRadarViewMode(): RadarViewMode {
 }
 
 // Guardrail 3: KeepAlive route scope isolation
-useAdmissionRoute('upstream-radar');
-let seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('radar');
+const { current: routeCurrent } = useAdmissionRoute('upstream-radar');
+const pipelineVersion = computed(() => getAdmissionPipelineDirtyVersion('radar'));
+let readVersion = pipelineVersion.value;
 
 function emitRadarUpdated(actionableBadgeCount?: number) {
   notifyAdmissionPipelineUpdated({
@@ -644,7 +653,8 @@ const loadedPendingFeedSource = ref<string | null>(null);
 const sourceLoadFailed = ref(false);
 const sources = ref<UpstreamSourceSummary[]>([]);
 const overview = ref<UpstreamRadarOverviewItem[]>([]);
-const pendingFeed = ref<UpstreamPendingFeedResult | null>(null);
+// The feed is replaced as a whole. Selections and filters live outside the response.
+const pendingFeed = shallowRef<UpstreamPendingFeedResult | null>(null);
 const pendingFeedLoading = ref(false);
 const pendingFeedError = ref('');
 const hasLoadedOnce = ref(false);
@@ -688,8 +698,10 @@ const targetStagingBatchId = ref('');
 const lastEnqueuedBatchId = ref<string | null>(null);
 
 // Progressive disclosure modals & menus
-const showMaintenanceMenu = ref(false);
-const maintenanceMenuContainerRef = ref<HTMLElement | null>(null);
+const {
+  open: showMaintenanceMenu, container: maintenanceMenuContainerRef, toggle: toggleMaintenanceMenu,
+  onKeydown: onMenuKeydown, onOutsideClick: handleDocumentClick
+} = useUpstreamActionMenu();
 const showHelpModal = ref(false);
 const showConfig = ref(false);
 const showColdStart = ref(false);
@@ -968,14 +980,14 @@ function removeEntryIdsFromCart(entryIds: readonly number[]) {
   }
 }
 
-function pruneCartAgainstPendingFeed(
+function reconcileCartWithPendingFeed(
   feedResult: UpstreamPendingFeedResult | null,
   latestOverview: readonly UpstreamRadarOverviewItem[],
   requestFilterSrc: string | undefined
 ) {
-  if (!feedResult || cartSelection.value.size === 0) return;
+  if (cartSelection.value.size === 0) return;
   const eligibleIds = new Set<number>();
-  for (const group of feedResult.creators) {
+  for (const group of feedResult?.creators ?? []) {
     for (const entry of group.entries) {
       if (!entry.stagingStatus && !isEntryUnpackOccupied(entry) && !isEntryUnnumbered(entry)) {
         eligibleIds.add(entry.entryId);
@@ -1002,6 +1014,13 @@ function pruneCartAgainstPendingFeed(
     if (ovItem && !isOwnedItem(ovItem)) {
       continue;
     }
+    // Keep unverified selections across failures. Only the matching source
+    // or a successful read of the same subscription can revalidate them.
+    if (!feedResult) {
+      item.needsReview = true;
+      continue;
+    }
+    if (item.needsReview) delete item.needsReview;
     if (!eligibleIds.has(entryId)) {
       next.delete(entryId);
       changed = true;
@@ -1239,10 +1258,11 @@ function selectConfirmedBatch(batch: UpstreamStagingBatchView) {
 
 async function loadStagingBatchesQuiet() {
   const seq = ++stagingBatchesSeq;
+  const version = pipelineVersion.value;
   try {
     const res = await fetchUpstreamStagingBatches();
     // A late initial list must not clear the batch selected after enqueue.
-    if (seq === stagingBatchesSeq) stagingBatches.value = res.batches;
+    if (seq === stagingBatchesSeq && version === pipelineVersion.value) stagingBatches.value = res.batches;
   } catch {
     // Best-effort refresh for batch selector.
   }
@@ -1251,7 +1271,7 @@ async function loadStagingBatchesQuiet() {
 async function fetchPendingFeedOutcome(
   filterSrc: string | undefined,
   refresh: boolean
-): Promise<{ ok: true; data: UpstreamPendingFeedResult | null } | { ok: false; error: string }> {
+): Promise<{ ok: true; data: UpstreamPendingFeedResult } | { ok: false; error: string }> {
   try {
     const res = await fetchUpstreamPendingFeed({
       ...(filterSrc ? { source: filterSrc } : {}),
@@ -1261,18 +1281,20 @@ async function fetchPendingFeedOutcome(
     if (res && Array.isArray(res.creators)) {
       return { ok: true, data: res };
     }
-    if (refresh) return { ok: false, error: '本地待补列表格式无效，请重试加载。' };
-    return { ok: true, data: null };
+    return { ok: false, error: '本地待补列表格式无效，请重试加载。' };
   } catch (cause) {
     return {
       ok: false,
-      error: cause instanceof Error ? cause.message : '加载待补新更总览失败'
+      error: cause instanceof Error && cause.message ? cause.message : '加载待补新更总览失败'
     };
   }
 }
 
 async function loadAll(refresh = false) {
   const seq = ++loadAllSeq;
+  // Consume only changes known at dispatch. On failure the user can retry.
+  readVersion = pipelineVersion.value;
+  const current = () => seq === loadAllSeq && readVersion === pipelineVersion.value;
   // Invalidate any in-flight per-creator reconciliation request so stale failures cannot write back after loadAll starts.
   selectCreatorSeq += 1;
   detailLoading.value = false;
@@ -1284,15 +1306,15 @@ async function loadAll(refresh = false) {
   confirmingRemoveSubId.value = null;
   confirmingBatchRemoveRoster.value = false;
   confirmingIgnoreAllMissing.value = false;
+  const filterSrc = activeSourceFilterParam.value;
   try {
-    const filterSrc = activeSourceFilterParam.value;
     const targetFilterKey = filterSrc ?? 'all';
     const [feedOutcome, srcRes, ovRes] = await Promise.all([
       fetchPendingFeedOutcome(filterSrc, refresh),
       fetchUpstreamSources(),
       fetchUpstreamOverview(filterSrc)
     ]);
-    if (seq !== loadAllSeq) return;
+    if (!current()) return;
     if (refresh && !feedOutcome.ok) throw new Error(feedOutcome.error);
     // A read updates the badges without marking staging or admission dirty.
     if (refresh) window.dispatchEvent(new CustomEvent(UPSTREAM_RADAR_UPDATED_EVENT));
@@ -1311,18 +1333,15 @@ async function loadAll(refresh = false) {
     sourceLoadFailed.value = false;
     sourceLoadError.value = '';
     hasLoadedOnce.value = true;
-    seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('radar');
 
     if (feedOutcome.ok) {
       pendingFeed.value = feedOutcome.data;
-      loadedPendingFeedSource.value = feedOutcome.data ? targetFilterKey : null;
+      loadedPendingFeedSource.value = targetFilterKey;
       pendingFeedError.value = '';
     } else {
       pendingFeedError.value = feedOutcome.error;
-      if (loadedPendingFeedSource.value !== targetFilterKey) {
-        pendingFeed.value = null;
-        loadedPendingFeedSource.value = null;
-      }
+      pendingFeed.value = null;
+      loadedPendingFeedSource.value = null;
     }
 
     if (activeCreatorGroup.value === 'owned' && ownedOverviewItems.value.length === 0 && rosterOnlyOverviewItems.value.length > 0) {
@@ -1337,7 +1356,7 @@ async function loadAll(refresh = false) {
     }
 
     // Prune cart ONLY after latest ovRes.items arrives and strictly under THIS request's `filterSrc`
-    pruneCartAgainstPendingFeed(feedOutcome.ok ? feedOutcome.data : null, ovRes.items, filterSrc);
+    reconcileCartWithPendingFeed(feedOutcome.ok ? feedOutcome.data : null, ovRes.items, filterSrc);
 
     const candidates = filteredOverview.value.length > 0 ? filteredOverview.value : ovRes.items;
     if (candidates.length > 0) {
@@ -1358,8 +1377,9 @@ async function loadAll(refresh = false) {
       detailLoading.value = false;
     }
   } catch (cause) {
-    if (seq !== loadAllSeq) return;
+    if (!current()) return;
     const msg = cause instanceof Error ? cause.message : '加载追更雷达数据失败';
+    reconcileCartWithPendingFeed(null, overview.value, filterSrc);
     sourceLoadFailed.value = true;
     sourceLoadError.value = msg;
     error.value = msg;
@@ -1382,6 +1402,7 @@ async function selectCreator(
     return;
   }
   const seq = ++selectCreatorSeq;
+  const version = pipelineVersion.value;
   const previousCreatorId = selectedCreatorId.value;
   selectedCreatorId.value = creatorId;
   confirmingRemoveSubId.value = null;
@@ -1442,7 +1463,7 @@ async function selectCreator(
       passSubId !== undefined
         ? await fetchCreatorReconciliation(creatorId, targetSource, passSubId)
         : await fetchCreatorReconciliation(creatorId, targetSource);
-    if (seq !== selectCreatorSeq) return;
+    if (seq !== selectCreatorSeq || version !== pipelineVersion.value) return;
     reconciliation.value = nextRec ? { ...nextRec } : null;
     detailError.value = '';
     if (nextRec) {
@@ -1463,6 +1484,8 @@ async function selectCreator(
             : item.creatorId === nextRec.creatorId && item.source === nextRec.source;
         if (belongsToCurrentSub && !validIds.has(entryId)) {
           staleIds.push(entryId);
+        } else if (belongsToCurrentSub && item.needsReview) {
+          delete item.needsReview;
         }
       }
       if (staleIds.length > 0) {
@@ -1470,7 +1493,7 @@ async function selectCreator(
       }
     }
   } catch (cause) {
-    if (seq !== selectCreatorSeq) return;
+    if (seq !== selectCreatorSeq || version !== pipelineVersion.value) return;
     const msg = cause instanceof Error ? cause.message : '读取博主对账详情失败';
     detailError.value = msg;
     error.value = msg;
@@ -1487,20 +1510,6 @@ function retrySelectCurrentCreator() {
     ...(selectedDetailSource.value ? { source: selectedDetailSource.value } : {}),
     ...(selectedSubscriptionId.value !== null ? { subscriptionId: selectedSubscriptionId.value } : {})
   });
-}
-
-function handleDocumentClick(event: MouseEvent) {
-  if (!showMaintenanceMenu.value) return;
-  const target = event.target;
-  if (!(target instanceof Node) || !maintenanceMenuContainerRef.value?.contains(target)) {
-    showMaintenanceMenu.value = false;
-  }
-}
-
-function handleDocumentKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && showMaintenanceMenu.value) {
-    showMaintenanceMenu.value = false;
-  }
 }
 
 function clearFeedbackMessages(options: { preserveSourceError?: boolean } = {}) {
@@ -1837,7 +1846,7 @@ async function enqueueSelectedToStaging(
       ` ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
       (res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : '') +
       (res.skippedPeerInFlightCount && res.skippedPeerInFlightCount > 0
-        ? `，自动跳过他站已在途 ${res.skippedPeerInFlightCount} 条并保留勾选`
+        ? `，跨站防重跳过 ${res.skippedPeerInFlightCount} 条`
         : '') +
       (res.skippedIneligibleCount && res.skippedIneligibleCount > 0
         ? `，跳过已忽略/已核销 ${res.skippedIneligibleCount} 条`
@@ -1872,7 +1881,7 @@ async function enqueueSelectedToStaging(
 
 async function enqueueCartToStaging(options: { allowPeerDuplicate?: boolean } = {}) {
   const items = cartItems.value;
-  if (items.length === 0) return;
+  if (viewActionsBlocked.value || !items.length || items.some(item => item.needsReview)) return;
   const uniqueSources = new Set(items.map((item) => item.source));
   // Pass `null` when mixed-source so enqueueSelectedToStaging NEVER injects reconciliation.value?.source!
   const singleSource = uniqueSources.size === 1 ? [...uniqueSources][0]! : null;
@@ -1951,7 +1960,7 @@ async function enqueueWholeCreatorToStaging(
       ` ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
       (res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : '') +
       (res.skippedPeerInFlightCount && res.skippedPeerInFlightCount > 0
-        ? `，自动跳过他站已在途 ${res.skippedPeerInFlightCount} 条`
+        ? `，跨站防重跳过 ${res.skippedPeerInFlightCount} 条`
         : '') +
       (res.skippedUnnumberedCount && res.skippedUnnumberedCount > 0
         ? `，跳过无编号条目 ${res.skippedUnnumberedCount} 条（请手动解包）`
@@ -2553,28 +2562,12 @@ async function removeCurrentSubscription() {
 }
 
 onMounted(() => {
-  if (typeof document !== 'undefined') {
-    document.addEventListener('click', handleDocumentClick);
-    document.addEventListener('keydown', handleDocumentKeydown);
-  }
   void Promise.all([loadAll(), loadStagingBatchesQuiet()]);
 });
 
-onActivated(() => {
-  const nextDirty = getAdmissionPipelineDirtyVersion('radar');
-  if (nextDirty !== seenPipelineDirtyVersion && !busy.value) {
+watch([routeCurrent, busy, pipelineVersion], ([active, blocked, version]) => {
+  if (active && !blocked && version !== readVersion) {
     void Promise.all([loadAll(), loadStagingBatchesQuiet()]);
-  }
-});
-
-onDeactivated(() => {
-  showMaintenanceMenu.value = false;
-});
-
-onBeforeUnmount(() => {
-  if (typeof document !== 'undefined') {
-    document.removeEventListener('click', handleDocumentClick);
-    document.removeEventListener('keydown', handleDocumentKeydown);
   }
 });
 </script>

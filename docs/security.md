@@ -29,7 +29,7 @@ CosGallery 当前面向本机与受控自托管环境。继承的密码保护不
 
 `/api/archive-bridge` 在全局 JSON 解析和普通网页认证/变更中间件之前注册，单独要求 loopback 连接、拒绝携带代理转发头（`Forwarded`、`X-Forwarded-*`、`X-Real-IP`），仅允许受支持的浏览器扩展来源（`chrome-extension://[a-p]{32}` 与 `moz-extension://` UUID，不发送通配 `Access-Control-Allow-Origin: *`）或不含网页来源头的本机后台请求，并对严格 `OPTIONS` 预检、失败鉴权及已认证请求实施分级限流。令牌支持可选有效期与显式撤销（未配置元数据的既有令牌保持向后兼容），但仍不应把连接令牌当作可公开信息，也不要把 bridge 代理到公网。
 
-插件会在用户授权流程内访问 Costuan 和网盘；这与仅浏览本地图册不同。资料留存不等于批准下载，部分来源证据也不能绕过完整目录核验、活动 claim 和明确任务范围。
+在 **设置 → 安全与访问** 中为 CosGallery 多源转存助手生成专用桥接密钥。该密钥仅在生成时显示，轮换后旧密钥立即失效，需要更新插件配置。Companion 只读授权和网页登录密码不能用于领取转存任务。
 
 ## 限定文件夹分享
 
@@ -49,9 +49,9 @@ CosGallery 当前面向本机与受控自托管环境。继承的密码保护不
 
 ## 解压密码与连接凭据
 
-解压密码是只写不读的入库配置，不是插件连接密钥。“入库设置与环境工具”只显示配置状态、有效来源及本地覆盖状态，不读取或预填已有密码；可输入新值替换，或明确清除。空输入、打开设置及保存其他配置不会清除原值。密码不进入 URL、普通日志或导出。明确清空与保留原值的语义见[密码设置](./local-ingest-password-settings.md)。
+多源解包在 **博主入库 → 转存与解包 → 设置与密码本** 按站点管理解压密码。页面只显示来源、备注等信息，不回显明文。不要把密码填入插件连接设置、URL、日志或导出资料。
 
-本地保存的解压密码使用 AES-256-GCM 加密，密文在数据库，独立 key 在 `DATA_ROOT/private/local-ingest-archive-password.key`。备份需同时保留两者，并作为敏感恢复材料保护；二者一起泄漏即可解密。key 丢失或密文损坏时拒绝静默回退，不应随意生成新 key 覆盖旧文件。
+多源密码本采用 AES-256-GCM 加密。存在密码条目时，恢复需要数据库密文和 `DATA_ROOT/private/upstream-unpack-passwords.key` 两者配套。保留旧版加密密码的实例还需保护 `DATA_ROOT/private/local-ingest-archive-password.key`。两者不能互换。如密钥缺失或密文损坏，请核对原[恢复材料](application-recovery-points.md)，不要生成新密钥覆盖旧文件。
 
 在类 Unix 系统上，私有目录与密钥文件使用 `0700` / `0600` 权限；在 Windows 上，创建或保存本地密钥时会主动将 `DATA_ROOT/private` 目录及密钥文件的 NTFS DACL 替换为受保护的仅当前运行账号可访问权限（禁用继承并移除 `Users` / `Everyone` 等权限项）。该保护属于 **Windows NTFS ACL 加固，而非 DPAPI**，同账号进程或管理员仍可读取。`.env`、数据库、密钥、浏览器扩展存储、Cookie、连接令牌和真实业务导出均不应提交到 Git 或公开报告。
 

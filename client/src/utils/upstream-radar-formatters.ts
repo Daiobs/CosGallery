@@ -8,6 +8,12 @@ import type {
   UpstreamUnpackJobView
 } from '../api/upstream-radar';
 
+export function onlyProcessingCleanupFailed(job: Pick<UpstreamUnpackJobView, 'cleanupTargets'>): boolean {
+  const targets = job.cleanupTargets;
+  return targets?.processingDir === 'failed' &&
+    (targets.sourceArchive === 'recycled' || targets.sourceArchive === 'already_absent');
+}
+
 export interface BatchUnpackProgressState {
   active: boolean;
   batchId?: string | null;
@@ -235,6 +241,7 @@ export function formatManualEntryOption(entry: ReconciledUpstreamEntry): string 
 }
 
 export interface RadarCartItem {
+  needsReview?: boolean;
   entryId: number;
   creatorId: number;
   creatorName: string;
@@ -278,6 +285,8 @@ export function isUpstreamMissingPlaceholder(entry: {
   if (!title) return false;
   return UPSTREAM_MISSING_PLACEHOLDER_TITLE_RE.test(title);
 }
+
+export const MAX_CART_ENTRIES = 2000;
 
 export function computeProjectedBatchCreatorCount(
   targetBatch: UpstreamStagingBatchView | null | undefined,

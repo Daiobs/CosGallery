@@ -117,7 +117,10 @@ describe('admission candidate review evidence',()=>{
 
     const candRow=wrapper.get('[data-work-candidate="19"]');
     expect(candRow.text()).toContain('NO.012');
-    expect(candRow.get('[data-test=candidate-count-compare]').text()).toBe('正片数量一致');
+    expect(candRow.get('[data-test=candidate-count-compare]').text()).toBe('与登记数量一致');
+    expect(wrapper.text()).toContain('登记容量可能含附件');
+    expect(wrapper.text()).toContain('与图库可见数量可能不同');
+    expect(wrapper.text()).toContain('未比较媒体内容');
     const coverImg=candRow.get('img.candidate-cover');
     expect(coverImg.attributes('src')).toBe('/thumbnails/sample-cover.webp?v=0123456789abcdef01234567');
     await coverImg.trigger('error');
@@ -180,7 +183,7 @@ describe('admission candidate review evidence',()=>{
       }
     };
     const model=admissionAction(previewItem,'new');
-    const wrapper=mount(AdmissionItemEditor,{props:{item:previewItem,creatorId:1,batchId:'b1',peers:[],locked:false,acceptExistingVersion:true,modelValue:model}});
+    const wrapper=mount(AdmissionItemEditor,{attachTo:document.body,props:{item:previewItem,creatorId:1,batchId:'b1',peers:[],locked:false,acceptExistingVersion:true,modelValue:model}});
 
     // Waiting cover + side-by-side comparison bar rendered; drawer samples NOT mounted until clicked
     expect(wrapper.get('[data-test=waiting-cover]').attributes('src')).toContain('path=001.jpg');
@@ -204,10 +207,31 @@ describe('admission candidate review evidence',()=>{
     await wrapper.get('[data-test=preview-ad-image]').trigger('click');
     expect(wrapper.get('.item-ads img.ad-preview-thumb').attributes('src')).toContain('site_promo.jpg');
 
+    // Cover, root and branch samples, comparison strip and ad preview use native activation.
+    const previews = wrapper.findAll('.preview-img-frame img');
+    expect(previews).toHaveLength(7);
+    const previous = JSON.stringify(model);
+    for (const image of previews) {
+      const button = image.element.closest('button');
+      expect(button?.type).toBe('button');
+      expect(button?.getAttribute('aria-haspopup')).toBe('dialog');
+    }
+    const trigger = wrapper.get('[data-test=waiting-cover]').element.closest('button')!;
+    trigger.focus();
+    trigger.click();
+    await wrapper.vm.$nextTick();
+    expect(wrapper.get('[data-test=item-preview-lightbox] img').attributes('src')).toContain('w=480');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find('[data-test=item-preview-lightbox]').exists()).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+    expect(JSON.stringify(model)).toBe(previous);
+
     // Error fallback on waiting cover
     await wrapper.get('[data-test=waiting-cover]').trigger('error');
     expect(wrapper.find('[data-test=waiting-cover]').exists()).toBe(false);
     expect(wrapper.find('[data-test=waiting-cover-fallback]').exists()).toBe(true);
+    expect(wrapper.find('.waiting-cover-frame button:enabled,button.waiting-cover-frame:enabled').exists()).toBe(false);
     wrapper.unmount();
   });
 

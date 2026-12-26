@@ -1,12 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { requestJson } from './http';
-import { fetchUpstreamOverview, fetchUpstreamPendingFeed, fetchUpstreamRadarSummary, fetchUpstreamSources } from './upstream-radar';
+import { fetchUpstreamCleanupFailures, fetchUpstreamOverview, fetchUpstreamPendingFeed, fetchUpstreamRadarSummary, fetchUpstreamSources, fetchUpstreamUnpackJobs } from './upstream-radar';
 
 vi.mock('./http', () => ({ requestJson: vi.fn() }));
 
 describe('radar read order', () => {
   const http = vi.mocked(requestJson);
   beforeEach(() => http.mockReset().mockResolvedValue({}));
+
+  it('opts into cleanup pagination and rejects a history response masquerading as failures', async () => {
+    await fetchUpstreamUnpackJobs({ limit: 200, includeCleanupFailures: true });
+    expect(http).toHaveBeenCalledWith('/api/admin/upstream-radar/unpack/jobs?limit=200&cleanupFailures=include');
+    http.mockResolvedValueOnce({ jobs: [{ id: 8, status: 'ingested', cleanupStatus: 'recycled' }] });
+    await expect(fetchUpstreamCleanupFailures(9)).rejects.toThrow('回收失败列表未更新');
+    expect(http).toHaveBeenLastCalledWith('/api/admin/upstream-radar/unpack/jobs?cleanupFailures=only&beforeId=9');
+    const empty = { jobs: [], total: 0, hasMore: false };
+    http.mockResolvedValueOnce(empty);
+    await expect(fetchUpstreamCleanupFailures()).resolves.toEqual(empty);
+    expect(http).toHaveBeenLastCalledWith('/api/admin/upstream-radar/unpack/jobs?cleanupFailures=only');
+  });
 
   it('lets the feed warm the overview and summary while independent sources still load', async () => {
     let release!: () => void;

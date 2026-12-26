@@ -120,7 +120,7 @@ const radarBadgeTitle = computed(() => {
 const stagingAlertTitle = computed(() => {
   const parts: string[] = [];
   if (stagingFailedCount.value > 0) parts.push(`转存或解包异常 ${stagingFailedCount.value} 项`);
-  if (recycleFailedCount.value > 0) parts.push(`原包回收失败 ${recycleFailedCount.value} 项`);
+  if (recycleFailedCount.value > 0) parts.push(`入库后清理失败 ${recycleFailedCount.value} 项`);
   return parts.join(' · ') || '转存与解包异常提醒';
 });
 
