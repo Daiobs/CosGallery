@@ -99,7 +99,9 @@ export function getGalleryStatistics(db: DatabaseSync = databaseManager.connecti
           CROSS JOIN images media ON media.id=item.image_id
           WHERE item.post_id=selected.post_id
             AND media.is_deleted=0 AND media.is_trashed=0 AND media.media_type IN ('image','video')
-            AND NOT EXISTS (SELECT 1 FROM media_trash_entries trash WHERE trash.image_id=media.id AND trash.active=1)
+            -- Check for any active trash once before doing per-image lookups.
+            AND (NOT EXISTS (SELECT 1 FROM media_trash_entries WHERE active=1)
+              OR NOT EXISTS (SELECT 1 FROM media_trash_entries trash WHERE trash.image_id=media.id AND trash.active=1))
             -- Normalize separators only for paths that might contain an excluded directory.
             AND (instr(media.relative_path,'_未支持格式原件')=0
               OR instr('/' || replace(media.relative_path,char(92),'/'),'/_未支持格式原件/')=0)
