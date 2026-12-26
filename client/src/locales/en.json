@@ -114,6 +114,7 @@
     "automaticLoading": "More content loads automatically when you reach the end."
   },
   "app": {
+    "accessUnavailable": "Could not verify access. Some features may be unavailable.",
     "authLoading": {
       "eyebrow": "Access Protection",
       "title": "Checking access",

@@ -114,6 +114,7 @@
     "automaticLoading": "Se carga más contenido automáticamente al llegar al final."
   },
   "app": {
+    "accessUnavailable": "No se pudo verificar el acceso. Algunas funciones podrían no estar disponibles.",
     "authLoading": {
       "eyebrow": "Protección de acceso",
       "title": "Verificando acceso",

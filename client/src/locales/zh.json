@@ -114,6 +114,7 @@
     "automaticLoading": "到达列表末尾后会自动加载更多内容。"
   },
   "app": {
+    "accessUnavailable": "暂时无法确认访问权限，部分功能可能不可用。",
     "authLoading": {
       "eyebrow": "访问保护",
       "title": "正在检查访问权限",

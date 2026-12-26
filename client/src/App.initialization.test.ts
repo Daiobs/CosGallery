@@ -4,20 +4,25 @@ import { createPinia, setActivePinia } from 'pinia';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
-import { fetchFolders } from './api/gallery';
+import { fetchAuthStatus, fetchFolders } from './api/gallery';
 import * as storyboardModule from './composables/useVideoStoryboard';
-import type { AppStatus, FolderSummary } from './types/api';
+import type { AppStatus, AuthStatus, FolderSummary } from './types/api';
 import { useAppStore } from './stores/app';
 import { useAuthStore } from './stores/auth';
 import { useCreatorReadingStore } from './stores/creator-reading';
+import { useExploreStore } from './stores/explore';
 import { useFoldersStore } from './stores/folders';
 import { useLikesStore } from './stores/likes';
 import { usePlacesStore } from './stores/places';
 import { useCollectionsStore } from './stores/collections';
 
-vi.mock('./router', () => ({ canAccessRoute: () => true, routeAllowsPublicShareAccess: () => false, routeLoadRecovery: { state: { value: null } } }));
+vi.mock('./router', () => ({
+  canAccessRoute: () => true,
+  routeAllowsPublicShareAccess: (route: { meta: { publicShare?: boolean } }) => route.meta.publicShare === true,
+  routeLoadRecovery: { state: { value: null } }
+}));
 vi.mock('./components/MediaLoadNotice.vue', () => ({ default: { template: '<div />' } }));
-vi.mock('./api/gallery', async () => ({ ...await vi.importActual('./api/gallery'), fetchFolders: vi.fn() }));
+vi.mock('./api/gallery', async () => ({ ...await vi.importActual('./api/gallery'), fetchFolders: vi.fn(), fetchAuthStatus: vi.fn() }));
 const stats = (folders = 1, scan = 1) => ({ folders, indexedPosts: 5, storage: { available: true }, scan: { lastCompletedScan: { id: scan } } } as AppStatus);
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -30,11 +35,90 @@ describe('protected initial hydration versus business invalidation', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     vi.mocked(fetchFolders).mockReset();
+    vi.mocked(fetchAuthStatus).mockReset();
     useAuthStore().ready = true;
     vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue();
     vi.spyOn(useCollectionsStore(), 'initialize').mockResolvedValue();
   });
   afterEach(() => vi.restoreAllMocks());
+
+  async function mountAfterStatusFailure() {
+    const auth = useAuthStore();
+    auth.ready = false;
+    vi.mocked(fetchAuthStatus).mockRejectedValueOnce(new Error('503 private details'));
+    await expect(auth.initialize()).rejects.toThrow('503');
+    const app = useAppStore();
+    vi.spyOn(app, 'fetchStats').mockImplementation(async () => { app.stats = stats(); });
+    vi.mocked(fetchFolders).mockResolvedValue([]);
+    const page = { template: '<div data-test="current-page" />' };
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/', component: page },
+      { path: '/share', component: page, meta: { publicShare: true } },
+      { path: '/reels', component: page, meta: { shell: 'reels' } }
+    ] });
+    await router.push('/');
+    const wrapper = mount(App, { global: { plugins: [router], stubs: {
+      AppShell: { template: '<main><slot /></main>' }, AuthGate: true, AdminUnlockDialog: true
+    } } });
+    await flushPromises();
+    return { auth, router, wrapper };
+  }
+
+  it('keeps the page usable on access check failure without exposing errors or retrying automatically', async () => {
+    const { auth, router, wrapper } = await mountAfterStatusFailure();
+    const notice = '[data-test=access-status-notice]';
+    const retry = '[data-test=access-status-retry]';
+    expect(wrapper.get(notice).attributes('role')).toBe('status');
+    expect(wrapper.get(notice).text()).toContain('Could not verify access');
+    expect(wrapper.text()).not.toContain('private details');
+    expect(fetchAuthStatus).toHaveBeenCalledTimes(1);
+    vi.mocked(fetchAuthStatus).mockRejectedValueOnce(new Error('still private details'));
+    await wrapper.get(retry).trigger('click');
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('private details');
+    auth.clearError();
+    await flushPromises();
+    expect(wrapper.get(retry).attributes('disabled')).toBeUndefined();
+    expect(wrapper.find('[data-test=current-page]').exists()).toBe(true);
+    for (const path of ['/share', '/reels']) {
+      await router.push(path);
+      expect(wrapper.find(notice).exists()).toBe(false);
+    }
+    await router.push('/');
+    expect(wrapper.find(notice).exists()).toBe(true);
+    expect(fetchAuthStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['public', 'password', 'off'] as const)('serializes manual access checks and resumes %s through existing auth state', async mode => {
+    const { auth, wrapper } = await mountAfterStatusFailure();
+    const page = wrapper.get('[data-test=current-page]').element;
+    const pending = deferred<AuthStatus>();
+    vi.mocked(fetchAuthStatus).mockReturnValueOnce(pending.promise);
+    const retry = wrapper.get('[data-test=access-status-retry]');
+    await Promise.all([retry.trigger('click'), retry.trigger('click')]);
+    expect(retry.attributes('disabled')).toBeDefined();
+    expect(useExploreStore().recentSearchKey).toBeNull();
+    expect(fetchAuthStatus).toHaveBeenCalledTimes(2);
+    expect(wrapper.get('[data-test=current-page]').element).toBe(page);
+    const admin = mode === 'off';
+    pending.resolve({
+      enabled: !admin, authenticated: admin, role: admin ? 'admin' : 'anonymous', accessMode: mode,
+      likesMode: admin ? 'shared' : 'local', defaultLocale: null,
+      capabilities: {
+        canManageLibrary: admin, canDeleteMedia: admin, canAccessSettings: admin,
+        canUseSharedLikes: admin, canUseLocalFavorites: !admin, canUseSharedCollections: admin, canUseLocalCollections: !admin
+      }
+    });
+    await flushPromises();
+    expect(auth.statusConfirmed).toBe(true);
+    expect(auth.canUseLocalFavorites).toBe(!admin);
+    const legacyKey = 'foldergram-recent-search-queries';
+    expect(useExploreStore().recentSearchKey).toBe(mode === 'password' ? null : admin ? legacyKey : legacyKey + ':v1:anonymous');
+    expect(wrapper.find('[data-test=access-status-notice]').exists()).toBe(false);
+    expect(wrapper.find('auth-gate-stub').exists()).toBe(mode === 'password');
+    if (mode !== 'password') expect(wrapper.get('[data-test=current-page]').element).toBe(page);
+    expect(fetchAuthStatus).toHaveBeenCalledTimes(2);
+  });
 
   it.each(['stats-first', 'folders-first'])('%s makes one list request and retains initial reading state', async order => {
     const firstStats = deferred<AppStatus>();
