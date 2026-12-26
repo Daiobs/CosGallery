@@ -2093,8 +2093,28 @@ describe('independent multi-creator admission workspace',()=>{
     if(kind==='selected')expect((wrapper.get(selected).element as HTMLInputElement).checked).toBe(true);
     if(kind==='creator')expect(wrapper.get('[data-folder="未明确身份"]').text()).toContain('博主丙');
     expect(wrapper.get('[data-test=workspace-outdated]').text()).toContain('重新读取等待区');
+    if(kind!=='selected')expect(wrapper.get('[data-test=workspace-outdated]').text()).toContain('重新读取会覆盖未保存的路径和未勾选目录的手动博主选择');
     expect(api.saveAdmissionSettings).not.toHaveBeenCalled();
     expect(api.previewAdmissionCollection).not.toHaveBeenCalled();
+  });
+
+  it('never offers the previous waiting rows while starting a new batch or after a failed read',async()=>{
+    const {wrapper,router}=await renderKept();
+    expect(wrapper.find('[data-folder="甲别名"]').exists()).toBe(true);
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValueOnce(collection('completed'));
+    await router.push('/creator-admission/local?collection=collection-one');await flushPromises();
+    let fail!:(error:Error)=>void;
+    vi.mocked(api.fetchAdmissionWorkspace).mockReturnValueOnce(new Promise((_resolve,reject)=>{fail=reject;}));
+    await button(wrapper,'新建批次').trigger('click');await flushPromises();
+    expect(wrapper.find('[data-folder]').exists()).toBe(false);
+    fail(new Error('等待区离线'));await flushPromises();
+    expect(wrapper.text()).toContain('等待区读取失败');
+    expect(wrapper.find('[data-folder]').exists()).toBe(false);
+    expect(api.fetchAdmissionDirectories).not.toHaveBeenCalled();
+    expect(api.previewAdmissionCollection).not.toHaveBeenCalled();
+    await button(wrapper,'重新读取等待区').trigger('click');await flushPromises();
+    expect(wrapper.find('[data-folder="甲别名"]').exists()).toBe(true);
+    expect(api.fetchAdmissionWorkspace).toHaveBeenCalledTimes(3);
   });
 
   it('does not create a new draft from an outdated unpacked scope',async()=>{

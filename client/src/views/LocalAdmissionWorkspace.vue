@@ -15,7 +15,9 @@
 
     <section v-if="!collection||editingScope" class="panel" aria-label="选择博主与目录">
       <div class="heading"><h2>{{ editingScope?'调整本批导入范围':'选择这次要入库的图集' }}</h2><button :disabled="busy||loading||loadingFolderCount>0" @click="refreshScope">重新读取等待区</button></div>
-      <p v-if="workspaceOutdated&&workspace&&!loading&&!busy&&!editingScope&&!workspaceReadError" class="hint" role="status" data-test="workspace-outdated">入库状态有更新。请先核对当前路径和选择，再点“重新读取等待区”。</p>
+      <p v-if="workspaceOutdated&&workspace&&!loading&&!busy&&!editingScope&&!workspaceReadError" class="hint" role="status" data-test="workspace-outdated">
+        入库状态有更新。请先核对当前路径和选择，再点“重新读取等待区”。<span v-if="hasUnsavedWaitingInput()">重新读取会覆盖未保存的路径和未勾选目录的手动博主选择。</span>
+      </p>
       <p v-if="editingScope" class="hint">保留原博主和目录选择。整理后新增的目录需手动勾选；下一步生成新预览，原草稿仍在历史记录中。</p>
       <div
         v-if="!editingScope && unpackedReady?.onOtherVolume && unpackedReady.pendingJobCount > 0"
@@ -1224,6 +1226,9 @@ async function resume(){
 async function startNew(){
   saveDraft();resetProgress();generation++;stopPoll();busy.value=false;previewing.value=false;rememberAdmissionCollection(null);collection.value=null;editingScope.value=false;pending.value=null;pendingFromUnpackSwitch.value=false;undoStack.value=[];focusedItemKey.value='';showConfirm.value=false;showResume.value=false;showDuplicateBatchConfirm.value=false;confirmed.value=false;adsConfirmed.value=false;error.value='';startingNew=true;
   for(const key of Object.keys(contexts))delete contexts[key];
+  // The previous batch's folders cannot be used while a fresh read is pending or failed.
+  workspace.value=null;waitingRoot.value='';selectedVolumeId.value=null;workspaceReadError.value='';
+  for(const key of Object.keys(choices))delete choices[key];
   try {await router.replace({query:admissionScopeQuery(route.query),hash:''});await loadWorkspace();}finally{startingNew=false;}
 }
 async function previewNextUnpacked(){
