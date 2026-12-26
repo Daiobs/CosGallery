@@ -10,7 +10,7 @@
       <div class="min-w-0 flex-1 space-y-1">
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold text-foreground" data-test="cart-summary-text">
-            已选 {{ selectedCreatorCount }} 位博主 · {{ cartItems.length }} 条
+            已选 {{ selectedCreatorCount }} 位博主 · {{ cartItems.length }} 条来源记录
           </span>
           <span
             v-if="sourceBreakdown.length >= 2"
@@ -38,6 +38,9 @@
             </option>
           </select>
         </div>
+        <p v-if="sourceBreakdown.length >= 2" class="m-0 text-muted" data-test="cart-peer-policy">
+          同批跨站重合时，默认按提交顺序防重。实际加入数以回执为准。
+        </p>
         <p
           v-if="projection.exceedsLimit"
           class="m-0 font-semibold text-red-600 dark:text-red-400"

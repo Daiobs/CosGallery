@@ -44,7 +44,7 @@
         </label>
       </div>
       <div v-if="feed && !stale" class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
-        <span>筛选结果 {{ visibleUniqueCreatorCount }} 位博主 · {{ visibleEntryTotal }} 条</span>
+        <span>筛选结果 {{ visibleUniqueCreatorCount }} 位博主 · {{ visibleEntryTotal }} 条来源记录</span>
         <span v-if="selectionLimitWarning" class="order-last w-full text-amber-700 dark:text-amber-300 lg:order-none lg:ml-auto lg:w-auto" data-test="feed-selection-limit">
           全选后本批共 {{ selectionLimitWarning.projectedCreatorCount }} 位博主，上限 {{ selectionLimitWarning.limit }} 位。建议缩小范围或分批。
         </span>

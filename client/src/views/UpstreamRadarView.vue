@@ -268,7 +268,7 @@
       >
         <div class="space-y-0.5">
           <div>
-            已自动防重跳过 <strong>{{ lastPeerSkipEntries.length }}</strong> 条跨站已在途条目（已保留购物车勾选，避免误重复转存）：
+            跨站防重跳过 <strong>{{ lastPeerSkipEntries.length }}</strong> 条来源记录。请核对已加入批次或正在解包的对应条目。
           </div>
           <div class="text-[0.72rem] text-amber-800/90 dark:text-amber-200/90">
             {{ formatPeerSkipEntriesSummary(lastPeerSkipEntries) }}
@@ -1838,7 +1838,7 @@ async function enqueueSelectedToStaging(
       ` ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
       (res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : '') +
       (res.skippedPeerInFlightCount && res.skippedPeerInFlightCount > 0
-        ? `，自动跳过他站已在途 ${res.skippedPeerInFlightCount} 条并保留勾选`
+        ? `，跨站防重跳过 ${res.skippedPeerInFlightCount} 条`
         : '') +
       (res.skippedIneligibleCount && res.skippedIneligibleCount > 0
         ? `，跳过已忽略/已核销 ${res.skippedIneligibleCount} 条`
@@ -1952,7 +1952,7 @@ async function enqueueWholeCreatorToStaging(
       ` ${res.batch.id}（当前 ${res.creatorCount}/${res.batch.maxCreators} 位博主` +
       (res.skippedActiveCount > 0 ? `，跳过已在途 ${res.skippedActiveCount} 条` : '') +
       (res.skippedPeerInFlightCount && res.skippedPeerInFlightCount > 0
-        ? `，自动跳过他站已在途 ${res.skippedPeerInFlightCount} 条`
+        ? `，跨站防重跳过 ${res.skippedPeerInFlightCount} 条`
         : '') +
       (res.skippedUnnumberedCount && res.skippedUnnumberedCount > 0
         ? `，跳过无编号条目 ${res.skippedUnnumberedCount} 条（请手动解包）`
