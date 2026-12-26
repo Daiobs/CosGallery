@@ -76,7 +76,7 @@
 
 列表、后续页、详情和导出使用同一版本依据。发现版本变化需刷新，不能拼接两份编号；导出冲突返回 `409 RESOURCE_CATALOG_CHANGED`。已显示旧版本可以保留提示，删除 / 归属保护仍即时生效，旧汇总不代表新的完整事实。
 
-目录 Worker 只读数据库事实并写派生结果，和图库启动扫描、Costuan 待入库补偿扫描不是一回事。实现与覆盖见[失效机制](resource-catalog-invalidation.md)和[读取模型历史测量](resource-catalog-read-model-performance.md)。
+目录 Worker 只读数据库事实并写派生结果，不扫描图库原件或原始压缩包目录。实现与覆盖见[失效机制](resource-catalog-invalidation.md)和[读取模型历史测量](resource-catalog-read-model-performance.md)。
 
 ## 导出
 

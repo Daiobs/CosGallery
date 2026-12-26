@@ -76,15 +76,15 @@
 已移动范围和异常回到所属原计划处理，已完成项不重跑。[本地入库与审核](docs/local-admission-web.md)
 
 <details>
-<summary><strong>已有 Costuan 来源？查看可选的补缺路径</strong></summary>
+<summary><strong>想从上游补充作品？查看追更与转存流程</strong></summary>
 
-检查来源 → 网盘暂存 → 用户通过百度客户端下载 → 本机检查、解压与入库。
+进入 **博主入库 → 追更雷达**，按需检查上游并选择待补作品。用 **CosGallery 多源转存助手**（`CosGalleryUpstreamStager`）将批次中的原包转存到网盘，再用网盘客户端下载。在 **转存与解包** 扫描原包、解包到等待区，最后进入 **本地入库** 核对并确认。
 
 **网盘已暂存 ≠ 本地已下载 ≠ 已入库。** 不能用来源套数与本地套数的差值直接推定缺失。
 
-[Costuan 操作指南](docs/local-ingest-closed-loop.md) · [来源资料与对应](docs/source-evidence-local-admission.md)
+[多源追更与转存指南](docs/creator-admission-navigation.md#追更雷达与转存解包) · [来源资料与对应](docs/source-evidence-local-admission.md)
 
-配套的 [CostuanArchiveManager](https://github.com/Daiobs/Script/tree/main/CostuanArchiveManager) 是独立扩展，负责来源与暂存协作，不随图库自动安装或重载。
+转存助手需单独安装和重载。首次连接请在 **设置 → 安全与访问 → 转存助手桥接密钥** 中配置专用授权，已有密钥可继续使用时无需轮换。
 
 </details>
 
@@ -92,7 +92,7 @@
 
 ## 本机运行
 
-推荐 **Node.js 24.21.0 · pnpm 10.28.0**。视频处理需要 FFmpeg / FFprobe；Costuan 压缩包入库另需配置可信的 7-Zip。Windows 本机是目前重点验证环境，完整要求见[安装指南](docs/installation.md)。
+推荐 **Node.js 24.21.0 · pnpm 10.28.0**。视频处理需要 FFmpeg / FFprobe；使用“转存与解包”处理原包还需配置可信的 7-Zip。Windows 本机是目前重点验证环境，完整要求见[安装指南](docs/installation.md)。
 
 下面是首次安装的示例（Windows PowerShell）：
 
@@ -105,7 +105,7 @@ Copy-Item .env.example .env
 
 Linux / macOS（POSIX shell）请将最后一步替换为 `cp .env.example .env`。
 
-**启动前先编辑 `.env`**：保留 `COS_GALLERY_MODE=1`，核对图库、数据库和缓存路径；已有配置不要覆盖，测试不要指向真实图库。已有索引时通常跳过启动扫描，空索引首次启动会扫描；`LOCAL_INGEST_STARTUP_SCAN=false` 只关闭 Costuan 启动补偿扫描。[配置说明](docs/configuration.md)
+**启动前先编辑 `.env`**：保留 `COS_GALLERY_MODE=1`，核对图库、数据库和缓存路径；已有配置不要覆盖，测试不要指向真实图库。已有索引时通常跳过启动扫描，空索引首次启动会扫描。[配置说明](docs/configuration.md)
 
 production 模式启动（`pnpm start`）在数据库缺失时会主动失败关闭（fail-closed），**不会**自动新建空库。因此**全新首次安装**必须在第一次 `pnpm start` 之前显式初始化一次数据库（Windows PowerShell 与 Linux / macOS 命令相同）：
 
@@ -147,7 +147,7 @@ pnpm start
 | :--- | :--- | :--- |
 | [快速开始](docs/quick-start.md) | [本地入库与审核](docs/local-admission-web.md) | [常见问题](docs/faq.md) |
 | [安装与升级](docs/installation.md) | [资源目录](docs/own-resource-catalog.md) | [排错与恢复](docs/troubleshooting.md) |
-| [功能与页面地图](docs/creator-admission-navigation.md) | [来源与 Costuan](docs/local-ingest-closed-loop.md) | [开发指南](docs/development.md) |
+| [功能与页面地图](docs/creator-admission-navigation.md) | [来源资料与对应](docs/source-evidence-local-admission.md) | [开发指南](docs/development.md) |
 | [配置与访问权限](docs/configuration.md) | [回收与删除](docs/album-media-deletion-design.md) | [运行治理](docs/governance-runtime.md) |
 
 [全部文档](docs/index.md) · [维护与历史参考](docs/reference-index.md) · [贡献约定](CONTRIBUTING.md)

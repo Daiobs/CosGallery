@@ -42,6 +42,8 @@ Costuan、ecytt、sndiary 等可按真实出处手工登记。没有专用站点
 
 ## 配套插件 0.11.9
 
+> 以下记录旧版 `CostuanArchiveManager` 的资料交接行为。当前追更与网盘转存请使用 [CosGallery 多源转存助手](creator-admission-navigation.md#追更雷达与转存解包)，不通过旧版资料接口领取任务。
+
 [CostuanArchiveManager 安装与连接说明](https://github.com/Daiobs/Script/tree/main/CostuanArchiveManager)以 Script 仓库为准；[0.11.9 资料交接说明](https://github.com/Daiobs/Script/blob/main/CostuanArchiveManager/docs/source-evidence-handoff.md)列出协议与隔离验证。
 
 服务端声明 `sourceEvidenceV1` 时，插件可在严格目录预检未通过的受支持分支，将已观察到的原文独立留存：
