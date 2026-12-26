@@ -12,7 +12,7 @@ export const TEST_MIGRATION_TEMPLATE_PATH_ENV = 'COSGALLERY_TEST_MIGRATION_TEMPL
 const SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
 
 let cachedMigrationsSignature: { dir: string; hash: string } | null = null;
-const processOwnedTemplates = new Set<string>();
+const processOwnedTemplates = new Set<() => void>();
 let exitCleanupRegistered = false;
 
 function unlinkIfExists(targetPath: string): void {
@@ -32,9 +32,9 @@ function registerProcessExitCleanup(): void {
   }
   exitCleanupRegistered = true;
   process.once('exit', () => {
-    for (const templatePath of processOwnedTemplates) {
+    for (const release of processOwnedTemplates) {
       try {
-        unlinkIfExists(templatePath);
+        release();
       } catch {
         // Best-effort cleanup of temp template file on process exit.
       }
@@ -117,7 +117,7 @@ export function ensureTestMigrationTemplate(options: {
   materialize: (tempDbPath: string, migrationsDirectory: string) => void;
   scopePid?: number;
   env?: NodeJS.ProcessEnv;
-}): string {
+}): { templatePath: string; release?: () => void } {
   const env = options.env ?? process.env;
   const hash16 = computeMigrationsDirectorySignature(options.migrationsDirectory);
 
@@ -127,7 +127,7 @@ export function ensureTestMigrationTemplate(options: {
     path.basename(prewarmedPath).includes(`-${hash16}.sqlite`) &&
     isUsableTemplateFile(prewarmedPath)
   ) {
-    return prewarmedPath;
+    return { templatePath: prewarmedPath };
   }
 
   const pid = options.scopePid ?? process.pid;
@@ -136,7 +136,7 @@ export function ensureTestMigrationTemplate(options: {
     `cosgallery-vitest-migrated-${pid}-${hash16}.sqlite`
   );
   if (isUsableTemplateFile(templatePath)) {
-    return templatePath;
+    return { templatePath };
   }
 
   const tempPath = path.join(
@@ -163,22 +163,33 @@ export function ensureTestMigrationTemplate(options: {
       unlinkIfExists(`${tempPath}${suffix}`);
     }
 
+    // Only the publisher owns the file. Capture its identity before exposing the shared name.
+    const original = fs.lstatSync(tempPath, { bigint: true });
     try {
       fs.linkSync(tempPath, templatePath);
       published = true;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
-      if (code !== 'EEXIST') {
+      if (code !== 'EEXIST' || !isUsableTemplateFile(templatePath)) {
         throw error;
       }
     }
     unlinkIfExists(tempPath);
 
-    if (published && options.scopePid === undefined) {
-      processOwnedTemplates.add(templatePath);
+    if (!published) return { templatePath };
+
+    const release = () => {
+      const current = fs.lstatSync(templatePath, { bigint: true, throwIfNoEntry: false });
+      if (current?.isFile() && current.dev === original.dev && current.ino === original.ino &&
+          current.size === original.size && current.mtimeNs === original.mtimeNs) {
+        unlinkIfExists(templatePath);
+      }
+    };
+    if (options.scopePid === undefined) {
+      processOwnedTemplates.add(release);
       registerProcessExitCleanup();
     }
-    return templatePath;
+    return { templatePath, release };
   } catch (error) {
     for (const suffix of SIDECAR_SUFFIXES) {
       try {
@@ -205,7 +216,7 @@ export function copyTestMigrationTemplate(
     env?: NodeJS.ProcessEnv;
   }
 ): void {
-  const templatePath = ensureTestMigrationTemplate({
+  const { templatePath } = ensureTestMigrationTemplate({
     migrationsDirectory: options.migrationsDirectory,
     materialize: options.materialize,
     env: options.env
