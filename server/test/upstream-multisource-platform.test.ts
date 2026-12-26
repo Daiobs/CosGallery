@@ -264,10 +264,9 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
     ).run(source, `Source ${source}`, enabled, JSON.stringify([domain]), domain, NOW, NOW);
   }
 
-  function seedOwnedCreator(name: string, seedId: string): { creatorId: number; localFolderId: number } {
-    const db = databaseManager.connection;
-    const creatorId = Number(
-      db
+  function seedCreator(name: string, seedId: string): number {
+    return Number(
+      databaseManager.connection
         .prepare(
           `INSERT INTO archive_catalog_creators (
              canonical_name, normalized_name, seed_source, seed_source_creator_id, is_active, created_at, updated_at
@@ -275,6 +274,11 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
         )
         .run(name, name.toLowerCase(), seedId, NOW, NOW).lastInsertRowid
     );
+  }
+
+  function seedOwnedCreator(name: string, seedId: string): { creatorId: number; localFolderId: number } {
+    const db = databaseManager.connection;
+    const creatorId = seedCreator(name, seedId);
     const resolvedGalleryRoot = path.resolve(path.join(root, 'gallery'));
     fsSync.mkdirSync(path.join(resolvedGalleryRoot, name, 'Baseline'), { recursive: true });
     const folderId = Number(
@@ -829,11 +833,29 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
     expect(overrideBatch.skippedPeerInFlightCount).toBe(0);
   });
 
-  it.each(['placeholder', 'late change', 'whole retry', 'mixed', 'unchanged', 'media suffix', 'zero counts'])('preserves automatic scope for a partial subscription retry with %s', async state => {
+  it.each([
+    // Catalog, new snapshot, timing, expected result for entry 2.
+    ['owned', 'placeholder', 'before', false],
+    ['owned', 'placeholder', 'late', false],
+    ['owned', 'placeholder', 'whole retry', false],
+    ['owned', 'mixed', 'before', false],
+    ['owned', 'unchanged', 'before', true],
+    ['owned', 'media suffix', 'before', true],
+    ['owned', 'zero counts', 'before', true],
+    ['work without local copy', 'zero counts', 'before', true],
+    ['roster', 'media suffix', 'before', true],
+    ['roster', 'zero counts', 'before', false],
+    ['roster', 'zero counts', 'late', false],
+    ['roster', 'zero counts', 'whole retry', false],
+    ['roster', 'zero counts', 'metadata loss', false]
+  ] as const)('preserves automatic scope for a partial subscription retry (%s, %s, %s)', async (catalog, state, timing, addSecond) => {
     const db = databaseManager.connection;
     seedSource('ecytt', 'upstream-wp.example');
     seedSource('costuan', 'upstream-peer.example');
-    const { creatorId } = seedOwnedCreator('SynthRetry', 'retry-1');
+    const creatorId = catalog === 'owned' ? seedOwnedCreator('SynthRetry', 'retry-1').creatorId : seedCreator('SynthRetry', 'retry-1');
+    if (catalog === 'work without local copy') {
+      db.prepare("INSERT INTO archive_catalog_works (creator_id, display_title) VALUES (?, 'Unrelated Work')").run(creatorId);
+    }
     const peers = [{ order: 2, cleanTitle: '樱花夜景' }];
     if (state === 'mixed') peers.push({ order: 4, cleanTitle: '晴空花园' });
     const peer = seedSubscriptionAndEntries('costuan', creatorId, 7201, peers);
@@ -851,7 +873,11 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
        media_summary = NULL, declared_images = ?, declared_bytes = NULL, declared_videos = NULL WHERE id = ?`
     ).run(state === 'media suffix' || state === 'zero counts' ? '上游暂缺 [30P 120MB]' : '上游暂缺',
       state === 'zero counts' ? 0 : null, sub.entryIds[0]!);
-    if (state === 'late change' || state === 'whole retry') {
+    if (timing === 'metadata loss') {
+      updateTitle();
+      db.prepare("UPDATE upstream_catalog_entries SET media_summary = '20P' WHERE id = ?").run(sub.entryIds[0]!);
+    }
+    if (timing !== 'before') {
       const radar = new UpstreamRadarService(db);
       const reconcile = radar.getSubscriptionsReconciliationBatch.bind(radar);
       const spy = vi.spyOn(UpstreamRadarService.prototype, 'getSubscriptionsReconciliationBatch').mockImplementationOnce((...args) => {
@@ -861,17 +887,17 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
       });
       onTestFinished(() => spy.mockRestore());
     } else if (state !== 'unchanged') updateTitle();
-    if (state === 'zero counts') {
+    if (state === 'zero counts' && timing === 'before') {
       const rec = new UpstreamRadarService(db).getSubscriptionsReconciliationBatch([sub.subscriptionId], { includePeerMatches: true });
-      // The media suffix is real declaration evidence even with a zero image count.
-      expect(rec.get(sub.subscriptionId)?.buckets.netMissing.find(e => e.entryId === sub.entryIds[0])?.isUpstreamPlaceholder).toBe(false);
+      // Radar only derives media from a suffix on the roster fast path when both counts are null.
+      expect(rec.get(sub.subscriptionId)?.buckets.netMissing.find(e => e.entryId === sub.entryIds[0])?.isUpstreamPlaceholder).toBe(!addSecond);
     }
     const entryIds = initial.body.skippedPeerInFlightEntries.map((item: { entryId: number }) => item.entryId);
-    const scope = state === 'whole retry'
+    const scope = timing === 'whole retry'
       ? { subscriptionIds: [sub.subscriptionId] }
       : { entryIds, excludeUpstreamPlaceholders: true };
     const retry = await post({ batchId, source: 'ecytt', allowPeerDuplicate: true, ...scope });
-    if (state === 'mixed' || state === 'unchanged' || state === 'media suffix' || state === 'zero counts') {
+    if (state === 'mixed' || addSecond) {
       expect(retry).toMatchObject({ status: 201, body: { createdCount: 1, skippedIneligibleCount: state === 'mixed' ? 1 : 0 } });
       expect(queued()).toEqual(state === 'mixed' ? [{ source_order: 3 }, { source_order: 4 }] : [{ source_order: 2 }, { source_order: 3 }]);
     } else {

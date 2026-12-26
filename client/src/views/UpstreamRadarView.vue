@@ -1789,6 +1789,11 @@ function formatAmbiguousSkipNote(
   return `，已拦截同编号冲突 ${count} 条${sampleText}并保留勾选`;
 }
 
+function formatIneligibleSkipNote(count: number | undefined, automatic = false): string {
+  if (!count || count <= 0) return '';
+  return `，跳过${automatic ? '上游暂缺占位、' : ''}已忽略或已核销的条目共 ${count} 条`;
+}
+
 function formatPeerSkipEntriesSummary(entries: readonly SkippedPeerInFlightEntry[]): string {
   return entries
     .slice(0, 5)
@@ -1902,9 +1907,7 @@ async function enqueueSelectedToStaging(
       (res.skippedPeerInFlightCount && res.skippedPeerInFlightCount > 0
         ? `，跨站防重跳过 ${res.skippedPeerInFlightCount} 条`
         : '') +
-      (res.skippedIneligibleCount && res.skippedIneligibleCount > 0
-        ? `，跳过${options.excludeUpstreamPlaceholders ? '上游暂缺占位或' : ''}已忽略/已核销 ${res.skippedIneligibleCount} 条`
-        : '') +
+      formatIneligibleSkipNote(res.skippedIneligibleCount, options.excludeUpstreamPlaceholders) +
       (res.skippedUnnumberedCount && res.skippedUnnumberedCount > 0
         ? `，跳过无编号条目 ${res.skippedUnnumberedCount} 条（请手动解包）`
         : '') +
@@ -2032,6 +2035,7 @@ async function enqueueWholeCreatorToStaging(
       (res.skippedPeerInFlightCount && res.skippedPeerInFlightCount > 0
         ? `，跨站防重跳过 ${res.skippedPeerInFlightCount} 条`
         : '') +
+      formatIneligibleSkipNote(res.skippedIneligibleCount, true) +
       (res.skippedUnnumberedCount && res.skippedUnnumberedCount > 0
         ? `，跳过无编号条目 ${res.skippedUnnumberedCount} 条（请手动解包）`
         : '') +

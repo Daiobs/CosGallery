@@ -1957,6 +1957,23 @@ describe('UpstreamRadarView', () => {
     }
   });
 
+  it('reports newly ineligible entries alongside a successful whole-subscription enqueue', async () => {
+    const submit = apiMocks.createOrAppendUpstreamStagingBatch;
+    const receipt = await submit.getMockImplementation()!();
+    submit.mockResolvedValueOnce({ ...receipt, skippedIneligibleCount: 2 });
+    const { wrapper } = await mountRadar();
+    try {
+      await wrapper.get('[data-test="enqueue-creator-staging-btn"]').trigger('click');
+      await flushPromises();
+      const notice = wrapper.get('[data-test="radar-notice"]').text();
+      expect(notice).toContain(receipt.batch.id);
+      expect(notice).toContain('1 条待补新图加入批次');
+      expect(notice).toMatch(/跳过.*上游暂缺占位.*2 条/);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it('retains a manually selected numbered placeholder when the whole subscription submits only ordinary entries', async () => {
     const rec = await apiMocks.fetchCreatorReconciliation.getMockImplementation()!();
     const normal = rec.buckets.netMissing[0];

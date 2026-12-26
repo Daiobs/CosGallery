@@ -19,6 +19,7 @@ import { buildMirrorPostUrl } from './upstream-network.js';
 import {
   invalidateUpstreamRadarCache,
   isUpstreamMissingPlaceholder,
+  resolveMediaWithoutWorkMatching,
   UpstreamRadarService,
   type UpstreamPeerEntryMatch
 } from './upstream-radar-service.js';
@@ -1912,6 +1913,7 @@ export class UpstreamStagingService {
     // Resolve and validate eligible net-missing entries strictly outside the write transaction.
     let skippedIneligibleCount = 0;
     let skippedUnnumberedCount = 0;
+    const subscriptionsWithoutWorkMatching = new Set<number>();
     const peerMatchesByCandidateEntryId = new Map<number, UpstreamPeerEntryMatch[]>();
     let resolvedEntryIds: number[] = [...new Set(input.entryIds ?? [])];
     if (resolvedEntryIds.length > 0) {
@@ -1963,7 +1965,8 @@ export class UpstreamStagingService {
       const radar = new UpstreamRadarService(this.db);
       const distinctSubIds = [...new Set(lookupRows.map((row) => Number(row.subscription_id)))];
       const recBySubId = radar.getSubscriptionsReconciliationBatch(distinctSubIds, {
-        includePeerMatches: true
+        includePeerMatches: true,
+        subscriptionsWithoutWorkMatching
       });
 
       // Live reconciliation re-check: exclude ignored or already fulfilled/owned entries,
@@ -2053,7 +2056,7 @@ export class UpstreamStagingService {
         orderedSubs.length > 0
           ? radar.getSubscriptionsReconciliationBatch(
               orderedSubs.map((sub) => Number(sub.id)),
-              { includePeerMatches: true }
+              { includePeerMatches: true, subscriptionsWithoutWorkMatching }
             )
           : new Map();
       const collected: number[] = [];
@@ -2170,7 +2173,9 @@ export class UpstreamStagingService {
         // successful subscription uses IDs but retains the automatic selection rules.
         // Recheck the snapshot under the write lock, including radar's title-suffix evidence.
         if (!input.entryIds?.length || input.excludeUpstreamPlaceholders) {
-          const fallback = stripRuntimeTitleNoise(row.clean_title).fallbackMedia;
+          const fallback = subscriptionsWithoutWorkMatching.has(row.subscription_id)
+            ? resolveMediaWithoutWorkMatching(row)
+            : stripRuntimeTitleNoise(row.clean_title).fallbackMedia;
           if (isUpstreamMissingPlaceholder({
             cleanTitle: row.clean_title,
             rawTitle: row.raw_title,

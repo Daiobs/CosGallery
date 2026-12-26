@@ -1086,7 +1086,20 @@ interface RadarSnapshot extends CachedOverviewPayload {
   pendingCreators?: UpstreamPendingFeedCreatorGroup[];
 }
 
-type ReconciliationOptions = { view: 'overview' | 'feed' | 'detail'; includePeerMatches?: boolean };
+// Staging rechecks the latest row under its write lock using the same suffix rule.
+export function resolveMediaWithoutWorkMatching(
+  entry: Pick<SnapshotEntryRow, 'clean_title' | 'declared_images' | 'declared_videos'>
+) {
+  return entry.declared_images === null && entry.declared_videos === null
+    ? stripRuntimeTitleNoise(entry.clean_title).fallbackMedia
+    : null;
+}
+
+type ReconciliationOptions = {
+  view: 'overview' | 'feed' | 'detail';
+  includePeerMatches?: boolean;
+  subscriptionsWithoutWorkMatching?: Set<number>;
+};
 type ReconciliationBatch = Map<number, {
   collectionUrl: string | null;
   localWorkCount: number;
@@ -3175,7 +3188,7 @@ export class UpstreamRadarService {
    */
   getSubscriptionsReconciliationBatch(
     subscriptionIds: readonly number[],
-    options: { includePeerMatches?: boolean } = {}
+    options: Omit<ReconciliationOptions, 'view'> = {}
   ): Map<number, CreatorReconciliationResult> {
     const out = new Map<number, CreatorReconciliationResult>();
     const uniqueSubIds = [...new Set(subscriptionIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
@@ -3211,7 +3224,8 @@ export class UpstreamRadarService {
 
     const batch = this.reconcileSubscriptionsBatch(activeSubs, configMap, {
       view: 'detail',
-      includePeerMatches: options.includePeerMatches ?? true
+      includePeerMatches: options.includePeerMatches ?? true,
+      subscriptionsWithoutWorkMatching: options.subscriptionsWithoutWorkMatching
     });
 
     for (const sub of activeSubs) {
@@ -3994,6 +4008,7 @@ export class UpstreamRadarService {
       // test as buildBasePendingFeedCreators, even when no title matching is needed.
       const pendingOnly: PendingDetailDecision[] | undefined = forFeed && localWorkCount > 0 ? [] : undefined;
       if (works.length === 0 && !bindingByKey) {
+        options.subscriptionsWithoutWorkMatching?.add(sub.id);
         let netMissingCount = 0;
         const netMissingOrders: Array<number | null> = [];
         const netMissingEntryIds: number[] = [];
@@ -4004,10 +4019,7 @@ export class UpstreamRadarService {
         for (const entry of entries) {
           // A media suffix can disprove a placeholder. Use the same evidence for
           // cross-site counts even when no feed or detail rows are requested.
-          const fallbackMedia =
-            entry.declared_images === null && entry.declared_videos === null
-              ? stripRuntimeTitleNoise(entry.clean_title).fallbackMedia
-              : null;
+          const fallbackMedia = resolveMediaWithoutWorkMatching(entry);
           const ignoredMeta = parseIgnoredEntryMetadata(entry.metadata_json);
           if (ignoredMeta.ignoredAt) {
             ignoredCount += 1;
