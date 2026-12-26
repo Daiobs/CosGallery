@@ -78,7 +78,12 @@
         <ErrorState title="Could not load library status" :message="appStore.error" />
         <button class="btn-primary" type="button" :disabled="appStore.loadingStats" @click="appStore.ensureStatus()">{{ t('common.retry') }}</button>
       </div>
-      <ErrorState v-else-if="feedStore.error" title="Could not load feed" :message="feedStore.error" />
+      <div v-else-if="feedStore.error && feedStore.items.length === 0" role="alert" class="grid gap-3">
+        <ErrorState title="Could not load feed" :message="feedStore.error" />
+        <button type="button" class="btn-primary justify-self-center" data-test="retry-home-feed" :disabled="!initialFeedReady || feedStore.loading" @click="retryFeed">
+          {{ t('common.retry') }}
+        </button>
+      </div>
 
       <!-- Initial scan state (no feed yet) -->
       <section v-else-if="showInitialScanState" class="grid gap-[0.85rem] px-5 py-5 mb-[1.1rem] border border-border rounded-[1rem] shadow-[var(--shadow)]" style="background: radial-gradient(circle at top right, rgba(var(--accent-rgb),0.12), transparent 38%), linear-gradient(180deg, var(--surface) 0%, color-mix(in srgb, var(--surface) 90%, var(--accent) 10%) 100%);">
@@ -166,7 +171,13 @@
           />
         </div>
         <div class="home-layout__feed-width w-full max-w-[29.375rem] mx-auto">
-          <InfiniteLoader v-if="initialFeedReady" :loading="feedStore.loading" :has-more="feedStore.hasMore" @load-more="feedStore.loadMore" />
+          <div v-if="feedStore.error" role="alert" class="flex flex-wrap items-center justify-between gap-3">
+            <p class="m-0 min-w-0 flex-1 break-words text-sm text-muted">{{ feedStore.error }}</p>
+            <button type="button" class="btn-primary" data-test="retry-home-feed" :disabled="!initialFeedReady || feedStore.loading" @click="retryFeed">
+              {{ t('common.retry') }}
+            </button>
+          </div>
+          <InfiniteLoader v-else-if="initialFeedReady" :loading="feedStore.loading" :has-more="feedStore.hasMore" @load-more="feedStore.loadMore" />
         </div>
       </template>
 
@@ -498,6 +509,12 @@ async function selectMode(mode: FeedMode) {
   await loadHomeFeed(() => feedStore.setMode(mode), { allowPendingStatus: awaitingInitialStatus });
 }
 
+async function retryFeed() {
+  if (!initialFeedReady.value || !feedStore.error || !authStore.accessGranted || appStore.isLibraryUnavailable) return;
+  // A failed request leaves its page and random seed intact, including on the first page.
+  await loadHomeFeed(() => feedStore.loadMore(), { allowPendingStatus: awaitingInitialStatus });
+}
+
 async function openFeedFolderStory(slug: string) {
   if (appStore.isLibraryUnavailable) {
     return;
@@ -730,7 +747,7 @@ watch(
     // App owns folder-list refreshes. Retry an empty feed when indexing adds content,
     // without issuing a second request for the folder list.
 
-    if (indexedImages > 0 && feedStore.items.length === 0 && !feedStore.loading) {
+    if (indexedImages > 0 && feedStore.items.length === 0 && !feedStore.loading && !feedStore.error) {
       await loadHomeFeed(() => feedStore.loadInitial(true));
       return;
     }

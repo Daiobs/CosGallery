@@ -308,6 +308,73 @@ describe('HomeView', () => {
     wrapper.unmount();
   });
 
+  it('waits for an explicit retry of a failed first page and keeps its random seed across status updates', async () => {
+    const status = { ...createAppStatus({ isScanning: false }), indexedImages: 25, folders: 1 };
+    const app = useAppStore();
+    app.stats = status;
+    const fetch = vi.spyOn(galleryApi, 'fetchFeed').mockRejectedValue(new Error('feed offline'));
+    const wrapper = mountHomeView();
+    try {
+      await flushPromises();
+      const seed = useFeedStore().randomSeed;
+      expect(seed).not.toBeNull();
+      app.stats = { ...status };
+      await flushPromises();
+      expect.soft(fetch).toHaveBeenCalledTimes(1);
+      expect(wrapper.findComponent({ name: 'InfiniteLoader' }).exists()).toBe(false);
+      expect(wrapper.getComponent({ name: 'ErrorState' }).props('message')).toBe('feed offline');
+      fetch.mockResolvedValueOnce({ items: [createMomentCapsule('post-1', 'Post').coverImage], page: 1, limit: 18, total: 1, hasMore: false });
+      await wrapper.get('[data-test="retry-home-feed"]').trigger('click');
+      await flushPromises();
+      expect(fetch.mock.calls).toEqual([[1, 18, 'random', seed], [1, 18, 'random', seed]]);
+      expect(useFeedStore().items.map(item => item.id)).toEqual([1]);
+      expect(wrapper.find('[data-test="retry-home-feed"]').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it.each(['recent', 'random'] as const)('keeps %s cards mounted and retries only the failed second page', async mode => {
+    const status = createAppStatus({ isScanning: false });
+    status.preferences.defaultHomeFeedMode = mode;
+    useAppStore().stats = status;
+    const first = createMomentCapsule('post-1', 'First').coverImage;
+    const second = createMomentCapsule('post-2', 'Second').coverImage;
+    const fetch = vi.spyOn(galleryApi, 'fetchFeed')
+      .mockRejectedValue(new Error('unexpected extra request'))
+      .mockResolvedValueOnce({ items: [first], page: 1, limit: 18, total: 2, hasMore: true })
+      .mockRejectedValueOnce(new Error('page offline'))
+      .mockRejectedValueOnce(new Error('still offline'))
+      .mockResolvedValueOnce({ items: [second], page: 2, limit: 18, total: 2, hasMore: false });
+    const wrapper = mountHomeView();
+    try {
+      await flushPromises();
+      const seed = mode === 'random' ? useFeedStore().randomSeed : undefined;
+      const cards = wrapper.getComponent({ name: 'FeedList' }).element;
+      wrapper.getComponent({ name: 'InfiniteLoader' }).vm.$emit('load-more');
+      await flushPromises();
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(wrapper.getComponent({ name: 'FeedList' }).element).toBe(cards);
+      expect(wrapper.findComponent({ name: 'InfiniteLoader' }).exists()).toBe(false);
+      expect(wrapper.get('[role=alert]').text()).toContain('page offline');
+      await wrapper.get('[data-test="retry-home-feed"]').trigger('click');
+      await flushPromises();
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(wrapper.get('[role=alert]').text()).toContain('still offline');
+      expect(wrapper.getComponent({ name: 'FeedList' }).element).toBe(cards);
+      await wrapper.get('[data-test="retry-home-feed"]').trigger('click');
+      await flushPromises();
+      expect(fetch.mock.calls).toEqual([
+        [1, 18, mode, seed], [2, 18, mode, seed], [2, 18, mode, seed], [2, 18, mode, seed]
+      ]);
+      expect(wrapper.getComponent({ name: 'FeedList' }).element).toBe(cards);
+      expect(useFeedStore().items.map(item => item.id)).toEqual([1, 2]);
+      expect(wrapper.find('[data-test="retry-home-feed"]').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it('switches the lower feed with the circles and repeated random clicks create a new seed', async () => {
     const status = createAppStatus({ isScanning: false });
     status.preferences.defaultHomeFeedMode = 'recent';
