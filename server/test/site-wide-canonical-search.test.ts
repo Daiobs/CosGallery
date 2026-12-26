@@ -947,6 +947,95 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     }
   });
 
+  function seedSearchPages() {
+    const { id: folderId } = repositories.folderRepository.upsert({ name: 'Lens', slug: 'lens', folderPath: 'Lens' });
+    return [1, 2, 3, 4].map(i => insertCarouselPost({
+      folderId, sourcePath: 'Lens/Set-' + i, filenames: ['front.jpg', 'nebula-' + i + '.jpg'], sortTimestamp: 500 - i
+    }));
+  }
+
+  it('reuses only the last eligible ranking on subsequent pages, still resolving matched members', async () => {
+    const ids = seedSearchPages();
+    const { galleryService } = await import('../src/services/gallery-service.js');
+    const spy = vi.spyOn(db.connection, 'prepare');
+    const scans = () => spy.mock.calls.filter(([sql]) => sql.includes('FROM search_filename_fts f')).length;
+    const page = (n: number, admin = true) => galleryService.searchMedia('nebula', n, 1, { includeAdminFields: admin });
+    try {
+      expect(page(1)).toMatchObject({ total: 4, items: [{ id: ids[0], matchedMediaIndex: 2 }] });
+      expect(scans()).toBe(1);
+      expect(page(2)).toMatchObject({ total: 4, items: [{ id: ids[1], matchedMediaIndex: 2 }] });
+      expect(page(3).items[0]?.id).toBe(ids[2]);
+      expect(scans()).toBe(1);
+      expect(page(1).items[0]?.id).toBe(ids[0]);
+      expect(scans()).toBe(2);
+      expect(page(2, false).items[0]?.id).toBe(ids[1]);
+      expect(scans()).toBe(3);
+      expect(page(3, false).items[0]?.id).toBe(ids[2]);
+      expect(scans()).toBe(4);
+      expect(galleryService.searchMedia('unrelated', 1, 1, { includeAdminFields: false }).total).toBe(0);
+      expect(scans()).toBe(5);
+      expect(page(2).items[0]?.id).toBe(ids[1]);
+      expect(scans()).toBe(5);
+      const { notifyLibraryIndexReset } = await import('../src/db/library-reset-hooks.js');
+      notifyLibraryIndexReset(db.connection);
+      expect(page(2).items[0]?.id).toBe(ids[1]);
+      expect(scans()).toBe(6);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('matches the full filter membership and query even when the caller reuses a mutable set', () => {
+    const [one, two, three, four] = seedSearchPages() as [number, number, number, number];
+    const allowed = new Set([one, two]);
+    const page = (n: number, q = 'nebula', ids: ReadonlySet<number> = allowed) => {
+      const options = { restrictToPostIds: ids, reuseRanking: true };
+      return repositories.postRepository.searchVisiblePosts(q, n, 1, options).items[0]?.id;
+    };
+    const spy = vi.spyOn(db.connection, 'prepare');
+    const scans = () => spy.mock.calls.filter(([sql]) => sql.includes('FROM search_filename_fts f')).length;
+    try {
+      expect(page(1)).toBe(one);
+      expect(page(2, 'nebula', new Set([two, one]))).toBe(two);
+      expect(scans()).toBe(1);
+      allowed.delete(two);
+      allowed.add(three);
+      expect(page(2)).toBe(three);
+      expect(page(2, 'absent')).toBeUndefined();
+      expect(page(2)).toBe(three);
+      expect(page(2, 'nebula', new Set([three, four]))).toBe(four);
+      expect(repositories.postRepository.searchVisiblePosts('nebula', 2, 1, { reuseRanking: true }).items[0]?.id).toBe(two);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('never carries page rankings over same-connection writes, rollback or a commit on another connection', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const [one, two, three, four] = seedSearchPages();
+    const page = (n: number) => repositories.postRepository.searchVisiblePosts('nebula', n, 1, { reuseRanking: true });
+    expect(page(1).items[0]?.id).toBe(one);
+    const database = db.connection;
+    const trash = database.prepare('UPDATE posts SET is_trashed = 1 WHERE id = ?');
+    trash.run(one!);
+    expect(page(2)).toMatchObject({ total: 3, items: [{ id: three }] });
+    database.exec('BEGIN');
+    try {
+      trash.run(two!);
+      expect(page(2)).toMatchObject({ total: 2, items: [{ id: four }] });
+    } finally {
+      database.exec('ROLLBACK');
+    }
+    expect(page(2)).toMatchObject({ total: 3, items: [{ id: three }] });
+    const external = new DatabaseSync(path.join(root, 'DB_DIR', 'gallery.sqlite'));
+    try {
+      external.prepare('UPDATE posts SET is_trashed = 1 WHERE id = ?').run(three!);
+    } finally {
+      external.close();
+    }
+    expect(page(2)).toMatchObject({ total: 2, items: [{ id: four }] });
+  });
+
   it('ranks single-token hits on the same image without rescanning filename-only posts for unrelated EXIF', async () => {
     const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
     const folder = repositories.folderRepository.upsert({ name: 'Lab', slug: 'lab', folderPath: 'Lab' });

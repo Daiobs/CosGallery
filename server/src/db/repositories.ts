@@ -2,7 +2,8 @@ import { databaseManager, runInWriteTransaction, withImmediateTransaction } from
 import { assertLegacyPostUnowned, requireCurrentTarget, type LegacyPostTarget } from './legacy-post-removal.js';
 import { notifyLibraryIndexReset } from './library-reset-hooks.js';
 import { createUnchangedReadCache } from './unchanged-read-cache.js';
-import { resolveSearchMatchedMembers, searchVisiblePostMatches } from './media-search.js';
+import { resolveSearchMatchedMembers, searchVisiblePostMatches, type MediaSearchMatch } from './media-search.js';
+import { createReadonlyUnchangedCache } from '../services/work-tag-projection.js';
 import { invalidateGalleryStatisticsCache } from '../services/gallery-statistics-cache.js';
 import { effectivePostSortSql } from './work-sort-sql.js';
 import {
@@ -1745,6 +1746,20 @@ export const placeRepository = {
   }
 };
 
+// One ranking per connection. Never retain hydrated posts or authorized responses.
+const lastSearchRanking = createReadonlyUnchangedCache<{
+  query: string;
+  allowed?: ReadonlySet<number>;
+  matches: readonly MediaSearchMatch[];
+}>();
+
+function sameSearchScope(saved?: ReadonlySet<number>, current?: ReadonlySet<number>): boolean {
+  if (!saved || !current) return saved === current;
+  if (saved.size !== current.size) return false;
+  for (const id of current) if (!saved.has(id)) return false;
+  return true;
+}
+
 export const postRepository = {
   upsertPost(input: UpsertPostInput): PostRecord {
     const isDeleted = input.isDeleted ?? 0;
@@ -2831,13 +2846,23 @@ export const postRepository = {
     query: string,
     page: number,
     limit: number,
-    options: FeedReadOptions & { restrictToPostIds?: ReadonlySet<number> } = {}
+    options: FeedReadOptions & { restrictToPostIds?: ReadonlySet<number>; reuseRanking?: boolean } = {}
   ): { total: number; items: SearchFeedPost[] } {
-    const matches = searchVisiblePostMatches(query, {
-      database: databaseManager.connection,
+    const db = databaseManager.connection;
+    const allowed = options.restrictToPostIds;
+    const rank = () => searchVisiblePostMatches(query, {
+      database: db,
       visiblePostWhereSql: VISIBLE_POST_WHERE_SQL,
-      restrictToPostIds: options.restrictToPostIds
+      restrictToPostIds: allowed
     });
+    // Always rerank an explicit first page. Snapshot the filter set rather than trusting a mutable reference.
+    const matches = options.reuseRanking
+      ? lastSearchRanking.get(
+          db,
+          () => ({ query, allowed: allowed && new Set(allowed), matches: rank() }),
+          saved => page > 1 && query === saved.query && sameSearchScope(saved.allowed, allowed)
+        ).matches
+      : rank();
     const total = matches.length;
     if (total === 0) {
       return { total: 0, items: [] };

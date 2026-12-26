@@ -66,14 +66,14 @@ export function createReadonlyUnchangedCache<T>() {
   });
 
   return {
-    get(db: DatabaseSync, read: () => T): T {
+    get(db: DatabaseSync, read: () => T, canReuse?: (cached: T) => boolean): T {
       if ((db as DatabaseSync & { isTransaction?: boolean }).isTransaction !== false) {
         entries.delete(db);
         return read();
       }
       const before = readProjectionCacheVersion(db).key;
       const cached = entries.get(db);
-      if (cached && cached.version === before) {
+      if (cached && cached.version === before && (!canReuse || canReuse(cached.value))) {
         return cached.value;
       }
       const value = read();

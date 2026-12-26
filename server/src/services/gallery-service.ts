@@ -2375,6 +2375,8 @@ export const galleryService = {
 
     let total = 0;
     let items: ReturnType<typeof postRepository.searchVisiblePosts>['items'] = [];
+    // Public/viewer requests must neither populate nor probe the administrator's last search.
+    const reuseRanking = options.includeAdminFields === true;
 
     if (hasFilters && filters) {
       const discovery = workTagService.discoverVisiblePosts(
@@ -2388,6 +2390,7 @@ export const galleryService = {
       } else if (discovery.allowedPostIds.size > 0) {
         const result = postRepository.searchVisiblePosts(normalizedQuery, page, limit, {
           mediaPreviewLimit: maxItemsPerPost,
+          reuseRanking,
           restrictToPostIds: discovery.allowedPostIds
         });
         total = result.total;
@@ -2395,6 +2398,7 @@ export const galleryService = {
       }
     } else {
       const result = postRepository.searchVisiblePosts(normalizedQuery, page, limit, {
+        reuseRanking,
         mediaPreviewLimit: maxItemsPerPost
       });
       total = result.total;
