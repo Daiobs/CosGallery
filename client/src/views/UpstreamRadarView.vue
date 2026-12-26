@@ -553,7 +553,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useUpstreamActionMenu } from '../composables/useUpstreamActionMenu';
 import { RouterLink } from 'vue-router';
 
@@ -632,8 +632,9 @@ function readStoredRadarViewMode(): RadarViewMode {
 }
 
 // Guardrail 3: KeepAlive route scope isolation
-useAdmissionRoute('upstream-radar');
-let seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('radar');
+const { current: routeCurrent } = useAdmissionRoute('upstream-radar');
+const pipelineVersion = computed(() => getAdmissionPipelineDirtyVersion('radar'));
+let readVersion = pipelineVersion.value;
 
 function emitRadarUpdated(actionableBadgeCount?: number) {
   notifyAdmissionPipelineUpdated({
@@ -1249,10 +1250,11 @@ function selectConfirmedBatch(batch: UpstreamStagingBatchView) {
 
 async function loadStagingBatchesQuiet() {
   const seq = ++stagingBatchesSeq;
+  const version = pipelineVersion.value;
   try {
     const res = await fetchUpstreamStagingBatches();
     // A late initial list must not clear the batch selected after enqueue.
-    if (seq === stagingBatchesSeq) stagingBatches.value = res.batches;
+    if (seq === stagingBatchesSeq && version === pipelineVersion.value) stagingBatches.value = res.batches;
   } catch {
     // Best-effort refresh for batch selector.
   }
@@ -1283,6 +1285,9 @@ async function fetchPendingFeedOutcome(
 
 async function loadAll(refresh = false) {
   const seq = ++loadAllSeq;
+  // Consume only changes known at dispatch. On failure the user can retry.
+  readVersion = pipelineVersion.value;
+  const current = () => seq === loadAllSeq && readVersion === pipelineVersion.value;
   // Invalidate any in-flight per-creator reconciliation request so stale failures cannot write back after loadAll starts.
   selectCreatorSeq += 1;
   detailLoading.value = false;
@@ -1302,7 +1307,7 @@ async function loadAll(refresh = false) {
       fetchUpstreamSources(),
       fetchUpstreamOverview(filterSrc)
     ]);
-    if (seq !== loadAllSeq) return;
+    if (!current()) return;
     if (refresh && !feedOutcome.ok) throw new Error(feedOutcome.error);
     // A read updates the badges without marking staging or admission dirty.
     if (refresh) window.dispatchEvent(new CustomEvent(UPSTREAM_RADAR_UPDATED_EVENT));
@@ -1321,7 +1326,6 @@ async function loadAll(refresh = false) {
     sourceLoadFailed.value = false;
     sourceLoadError.value = '';
     hasLoadedOnce.value = true;
-    seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('radar');
 
     if (feedOutcome.ok) {
       pendingFeed.value = feedOutcome.data;
@@ -1368,7 +1372,7 @@ async function loadAll(refresh = false) {
       detailLoading.value = false;
     }
   } catch (cause) {
-    if (seq !== loadAllSeq) return;
+    if (!current()) return;
     const msg = cause instanceof Error ? cause.message : '加载追更雷达数据失败';
     sourceLoadFailed.value = true;
     sourceLoadError.value = msg;
@@ -1392,6 +1396,7 @@ async function selectCreator(
     return;
   }
   const seq = ++selectCreatorSeq;
+  const version = pipelineVersion.value;
   const previousCreatorId = selectedCreatorId.value;
   selectedCreatorId.value = creatorId;
   confirmingRemoveSubId.value = null;
@@ -1452,7 +1457,7 @@ async function selectCreator(
       passSubId !== undefined
         ? await fetchCreatorReconciliation(creatorId, targetSource, passSubId)
         : await fetchCreatorReconciliation(creatorId, targetSource);
-    if (seq !== selectCreatorSeq) return;
+    if (seq !== selectCreatorSeq || version !== pipelineVersion.value) return;
     reconciliation.value = nextRec ? { ...nextRec } : null;
     detailError.value = '';
     if (nextRec) {
@@ -1480,7 +1485,7 @@ async function selectCreator(
       }
     }
   } catch (cause) {
-    if (seq !== selectCreatorSeq) return;
+    if (seq !== selectCreatorSeq || version !== pipelineVersion.value) return;
     const msg = cause instanceof Error ? cause.message : '读取博主对账详情失败';
     detailError.value = msg;
     error.value = msg;
@@ -2552,9 +2557,8 @@ onMounted(() => {
   void Promise.all([loadAll(), loadStagingBatchesQuiet()]);
 });
 
-onActivated(() => {
-  const nextDirty = getAdmissionPipelineDirtyVersion('radar');
-  if (nextDirty !== seenPipelineDirtyVersion && !busy.value) {
+watch([routeCurrent, busy, pipelineVersion], ([active, blocked, version]) => {
+  if (active && !blocked && version !== readVersion) {
     void Promise.all([loadAll(), loadStagingBatchesQuiet()]);
   }
 });

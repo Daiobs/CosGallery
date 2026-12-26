@@ -4,13 +4,15 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import UpstreamRadarView from './UpstreamRadarView.vue';
-import { UPSTREAM_RADAR_UPDATED_EVENT, getAdmissionPipelineDirtyVersion } from '../utils/admission-pipeline-events';
+import { UPSTREAM_RADAR_UPDATED_EVENT, getAdmissionPipelineDirtyVersion, notifyAdmissionPipelineUpdated } from '../utils/admission-pipeline-events';
 
-async function mountRadar(attachTo?: HTMLElement) {
+async function mountRadar(attachTo?: HTMLElement, keepAlive = false) {
   const StagingStub = defineComponent({ template: '<div data-test="staging-route-stub">Staging</div>' });
   const Shell = defineComponent({
     components: { RouterView },
-    template: '<div><RouterView /></div>'
+    template: keepAlive
+      ? '<div><RouterView v-slot="{ Component }"><KeepAlive><component :is="Component" /></KeepAlive></RouterView></div>'
+      : '<div><RouterView /></div>'
   });
   const router = createRouter({
     history: createMemoryHistory(),
@@ -2168,6 +2170,78 @@ describe('UpstreamRadarView', () => {
     expect(apiMocks.fetchUpstreamOverview).toHaveBeenLastCalledWith(undefined);
     expect(apiMocks.triggerUpstreamSync).not.toHaveBeenCalled();
     wrapper.unmount();
+  });
+
+  it.each([false, true])('does not consume a staging change with an older radar read (early return: %s)', async early => {
+    let finish!: (response: unknown) => void;
+    apiMocks.fetchUpstreamOverview.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const { wrapper, router } = await mountRadar(undefined, true);
+    try {
+      await router.push('/creator-admission/staging');
+      notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
+      notifyAdmissionPipelineUpdated({ sourceTab: 'local' });
+      if (early) await router.push('/creator-admission/radar');
+      await flushPromises();
+      expect(apiMocks.fetchUpstreamOverview).toHaveBeenCalledTimes(1);
+      finish({ items: [] });
+      await flushPromises();
+      if (!early) {
+        expect(apiMocks.fetchUpstreamOverview).toHaveBeenCalledTimes(1);
+        await router.push('/creator-admission/radar');
+        await flushPromises();
+      }
+      expect(apiMocks.fetchUpstreamOverview).toHaveBeenCalledTimes(2);
+      expect(apiMocks.fetchUpstreamPendingFeed).toHaveBeenCalledTimes(2);
+      expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(2);
+      expect(wrapper.text()).toContain('SynthAlpha');
+      expect(apiMocks.triggerUpstreamSync).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('keeps a still-eligible selection when obsolete creator details arrive after a staging change', async () => {
+    const { wrapper, router } = await mountRadar(undefined, true);
+    try {
+      const checkbox = '[data-test="staging-check-2"]';
+      await wrapper.get(checkbox).setValue(true);
+      const detail = await apiMocks.fetchCreatorReconciliation.mock.results[0]!.value;
+      apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({ creators: [{ entries: detail.buckets.netMissing }] });
+      let finish!: (response: unknown) => void;
+      apiMocks.fetchCreatorReconciliation.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      await wrapper.findAll('aside button').find(b => b.text() === '刷新')!.trigger('click');
+      await flushPromises();
+      await router.push('/creator-admission/staging');
+      notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
+      finish({ ...detail, buckets: { ...detail.buckets, netMissing: [] } });
+      await flushPromises();
+      await router.push('/creator-admission/radar');
+      await flushPromises();
+      expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledTimes(3);
+      expect((wrapper.get(checkbox).element as HTMLInputElement).checked).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('consumes a late change once, leaving a failed refresh for explicit retry', async () => {
+    const { wrapper } = await mountRadar();
+    try {
+      notifyAdmissionPipelineUpdated({ sourceTab: 'radar' });
+      await flushPromises();
+      expect(apiMocks.fetchUpstreamOverview).toHaveBeenCalledTimes(1);
+      apiMocks.fetchUpstreamOverview.mockRejectedValueOnce(new Error('站点读取失败'));
+      notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
+      await flushPromises();
+      expect(wrapper.get('[data-test="radar-error"]').text()).toContain('站点读取失败');
+      expect(apiMocks.fetchUpstreamOverview).toHaveBeenCalledTimes(2);
+      await wrapper.get('[data-test="radar-error-retry-btn"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.fetchUpstreamOverview).toHaveBeenCalledTimes(3);
+      expect(wrapper.find('[data-test="radar-error"]').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it('refreshes local data from either explicit control without syncing or dirtying the other tabs', async () => {

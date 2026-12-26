@@ -325,7 +325,8 @@ import {
 // Guardrail 3: KeepAlive route scope isolation
 const authStore = useAuthStore(pinia);
 const { current: routeCurrent } = useAdmissionRoute('upstream-staging');
-let seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('staging');
+const pipelineVersion = computed(() => getAdmissionPipelineDirtyVersion('staging'));
+let readVersion = pipelineVersion.value;
 
 const loading = ref(false);
 const initialLoaded = ref(false);
@@ -646,6 +647,9 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     options && typeof options === 'object' && 'skipManualCandidateReset' in options && options.skipManualCandidateReset
   );
   const seq = ++refreshSeq;
+  // A late response cannot acknowledge changes made in another tab during this read.
+  readVersion = pipelineVersion.value;
+  const current = () => !unmounted && seq === refreshSeq && readVersion === pipelineVersion.value;
   const historyRequest = ++historySeq;
   invalidateCleanupRead();
   const shouldRefreshScan = scanResult.value !== null;
@@ -666,7 +670,7 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
         : Promise.resolve({ sources: [] }),
       shouldRefreshScan ? readInboxQuietly() : null
     ]);
-    if (unmounted || seq !== refreshSeq) return;
+    if (!current()) return;
     refreshWarning.value = '';
     receiptWarning.value = '';
     batches.value = batchRes.batches;
@@ -686,7 +690,6 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
       registeredSources.value = sourcesRes.sources.map((s) => s.source);
     }
     initialLoaded.value = true;
-    seenPipelineDirtyVersion = getAdmissionPipelineDirtyVersion('staging');
 
     // b2 polish #1: auto-scan inbox silently when active batches have staged/downloaded packages ready
     let scan = refreshedScan;
@@ -703,12 +706,12 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
       }
     }
     // Compare both responses together. Another tab may have changed the inbox.
-    if (scan && !unmounted && seq === refreshSeq && scan.seq === scanRequestSeq) {
+    if (scan && current() && scan.seq === scanRequestSeq) {
       if (scan.scanned) acceptInboxScan(scan.scanned, skipManualCandidateReset);
       else scanWarning.value = '原始包区扫描未更新，请重新扫描后核对。';
     }
   } catch (err) {
-    if (!unmounted && seq === refreshSeq) {
+    if (current()) {
       if (preserveMessages) refreshWarning.value = '操作后的状态未更新，请刷新状态后再继续。';
       else error.value = formatError(err);
     }
@@ -727,7 +730,7 @@ async function checkPluginReceipts() {
   checkingReceipts = true;
   try {
     const { batches: next } = await fetchUpstreamStagingBatches();
-    if (unmounted || !routeCurrent.value || seq !== refreshSeq || working.value) return;
+    if (unmounted || !routeCurrent.value || seq !== refreshSeq || working.value || readVersion !== pipelineVersion.value) return;
     receiptWarning.value = '';
     const changed = next.length !== batches.value.length || next.some((b, i) => {
       const old = batches.value[i];
@@ -1417,12 +1420,15 @@ onMounted(() => {
   void refreshAll();
 });
 
+watch(
+  [routeCurrent, pipelineVersion, loading, working, showEnvModal, showDeliveryCacheModal],
+  ([active, version, ...blocked]) => {
+    if (active && version !== readVersion && !blocked.some(Boolean)) void refreshAll({ preserveMessages: true });
+  }
+);
+
 onActivated(() => {
-  const nextDirty = getAdmissionPipelineDirtyVersion('staging');
-  if (nextDirty !== seenPipelineDirtyVersion && !working.value && !loading.value) {
-    seenPipelineDirtyVersion = nextDirty;
-    void refreshAll({ preserveMessages: true });
-  } else if (initialLoaded.value) {
+  if (initialLoaded.value && readVersion === pipelineVersion.value) {
     void checkPluginReceipts();
   }
 });

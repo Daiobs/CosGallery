@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { useAuthStore } from '../stores/auth';
 import { pinia } from '../stores/pinia';
-import { resetAdmissionPipelineStateForTest, sharedAdmissionPipelineState } from '../utils/admission-pipeline-events';
+import { notifyAdmissionPipelineUpdated, resetAdmissionPipelineStateForTest, sharedAdmissionPipelineState } from '../utils/admission-pipeline-events';
 import UpstreamStagingView from './UpstreamStagingView.vue';
 
 const apiMocks = vi.hoisted(() => ({
@@ -363,6 +363,47 @@ describe('UpstreamStagingView', () => {
       entry: { id: 'pw-2', source: 'ecytt', label: 'Synthetic Alt', updatedAt: '2026-12-10T10:15:00.000Z' }
     });
     apiMocks.removeUpstreamUnpackPassword.mockResolvedValue({ ok: true });
+  });
+
+  it.each([false, true])('does not consume a new batch with an older staging read (early return: %s)', async early => {
+    let finish!: (response: unknown) => void;
+    apiMocks.fetchUpstreamStagingBatches.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const { wrapper, router } = await mountStagingView(true);
+    onTestFinished(() => wrapper.unmount());
+    await router.push('/creator-admission/radar');
+    notifyAdmissionPipelineUpdated({ sourceTab: 'radar' });
+    notifyAdmissionPipelineUpdated({ sourceTab: 'radar' });
+    if (early) await router.push('/creator-admission/staging');
+    await flushPromises();
+    expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(1);
+    finish({ batches: [] });
+    await flushPromises();
+    if (!early) {
+      expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(1);
+      await router.push('/creator-admission/staging');
+      await flushPromises();
+    }
+    expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(2);
+    expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledTimes(2);
+    expect(wrapper.find('[data-test="staging-batch-row-2026-12-10-b01"]').exists()).toBe(true);
+    expect(apiMocks.scanUpstreamUnpackInbox).not.toHaveBeenCalled();
+  });
+
+  it('does not re-fetch for its own notifications or loop after a failed staging refresh', async () => {
+    const { wrapper } = await mountStagingView();
+    onTestFinished(() => wrapper.unmount());
+    notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
+    await flushPromises();
+    expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledTimes(1);
+    apiMocks.fetchUpstreamUnpackJobs.mockRejectedValueOnce(new Error('状态读取失败'));
+    notifyAdmissionPipelineUpdated({ sourceTab: 'local' });
+    await flushPromises();
+    expect(wrapper.find('[data-test="staging-refresh-warning"]').exists()).toBe(true);
+    expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledTimes(2);
+    await wrapper.get('[data-test="staging-refresh-btn"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledTimes(3);
+    expect(wrapper.find('[data-test="staging-refresh-warning"]').exists()).toBe(false);
   });
 
   it('retires old inbox actions and validation when a saved root changes during refresh', async () => {

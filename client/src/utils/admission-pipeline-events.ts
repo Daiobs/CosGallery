@@ -18,11 +18,12 @@ export interface LegacyRadarUpdateDetail {
 
 const ALL_PIPELINE_TABS: readonly AdmissionPipelineTab[] = ['radar', 'staging', 'local'];
 
-const dirtyVersions: Record<AdmissionPipelineTab, number> = {
+// A request from a cached tab can finish after the user has already returned.
+const dirtyVersions = reactive<Record<AdmissionPipelineTab, number>>({
   radar: 0,
   staging: 0,
   local: 0
-};
+});
 
 /**
  * Lightweight shared reactive snapshot populated by CreatorAdmissionView when
