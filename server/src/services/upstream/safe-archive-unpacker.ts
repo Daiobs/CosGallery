@@ -1641,7 +1641,7 @@ export function findProtectedPendingAdmissionUnpackJobs(
   return protectedByPlanId;
 }
 
-function deriveCleanupView(
+export function deriveCleanupView(
   cleanupStatus: UpstreamUnpackCleanupStatus,
   cleanupError: string | null
 ): {

@@ -8,6 +8,12 @@ import type {
   UpstreamUnpackJobView
 } from '../api/upstream-radar';
 
+export function onlyProcessingCleanupFailed(job: Pick<UpstreamUnpackJobView, 'cleanupTargets'>): boolean {
+  const targets = job.cleanupTargets;
+  return targets?.processingDir === 'failed' &&
+    (targets.sourceArchive === 'recycled' || targets.sourceArchive === 'already_absent');
+}
+
 export interface BatchUnpackProgressState {
   active: boolean;
   batchId?: string | null;

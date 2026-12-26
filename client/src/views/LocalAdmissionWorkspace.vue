@@ -341,6 +341,7 @@ import { admissionExecutionSummary, admissionItemPhase, admissionQueueNotice } f
 
 import * as api from '../api/local-admission';
 import { dismissStaleUpstreamUnpackJob } from '../api/upstream-radar';
+import { onlyProcessingCleanupFailed } from '../utils/upstream-radar-formatters';
 import { updateStorageVolume } from '../api/storage-volumes';
 import { RequestError } from '../api/http';
 import { carryRefreshedChoices,clearAdmissionDraft,lastAdmissionCollection,rememberAdmissionCollection,restoreAdmissionDraft,saveAdmissionDraft } from '../utils/admission-navigation';
@@ -462,6 +463,7 @@ const upstreamFulfillmentSummary=computed(()=>{
   let fulfilledEntryCount=0;
   let unfulfilledEntryCount=0;
   let cleanupFailedCount=0;
+  let workingDirFailedCount=0;
   let pendingCleanupCount=0;
   let recycledCount=0;
   let alreadyAbsentCount=0;
@@ -475,7 +477,8 @@ const upstreamFulfillmentSummary=computed(()=>{
       else if(hasEntry&&!item.upstreamOutcome.fulfilled)unfulfilledEntryCount+=1;
       const outcome=item.upstreamOutcome.cleanupOutcome;
       if(item.upstreamOutcome.cleanupStatus==='failed'||outcome==='failed'){
-        cleanupFailedCount+=1;
+        if(onlyProcessingCleanupFailed(item.upstreamOutcome))workingDirFailedCount+=1;
+        else cleanupFailedCount+=1;
       }else if(outcome==='already_absent'){
         alreadyAbsentCount+=1;
       }else if(outcome==='manual_acknowledged'){
@@ -493,6 +496,9 @@ const upstreamFulfillmentSummary=computed(()=>{
     }
   }
   const cleanupSegments:string[]=[];
+  if(workingDirFailedCount>0){
+    cleanupSegments.push(`${workingDirFailedCount} 个原包已处理，解包工作目录清理失败（可前往「转存与解包」重试）`);
+  }
   if(cleanupFailedCount>0){
     cleanupSegments.push(`有 ${cleanupFailedCount} 个原压缩包回收失败（请前往「转存与解包」顶部告警条重试或确认已手工处理）`);
   }

@@ -630,6 +630,13 @@ describe('Post-PR54 RSI PR 2: Radar, Staging, Unpack & Admission closed-loop rel
         cleanupStatus: 'failed',
         cleanupOutcome: 'failed'
       });
+      db.exec(`UPDATE upstream_unpack_jobs SET cleanup_error='[cleanup_targets:source=recycled,processing=failed] fixture'
+               WHERE id=801`);
+      expect(webSvc.items('batch-outcome-1', 1, 20).items[0]?.upstreamOutcome).toMatchObject({
+        fulfilled: true,
+        cleanupStatus: 'failed',
+        cleanupTargets: { sourceArchive: 'recycled', processingDir: 'failed' }
+      });
     } finally {
       db.close();
     }

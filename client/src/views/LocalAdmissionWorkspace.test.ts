@@ -873,6 +873,24 @@ describe('independent multi-creator admission workspace',()=>{
     }finally{window.removeEventListener(ADMISSION_PIPELINE_UPDATED_EVENT,updated);}
   });
 
+  it('reports a remaining processing directory separately from the already handled source archive', async () => {
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValueOnce({
+      ...collection('completed'), batches: [{ ...batch('a', 17), state: 'completed' }]
+    });
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValueOnce({
+      items: [{ ...item('finished'), state: 'completed', upstreamOrigin: { unpackJobId: 91, source: 'ecytt', entryId: 1 },
+        upstreamOutcome: { fulfilled: true, recycled: false, jobStatus: 'ingested', cleanupStatus: 'failed',
+          cleanupOutcome: 'failed', cleanupTargets: { sourceArchive: 'already_absent', processingDir: 'failed' } }
+      }], total: 1, page: 1, pageSize: 100
+    });
+    const { wrapper } = await render('?collection=collection-one', false);
+    const receipt = wrapper.get('[data-test=upstream-fulfillment-receipt]').text();
+    expect(receipt).toContain('工作目录清理失败');
+    expect(receipt).toContain('已自动核销 1 条');
+    expect(receipt).not.toContain('原压缩包回收失败');
+    wrapper.unmount();
+  });
+
   it('bounds bulk reads, exposes hidden choices and mounts large directory grids only while open',async()=>{
     const folders=Array.from({length:4},(_,i)=>({
       name:'Creator-'+i,selectable:true,matches:[{creatorId:10+i,creatorName:'Creator-'+i,matchedName:'Creator-'+i,matchKind:'canonical' as const}]

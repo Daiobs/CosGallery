@@ -268,7 +268,7 @@
                 <th class="px-2.5 py-1.5">ID / 来源</th>
                 <th class="px-2.5 py-1.5">博主 / 等待区目录</th>
                 <th class="px-2.5 py-1.5">解包状态</th>
-                <th class="px-2.5 py-1.5">原包回收</th>
+                <th class="px-2.5 py-1.5">入库后清理</th>
                 <th class="px-2.5 py-1.5 text-right">操作</th>
               </tr>
             </thead>
@@ -345,14 +345,14 @@
                       :data-test="`retry-cleanup-job-${job.id}`"
                       @click="$emit('retry-cleanup', job.id)"
                     >
-                      重试回收原包
+                      {{ onlyProcessingCleanupFailed(job) ? '重试清理工作目录' : '重试回收原包' }}
                     </button>
                     <button
                       v-if="job.status === 'ingested' && job.cleanupStatus === 'failed'"
                       type="button"
                       class="btn-ghost px-2 py-0.5 text-xs text-muted hover:text-foreground"
                       :disabled="working"
-                      title="确认已手工处理或保留原包，关闭回收失败告警（不删文件）"
+                      title="确认已手工处理或决定保留相关文件，关闭此告警（不删文件）"
                       :data-test="`ack-cleanup-job-${job.id}`"
                       @click="$emit('ack-cleanup', job.id)"
                     >
@@ -385,6 +385,7 @@ import {
   formatArchiveBytes,
   formatJobFailureReason,
   formatManualEntryOption,
+  onlyProcessingCleanupFailed,
   isEntryUnpackOccupied,
   type LiveManualArchiveItem,
   type LiveStagingArchiveItem
@@ -475,6 +476,7 @@ function formatUnpackJobStatus(status: UpstreamUnpackJobView['status']): string 
 }
 
 function formatUnpackCleanupStatus(job: UpstreamUnpackJobView): string {
+  if (onlyProcessingCleanupFailed(job)) return '工作目录清理失败';
   if (job.cleanupOutcome === 'already_absent') return '原包已不存在';
   if (job.cleanupOutcome === 'manual_acknowledged') return '已手工确认';
   switch (job.cleanupStatus) {

@@ -937,6 +937,12 @@ export type UpstreamUnpackCleanupOutcome =
   | 'manual_acknowledged'
   | 'failed';
 
+type CleanupTargetState = 'not_ready' | 'pending' | 'recycled' | 'already_absent' | 'completed' | 'failed';
+export interface UpstreamCleanupTargets {
+  sourceArchive: CleanupTargetState;
+  processingDir: CleanupTargetState;
+}
+
 export interface UpstreamUnpackJobView {
   id: number;
   stagingTaskId: number | null;
@@ -958,6 +964,7 @@ export interface UpstreamUnpackJobView {
   cleanupStatus: 'not_ready' | 'pending' | 'recycled' | 'failed';
   cleanupOutcome?: UpstreamUnpackCleanupOutcome;
   sourceArchiveRecycledByTask?: boolean;
+  cleanupTargets?: UpstreamCleanupTargets;
   errorCode: string | null;
   errorDetail: string | null;
   cleanupError: string | null;

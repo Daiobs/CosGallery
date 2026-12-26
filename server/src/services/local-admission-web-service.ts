@@ -52,7 +52,7 @@ import { decodeAdmissionIssue, admissionErrorDetail, admissionErrorMessage } fro
 import { assertStoragePersistentWritable } from '../db/database-open-guard.js';
 import { tableExists, tableHasColumn } from '../db/schema-compat.js';
 import {
-  deriveUpstreamUnpackCleanupOutcome,
+  deriveCleanupView,
   findProtectedPendingAdmissionUnpackJobs,
   type UpstreamUnpackCleanupStatus
 } from './upstream/safe-archive-unpacker.js';
@@ -1975,15 +1975,16 @@ export class LocalAdmissionWebService {
       const issue=decodeAdmissionIssue(r.last_error);
       const detail=admissionErrorDetail(r.last_error==null?null:String(r.last_error));
       const liveUnpackJob=summary.upstreamOrigin?.unpackJobId!==undefined?unpackJobStatusById.get(summary.upstreamOrigin.unpackJobId):undefined;
-      const cleanupOutcome=liveUnpackJob
-        ? deriveUpstreamUnpackCleanupOutcome(liveUnpackJob.cleanupStatus as UpstreamUnpackCleanupStatus, liveUnpackJob.cleanupError)
+      const cleanup=liveUnpackJob
+        ? deriveCleanupView(liveUnpackJob.cleanupStatus as UpstreamUnpackCleanupStatus, liveUnpackJob.cleanupError)
         : null;
       const upstreamOutcome=summary.upstreamOrigin&&state==='completed'?{
         fulfilled:liveUnpackJob?.status==='ingested',
-        recycled:cleanupOutcome==='recycled',
+        recycled:cleanup?.cleanupOutcome==='recycled',
         jobStatus:liveUnpackJob?.status??null,
         cleanupStatus:liveUnpackJob?.cleanupStatus??null,
-        cleanupOutcome
+        cleanupOutcome:cleanup?.cleanupOutcome??null,
+        ...(cleanup?.cleanupTargets.processingDir==='failed'?{cleanupTargets:cleanup.cleanupTargets}:{})
       }:undefined;
       return {...summary,action:String(r.action),state,executionState:r.state??null,...this.itemNextAction(batch,rowWithPlanFlags,blocked),
         ...(upstreamOutcome?{upstreamOutcome}:{}),

@@ -83,7 +83,7 @@
         data-test="failed-cleanup-alert-banner"
       >
         <div class="font-semibold">
-          原压缩包回收失败（{{ cleanupPage?.total ?? failedCleanupJobs.length }} 项）：已入库作品不受影响，可随时点击重试回收原包。
+          {{ cleanupAlertLabel }}（{{ cleanupPage?.total ?? failedCleanupJobs.length }} 项）。已入库作品不受影响，可逐项重试。
         </div>
         <div
           v-for="job in failedCleanupJobs"
@@ -94,6 +94,7 @@
             <span class="font-mono font-semibold">#{{ job.id }}</span>
             <span class="ml-1.5 font-medium">{{ job.creatorName || `#${job.creatorId}` }}</span>
             <span class="ml-1.5 font-mono text-muted">{{ job.sourceArchiveName }}</span>
+            <span v-if="onlyProcessingCleanupFailed(job)" class="ml-2">原包已处理，工作目录清理失败</span>
             <span v-if="job.cleanupError" class="ml-2 text-red-700 dark:text-red-300">· {{ job.cleanupError }}</span>
           </div>
           <div class="flex flex-wrap items-center gap-1.5">
@@ -104,13 +105,13 @@
               :data-test="`alert-retry-cleanup-job-${job.id}`"
               @click="handleRetryCleanup(job.id)"
             >
-              重试回收原包
+              {{ onlyProcessingCleanupFailed(job) ? '重试清理工作目录' : '重试回收原包' }}
             </button>
             <button
               type="button"
               class="btn-ghost px-2 py-0.5 text-xs text-muted hover:text-foreground"
               :disabled="working || loading || cleanupLoading"
-              title="若已手工移动、删除或打算保留原压缩包，可关闭此告警（不操作磁盘文件）"
+              title="确认已手工处理或决定保留相关文件，关闭此告警（不删文件）"
               :data-test="`alert-ack-cleanup-job-${job.id}`"
               @click="handleAcknowledgeCleanup(job.id)"
             >
@@ -316,6 +317,7 @@ import {
 } from '../utils/admission-pipeline-events';
 import {
   formatJobFailureReason,
+  onlyProcessingCleanupFailed,
   transferredCancellationCount,
   normalizeArchivePathKey,
   type BatchUnpackProgressState,
@@ -419,6 +421,10 @@ let cleanupSeq = 0;
 let historySeq = 0;
 const failedCleanupJobs = computed(() => cleanupPage.value?.jobs ??
   jobs.value.filter(job => job.status === 'ingested' && job.cleanupStatus === 'failed'));
+const cleanupAlertLabel = computed(() =>
+  cleanupPage.value?.hasMore || cleanupCursors.value.length || failedCleanupJobs.value.some(onlyProcessingCleanupFailed)
+    ? '入库后清理失败' : '原压缩包回收失败'
+);
 
 function invalidateCleanupRead() {
   cleanupSeq++;
@@ -1255,7 +1261,9 @@ async function handleRetryCleanup(jobId: number) {
   try {
     const res = await retryUpstreamUnpackCleanup(jobId);
     if (unmounted) return;
-    if (res.job.cleanupOutcome === 'already_absent') {
+    if (onlyProcessingCleanupFailed(res.job)) {
+      notice.value = `原包已处理，工作目录清理仍失败。${res.job.cleanupError ?? ''}`;
+    } else if (res.job.cleanupOutcome === 'already_absent') {
       notice.value = `解包记录 #${jobId} 原压缩包已不存在，已归档回收记录（未触发删除）。`;
     } else if (res.job.cleanupOutcome === 'manual_acknowledged') {
       notice.value = `解包记录 #${jobId} 已标记为手工处理完成。`;

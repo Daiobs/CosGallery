@@ -610,6 +610,28 @@ describe('UpstreamStagingView', () => {
     expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
   });
 
+  it.each(['recycled', 'already_absent'])('names the remaining working directory after the archive is %s', async sourceArchive => {
+    const job = {
+      id: 39, status: 'ingested', cleanupStatus: 'failed', creatorId: 1, source: 'ecytt',
+      sourceArchiveName: 'test.7z', sourceArchivePath: 'R:/originals/test.7z',
+      cleanupTargets: { sourceArchive, processingDir: 'failed' }
+    };
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({ jobs: [job], cleanupFailures: { jobs: [job], total: 1, hasMore: false } });
+    apiMocks.retryUpstreamUnpackCleanup.mockResolvedValueOnce({ job });
+    const { wrapper } = await mountStagingView();
+    onTestFinished(() => wrapper.unmount());
+    const banner = wrapper.get('[data-test="failed-cleanup-alert-banner"]');
+    expect(banner.text()).not.toContain('原压缩包回收失败');
+    expect(banner.text()).toContain('工作目录');
+    expect(wrapper.get('[data-test="retry-cleanup-job-39"]').text()).toContain('工作目录');
+    expect(wrapper.get('[data-test="unpack-job-row-39"]').text()).toContain('工作目录清理失败');
+    await wrapper.get('[data-test="alert-retry-cleanup-job-39"]').trigger('click');
+    await flushPromises();
+    expect(apiMocks.retryUpstreamUnpackCleanup).toHaveBeenCalledWith(39);
+    expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('工作目录清理仍失败');
+    expect(apiMocks.acknowledgeUpstreamCleanupFailure).not.toHaveBeenCalled();
+  });
+
   it('pages older failed cleanups independently, retains the page on error, and drops stale responses', async () => {
     apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [] });
     const jobs = Array.from({ length: 200 }, (_, i) => ({
