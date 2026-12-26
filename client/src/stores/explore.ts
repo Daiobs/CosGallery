@@ -43,6 +43,8 @@ export function serializeExploreFilters(filters?: WorkDiscoveryFilters | null): 
   return JSON.stringify(normalized);
 }
 
+type HistoryReadFailure = 'invalid' | 'unavailable' | null;
+
 interface ExploreState {
   items: FeedItem[];
   page: number;
@@ -56,7 +58,7 @@ interface ExploreState {
   recentHistory: {
     key: string;
     queries: string[];
-    readFailed: boolean;
+    readFailure: HistoryReadFailure;
     sessionOnly: boolean;
   } | null;
   searchQuery: string;
@@ -107,15 +109,15 @@ function hasEnoughCommittedSearchCharacters(formattedQuery: string): boolean {
   return (cjkMatches?.length ?? 0) >= MIN_COMMITTED_CJK_CHARACTERS;
 }
 
-export function parseStoredRecentSearchQueries(value: string | null): string[] {
-  if (!value) {
+export function parseStoredRecentSearchQueries(value: string | null): string[] | null {
+  if (value === null) {
     return [];
   }
 
   try {
     const parsed = JSON.parse(value) as unknown;
     if (!Array.isArray(parsed)) {
-      return [];
+      return null;
     }
 
     const seen = new Set<string>();
@@ -138,7 +140,7 @@ export function parseStoredRecentSearchQueries(value: string | null): string[] {
       })
       .slice(0, RECENT_SEARCH_LIMIT);
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -229,28 +231,30 @@ export const useExploreStore = defineStore('explore', {
       }
       if (this.recentHistory?.key === key) return;
 
-      let queries: string[] = [];
-      let readFailed = false;
+      let queries: string[] | null = null;
+      let readFailure: HistoryReadFailure = null;
       try {
         queries = parseStoredRecentSearchQueries(window.localStorage.getItem(key));
+        if (queries === null) readFailure = 'invalid';
       } catch {
-        readFailed = true;
+        readFailure = 'unavailable';
       }
-      this.recentHistory = { key, queries, readFailed, sessionOnly: false };
+      this.recentHistory = { key, queries: queries ?? [], readFailure, sessionOnly: false };
     },
 
     persistRecentSearches(queries: string[] | null) {
       const history = this.recentHistory;
       if (!history || history.key !== this.recentSearchKey) return;
       history.queries = queries ?? [];
-      // A failed read must never cause a write over unseen entries.
-      if (history.readFailed) {
+      // Only an explicit clear can reset malformed data. Leave unreadable storage untouched.
+      if (history.readFailure === 'unavailable' || (history.readFailure === 'invalid' && queries !== null)) {
         history.sessionOnly = true;
         return;
       }
       try {
         if (queries === null) window.localStorage.removeItem(history.key);
         else window.localStorage.setItem(history.key, JSON.stringify(queries));
+        history.readFailure = null;
         history.sessionOnly = false;
       } catch {
         history.sessionOnly = true;

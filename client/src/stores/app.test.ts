@@ -398,6 +398,39 @@ describe('useAppStore locale preferences', () => {
     expect(store.loadingStats).toBe(false);
   });
 
+  it('stops a scan waiting for initialization when a forced refresh supersedes it', async () => {
+    let resolveOld!: (value: AppStatus) => void;
+    fetchStatusMock.mockImplementationOnce(() => new Promise<AppStatus>(done => { resolveOld = done; }))
+      .mockResolvedValue({ ...createAppStatus(), indexedPosts: 99 });
+    const store = useAppStore();
+    const old = store.ensureStatus();
+    const scan = store.refreshScanProgress();
+    await store.ensureStatus(true);
+    resolveOld({ ...createAppStatus(), indexedPosts: 1 });
+    await Promise.all([old, scan]);
+    expect(fetchStatusMock).toHaveBeenCalledTimes(2);
+    expect(fetchAdminScanProgressMock).not.toHaveBeenCalled();
+    expect(store.stats?.indexedPosts).toBe(99);
+    expect(store.statsPollFailures).toBe(0);
+  });
+
+  it('does not wait for initialization from a different permission context when polling', async () => {
+    let resolveOld!: (value: AppStatus) => void;
+    fetchStatusMock.mockImplementationOnce(() => new Promise<AppStatus>(done => { resolveOld = done; }))
+      .mockResolvedValueOnce(createAppStatus('es'));
+    fetchScanProgressMock.mockResolvedValueOnce(createAppStatus().scan);
+    const store = useAppStore();
+    const old = store.ensureStatus();
+    useAuthStore().capabilities.canAccessSettings = false;
+    const scan = store.refreshScanProgress();
+    resolveOld(createAppStatus('en'));
+    await Promise.all([old, scan]);
+    expect(fetchStatusMock).toHaveBeenCalledTimes(2);
+    expect(store.stats?.preferences.defaultLocale).toBe('es');
+    expect(fetchScanProgressMock).toHaveBeenCalledTimes(1);
+    expect(fetchAdminScanProgressMock).not.toHaveBeenCalled();
+  });
+
   it('does not reuse or accept an admin stats request after the endpoint capability changes', async () => {
     let resolveOld!: (value: AppStatus) => void;
     fetchAdminStatsMock.mockImplementationOnce(() => new Promise<AppStatus>(done => { resolveOld = done; }));

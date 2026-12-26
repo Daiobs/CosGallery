@@ -1918,6 +1918,63 @@ describe('UpstreamRadarView', () => {
     }
   });
 
+  it.each(['placeholder', 'failed', 'unchanged'])('keeps a subscription 201 retry automatic after detail refresh (%s)', async state => {
+    const submit = apiMocks.createOrAppendUpstreamStagingBatch;
+    const receipt = await submit.getMockImplementation()!();
+    const rec = await apiMocks.fetchCreatorReconciliation.getMockImplementation()!();
+    const first = rec.buckets.netMissing[0];
+    const second = { ...first, entryId: 3, sourceOrder: 3, cleanTitle: '新增B' };
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue({ ...rec, buckets: { ...rec.buckets, netMissing: [first, second] } });
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [receipt.batch] });
+    submit.mockResolvedValueOnce({ ...receipt, ...peerSkipResult })
+      .mockRejectedValueOnce(new RequestError('上游暂缺占位未加入。如需加入，请刷新详情并核对后手动勾选。', 400, { code: 'NO_ELIGIBLE_ENTRIES' }));
+    const { wrapper } = await mountRadar();
+    try {
+      const get = (id: string) => wrapper.get(`[data-test="${id}"]`);
+      if (state === 'failed') apiMocks.fetchCreatorReconciliation.mockRejectedValueOnce(new Error('详情读取失败'));
+      if (state === 'placeholder') {
+        const placeholder = {
+          ...first, cleanTitle: '上游暂缺', rawTitle: '上游暂缺', mediaSummary: null,
+          declaredImages: null, declaredBytes: null, isUpstreamPlaceholder: true
+        };
+        apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({ ...rec, buckets: { ...rec.buckets, netMissing: [placeholder] } });
+      }
+      await get('enqueue-creator-staging-btn').trigger('click');
+      await flushPromises();
+      expect(submit).toHaveBeenNthCalledWith(1, { source: 'ecytt', subscriptionIds: [1] });
+      expect(get('radar-notice').text()).toContain(receipt.batch.id);
+      if (state === 'failed') expect(get('radar-error').text()).toContain('详情读取失败');
+      if (state === 'placeholder') expect(get('entry-placeholder-badge-2').text()).toContain('上游缺档占位');
+      await get('force-peer-duplicate-btn').trigger('click');
+      await flushPromises();
+      expect(submit).toHaveBeenNthCalledWith(2, {
+        source: 'ecytt', batchId: receipt.batch.id, entryIds: [2], allowPeerDuplicate: true, excludeUpstreamPlaceholders: true
+      });
+      expect(get('radar-error').text()).toContain('上游暂缺占位未加入');
+      expect(wrapper.find('[data-test="force-peer-duplicate-btn"]').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('reports newly ineligible entries alongside a successful whole-subscription enqueue', async () => {
+    const submit = apiMocks.createOrAppendUpstreamStagingBatch;
+    const receipt = await submit.getMockImplementation()!();
+    submit.mockResolvedValueOnce({ ...receipt, skippedIneligibleCount: 2 });
+    const { wrapper } = await mountRadar();
+    try {
+      await wrapper.get('[data-test="enqueue-creator-staging-btn"]').trigger('click');
+      await flushPromises();
+      const notice = wrapper.get('[data-test="radar-notice"]').text();
+      expect(notice).toContain(receipt.batch.id);
+      expect(notice).toContain('1 条待补新图加入批次');
+      expect(notice).toMatch(/跳过.*上游暂缺占位.*2 条/);
+      expect(notice).toContain('跳过不符合条件的条目（如上游暂缺占位、已忽略或已核销）共 2 条');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it('retains a manually selected numbered placeholder when the whole subscription submits only ordinary entries', async () => {
     const rec = await apiMocks.fetchCreatorReconciliation.getMockImplementation()!();
     const normal = rec.buckets.netMissing[0];
@@ -2922,7 +2979,9 @@ describe('UpstreamRadarView', () => {
       expect(get('cart-review-warning').text()).toContain('重新读取');
       await get('force-peer-duplicate-btn').trigger('click');
       await flushPromises();
-      expect(submit).toHaveBeenNthCalledWith(2, { entryIds: [2], source: 'ecytt', batchId: receipt.batch.id, allowPeerDuplicate: true });
+      expect(submit).toHaveBeenNthCalledWith(2, {
+        entryIds: [2], source: 'ecytt', batchId: receipt.batch.id, allowPeerDuplicate: true, excludeUpstreamPlaceholders: true
+      });
     } finally {
       wrapper.unmount();
     }

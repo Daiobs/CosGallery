@@ -1021,6 +1021,7 @@ export async function createOrAppendUpstreamStagingBatch(payload: {
   topologyMode?: 'batch_flat_source' | 'batch_nested_source' | 'flat_per_source';
   maxCreators?: number;
   allowPeerDuplicate?: boolean;
+  excludeUpstreamPlaceholders?: boolean;
 }): Promise<{
   batch: UpstreamStagingBatchView;
   createdCount: number;

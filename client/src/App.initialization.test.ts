@@ -1,10 +1,12 @@
-import { defineComponent, onMounted } from 'vue';
+import { defineComponent, onMounted, type Component } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { createPinia, setActivePinia } from 'pinia';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
+import * as galleryApi from './api/gallery';
 import { fetchAuthStatus, fetchFolders } from './api/gallery';
+import SkeletonCard from './components/SkeletonCard.vue';
 import * as storyboardModule from './composables/useVideoStoryboard';
 import type { AppStatus, AuthStatus, FolderSummary } from './types/api';
 import { useAppStore } from './stores/app';
@@ -15,6 +17,7 @@ import { useFoldersStore } from './stores/folders';
 import { useLikesStore } from './stores/likes';
 import { usePlacesStore } from './stores/places';
 import { useCollectionsStore } from './stores/collections';
+import HomeView from './views/HomeView.vue';
 
 vi.mock('./router', () => ({
   canAccessRoute: () => true,
@@ -23,7 +26,23 @@ vi.mock('./router', () => ({
 }));
 vi.mock('./components/MediaLoadNotice.vue', () => ({ default: { template: '<div />' } }));
 vi.mock('./api/gallery', async () => ({ ...await vi.importActual('./api/gallery'), fetchFolders: vi.fn(), fetchAuthStatus: vi.fn() }));
-const stats = (folders = 1, scan = 1) => ({ folders, indexedPosts: 5, storage: { available: true }, scan: { lastCompletedScan: { id: scan } } } as AppStatus);
+const stats = (folders = 1, scan = 1) => ({
+  folders, indexedPosts: 5, storage: { available: true }, scan: { lastCompletedScan: { id: scan } },
+  libraryIndex: { rebuildRequired: false, ignoredRootMediaCount: 0 }, preferences: { defaultHomeFeedMode: 'random' }
+} as AppStatus);
+
+function accessStatus(mode: AuthStatus['accessMode']): AuthStatus {
+  const admin = mode === 'off';
+  return {
+    enabled: !admin, authenticated: admin, role: admin ? 'admin' : 'anonymous', accessMode: mode,
+    likesMode: admin ? 'shared' : 'local', defaultLocale: null,
+    capabilities: {
+      canManageLibrary: admin, canDeleteMedia: admin, canAccessSettings: admin,
+      canUseSharedLikes: admin, canUseLocalFavorites: !admin, canUseSharedCollections: admin, canUseLocalCollections: !admin
+    }
+  };
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(done => { resolve = done; });
@@ -34,34 +53,38 @@ describe('protected initial hydration versus business invalidation', () => {
   enableAutoUnmount(afterEach);
   beforeEach(() => {
     setActivePinia(createPinia());
+    window.localStorage.removeItem('cosgallery-home-feed-mode');
     vi.mocked(fetchFolders).mockReset();
     vi.mocked(fetchAuthStatus).mockReset();
     useAuthStore().ready = true;
     vi.spyOn(useLikesStore(), 'initialize').mockResolvedValue();
     vi.spyOn(useCollectionsStore(), 'initialize').mockResolvedValue();
   });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
 
-  async function mountAfterStatusFailure() {
+  async function mountAfterStatusFailure(page: Component = { template: '<div data-test="current-page" />' }, initialStatus?: Promise<AppStatus>) {
     const auth = useAuthStore();
     auth.ready = false;
     vi.mocked(fetchAuthStatus).mockRejectedValueOnce(new Error('503 private details'));
     await expect(auth.initialize()).rejects.toThrow('503');
-    const app = useAppStore();
-    vi.spyOn(app, 'fetchStats').mockImplementation(async () => { app.stats = stats(); });
+    const getStatus = vi.spyOn(galleryApi, 'fetchStats').mockResolvedValue(stats());
+    if (initialStatus) getStatus.mockReturnValueOnce(initialStatus);
+    const getProgress = vi.spyOn(galleryApi, 'fetchScanProgress').mockResolvedValue(stats().scan);
     vi.mocked(fetchFolders).mockResolvedValue([]);
-    const page = { template: '<div data-test="current-page" />' };
     const router = createRouter({ history: createMemoryHistory(), routes: [
       { path: '/', component: page },
-      { path: '/share', component: page, meta: { publicShare: true } },
+      { path: '/share', component: { template: '<div data-test="share-page" />' }, meta: { publicShare: true } },
       { path: '/reels', component: page, meta: { shell: 'reels' } }
     ] });
     await router.push('/');
     const wrapper = mount(App, { global: { plugins: [router], stubs: {
-      AppShell: { template: '<main><slot /></main>' }, AuthGate: true, AdminUnlockDialog: true
+      AppShell: { template: '<main><slot /></main>' }, AuthGate: true, AdminUnlockDialog: true, InfiniteLoader: true
     } } });
     await flushPromises();
-    return { auth, router, wrapper };
+    return { auth, router, wrapper, getStatus, getProgress };
   }
 
   it('keeps the page usable on access check failure without exposing errors or retrying automatically', async () => {
@@ -101,14 +124,7 @@ describe('protected initial hydration versus business invalidation', () => {
     expect(fetchAuthStatus).toHaveBeenCalledTimes(2);
     expect(wrapper.get('[data-test=current-page]').element).toBe(page);
     const admin = mode === 'off';
-    pending.resolve({
-      enabled: !admin, authenticated: admin, role: admin ? 'admin' : 'anonymous', accessMode: mode,
-      likesMode: admin ? 'shared' : 'local', defaultLocale: null,
-      capabilities: {
-        canManageLibrary: admin, canDeleteMedia: admin, canAccessSettings: admin,
-        canUseSharedLikes: admin, canUseLocalFavorites: !admin, canUseSharedCollections: admin, canUseLocalCollections: !admin
-      }
-    });
+    pending.resolve(accessStatus(mode));
     await flushPromises();
     expect(auth.statusConfirmed).toBe(true);
     expect(auth.canUseLocalFavorites).toBe(!admin);
@@ -118,6 +134,148 @@ describe('protected initial hydration versus business invalidation', () => {
     expect(wrapper.find('auth-gate-stub').exists()).toBe(mode === 'password');
     if (mode !== 'password') expect(wrapper.get('[data-test=current-page]').element).toBe(page);
     expect(fetchAuthStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it('restores the public home feed on the first successful status after an access retry', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.spyOn(galleryApi, 'fetchFeed').mockResolvedValue({ items: [], page: 1, limit: 18, total: 0, hasMore: false });
+    const { wrapper, getStatus, getProgress } = await mountAfterStatusFailure(HomeView);
+    expect(wrapper.text()).toContain('No posts indexed yet');
+    const first = deferred<AppStatus>();
+    const lateFailure = deferred<void>();
+    getStatus.mockClear().mockResolvedValue(stats(0)).mockReturnValueOnce(first.promise).mockImplementationOnce(async () => {
+      await lateFailure.promise;
+      throw new Error('duplicate request failed');
+    });
+    vi.mocked(fetchAuthStatus).mockResolvedValueOnce(accessStatus('public'));
+    await wrapper.get('[data-test=access-status-retry]').trigger('click');
+    await flushPromises();
+    const app = useAppStore();
+    expect(app.stats).toBeNull();
+    expect(wrapper.findComponent(SkeletonCard).exists()).toBe(true);
+    expect(wrapper.text()).not.toContain('No posts indexed yet');
+
+    first.resolve(stats(0));
+    await flushPromises();
+    lateFailure.resolve();
+    await flushPromises();
+    const snapshot = () => ({
+      requests: getStatus.mock.calls.length, folders: app.stats?.folders,
+      skeleton: wrapper.findComponent(SkeletonCard).exists(), ready: wrapper.text().includes('No folders found yet')
+    });
+    const afterResponse = snapshot();
+    await vi.advanceTimersByTimeAsync(4999);
+    const beforePoll = snapshot();
+    await vi.advanceTimersByTimeAsync(1);
+    await flushPromises();
+    const ready = { requests: 1, folders: 0, skeleton: false, ready: true };
+    expect({ afterResponse, beforePoll, afterPoll: snapshot() }).toEqual({ afterResponse: ready, beforePoll: ready, afterPoll: ready });
+    expect(getProgress).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])('loads the public feed while the former status is still pending (remembered mode: %s)', async remembered => {
+    if (remembered) window.localStorage.setItem('cosgallery-home-feed-mode', 'recent');
+    vi.mocked(fetchFolders).mockResolvedValueOnce([{ id: 7, name: 'Earlier', avatarUrl: '/previous-cover.webp' } as FolderSummary]);
+    const feed = vi.spyOn(galleryApi, 'fetchFeed').mockResolvedValue({ items: [], page: 1, limit: 18, total: 0, hasMore: false });
+    const old = deferred<AppStatus>();
+    const { wrapper, getStatus } = await mountAfterStatusFailure(HomeView, old.promise);
+    const previousCover = () => wrapper.find('img[src="/previous-cover.webp"]').exists();
+    expect(previousCover()).toBe(true);
+    expect(feed).toHaveBeenCalledTimes(remembered ? 1 : 0);
+    feed.mockClear();
+    const current = deferred<AppStatus>();
+    getStatus.mockReturnValueOnce(current.promise);
+    vi.mocked(fetchAuthStatus).mockResolvedValueOnce(accessStatus('public'));
+    await wrapper.get('[data-test=access-status-retry]').trigger('click');
+    await flushPromises();
+    expect(getStatus).toHaveBeenCalledTimes(2);
+    expect(useAppStore().stats).toBeNull();
+    expect(previousCover()).toBe(false);
+    current.resolve(stats(0));
+    await flushPromises();
+    expect(useAppStore().stats?.folders).toBe(0);
+    const beforeOldResponse = {
+      skeleton: wrapper.findComponent(SkeletonCard).exists(), ready: wrapper.text().includes('No folders found yet'),
+      requests: feed.mock.calls.length
+    };
+    old.resolve(stats(99));
+    await flushPromises();
+    expect(beforeOldResponse).toEqual({ skeleton: false, ready: true, requests: 1 });
+    expect(useAppStore().stats?.folders).toBe(0);
+    expect(feed).toHaveBeenCalledTimes(1);
+    expect(feed).toHaveBeenCalledWith(1, 18, 'random', expect.any(Number));
+    expect(wrapper.text()).toContain('No folders found yet');
+  });
+
+  it.each(['success', 'failure'])('shares one status read on return from a public share to home (%s)', async response => {
+    vi.spyOn(galleryApi, 'fetchFeed').mockResolvedValue({ items: [], page: 1, limit: 18, total: 0, hasMore: false });
+    const { wrapper, router, getStatus, getProgress } = await mountAfterStatusFailure(HomeView);
+    getStatus.mockRejectedValueOnce(new Error('offline'));
+    vi.mocked(fetchAuthStatus).mockResolvedValueOnce(accessStatus('public'));
+    await wrapper.get('[data-test=access-status-retry]').trigger('click');
+    await flushPromises();
+    expect(useAppStore().stats).toBeNull();
+    await router.push('/share');
+    await flushPromises();
+    expect(wrapper.find('[data-test=share-page]').exists()).toBe(true);
+    expect(useAppStore().stats).toBeNull();
+    const first = deferred<void>();
+    getStatus.mockClear().mockImplementationOnce(async () => {
+      await first.promise;
+      if (response === 'failure') throw new Error('offline');
+      return stats(0);
+    }).mockRejectedValueOnce(new Error('duplicate request failed'));
+    await router.push('/');
+    await flushPromises();
+    first.resolve();
+    await flushPromises();
+    expect(getStatus).toHaveBeenCalledTimes(1);
+    if (response === 'failure') {
+      expect(getProgress).not.toHaveBeenCalled();
+      expect(wrapper.text()).toContain('Could not load library status');
+      getStatus.mockReset().mockResolvedValue(stats(0));
+      await wrapper.get('.home-layout .btn-primary').trigger('click');
+      await flushPromises();
+      expect(getStatus).toHaveBeenCalledTimes(1);
+    } else {
+      expect(getProgress).toHaveBeenCalledTimes(1);
+    }
+    expect(wrapper.text()).toContain('No folders found yet');
+  });
+
+  it('offers a manual retry when a new role has no status and the first read really fails', async () => {
+    vi.spyOn(galleryApi, 'fetchFeed').mockResolvedValue({ items: [], page: 1, limit: 18, total: 0, hasMore: false });
+    const { wrapper, getStatus } = await mountAfterStatusFailure(HomeView);
+    getStatus.mockClear().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(stats(0));
+    vi.mocked(fetchAuthStatus).mockResolvedValueOnce(accessStatus('public'));
+    await wrapper.get('[data-test=access-status-retry]').trigger('click');
+    await flushPromises();
+    expect(getStatus).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain('Could not load library status');
+    await wrapper.get('.home-layout .btn-primary').trigger('click');
+    await flushPromises();
+    expect(getStatus).toHaveBeenCalledTimes(2);
+    expect(wrapper.text()).toContain('No folders found yet');
+  });
+
+  it('retries a failed public status on the next poll and leaves the page mounted', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { wrapper, getStatus, getProgress } = await mountAfterStatusFailure();
+    const page = wrapper.get('[data-test=current-page]').element;
+    getStatus.mockClear().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(stats(0));
+    vi.mocked(fetchAuthStatus).mockResolvedValueOnce(accessStatus('public'));
+    await wrapper.get('[data-test=access-status-retry]').trigger('click');
+    await flushPromises();
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(getStatus).toHaveBeenCalledTimes(1);
+    expect(useAppStore().stats).toBeNull();
+    expect(getProgress).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await flushPromises();
+    expect(getStatus).toHaveBeenCalledTimes(2);
+    expect(useAppStore().stats?.folders).toBe(0);
+    expect(getProgress).toHaveBeenCalledTimes(1);
+    expect(wrapper.get('[data-test=current-page]').element).toBe(page);
   });
 
   it.each(['stats-first', 'folders-first'])('%s makes one list request and retains initial reading state', async order => {

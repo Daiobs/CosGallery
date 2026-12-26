@@ -107,6 +107,15 @@ function accessContextKey() {
   return JSON.stringify([auth.role, auth.authenticated, auth.enabled, auth.accessMode, auth.capabilities]);
 }
 
+function statusRequestKey(store: Pick<AppState, 'statsGeneration'>) {
+  return `${store.statsGeneration}:${accessContextKey()}`;
+}
+
+function pendingInitialStatus(store: Pick<AppState, 'statsGeneration'>) {
+  const pending = initialStatusRequests.get(store);
+  return pending && pending.key === statusRequestKey(store) ? pending.promise : null;
+}
+
 export function scanResultIdentityKey(result: Pick<ScanRunSummary, 'id' | 'started_at' | 'finished_at'>): string {
   return `${result.id}/${result.started_at}/${result.finished_at ?? ''}`;
 }
@@ -653,12 +662,14 @@ export const useAppStore = defineStore('app', {
     },
 
     ensureStatus(force = false): Promise<void> {
-      const key = () => `${this.statsGeneration}:${accessContextKey()}`;
-      const pending = initialStatusRequests.get(this);
-      if (!force && pending?.key === key()) return pending.promise;
-      if (!force && this.stats && this.statsContext === accessContextKey()) return Promise.resolve();
-      const promise = this.fetchStats({ lightweight: true, background: force });
-      const entry = { key: key(), promise };
+      if (!force) {
+        const pending = pendingInitialStatus(this);
+        if (pending) return pending;
+        if (this.stats && this.statsContext === accessContextKey()) return Promise.resolve();
+      }
+      // After a role reset there is nothing to display. Keep the first failure retryable.
+      const promise = this.fetchStats({ lightweight: true, background: force && this.stats !== null });
+      const entry = { key: statusRequestKey(this), promise };
       initialStatusRequests.set(this, entry);
       void promise.finally(() => {
         if (initialStatusRequests.get(this) === entry) initialStatusRequests.delete(this);
@@ -673,9 +684,8 @@ export const useAppStore = defineStore('app', {
       const runtime = getScanRuntime(this);
       const requestRevision = runtime.scanSnapshotRevision;
       const admin = !options.lightweight && this.shouldUseAdminScanProgress();
-      const contextKey = () => `${this.statsGeneration}:${accessContextKey()}`;
-      const key = contextKey();
-      const current = () => contextKey() === key;
+      const key = statusRequestKey(this);
+      const current = () => statusRequestKey(this) === key;
       if (!options.background) {
         this.loadingStats = true;
         this.error = null;
@@ -764,7 +774,6 @@ export const useAppStore = defineStore('app', {
       }
 
       const requestCapabilityGeneration = runtime.scanCapabilityGeneration;
-      const initialStatsGeneration = this.statsGeneration;
       const initialContext = accessContextKey();
       const admin = this.shouldUseAdminScanProgress();
       const isStillCurrent = () =>
@@ -775,12 +784,14 @@ export const useAppStore = defineStore('app', {
       const request = (async () => {
         try {
           if (!this.stats) {
-            await this.fetchStats({ background: true, lightweight: true });
+            // A capability change can trigger polling while the new role is still initializing.
+            const status = pendingInitialStatus(this) ?? this.fetchStats({ background: true, lightweight: true });
+            const generation = this.statsGeneration;
+            await status;
+            if (generation !== this.statsGeneration) return;
             if (!this.stats) {
               throw new Error('Status unavailable');
             }
-          } else if (this.statsGeneration !== initialStatsGeneration) {
-            return;
           }
           if (!isStillCurrent()) {
             return;

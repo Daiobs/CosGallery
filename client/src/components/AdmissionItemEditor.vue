@@ -208,7 +208,7 @@
           <div v-else class="candidate-cover candidate-cover-fallback" aria-hidden="true">无封面</div>
           <div><strong>对应：{{ selectedWork.title }}</strong><p>副本记录 {{ selectedWork.images }} 图 · {{ selectedWork.videos }} 视频<template v-if="selectedWork.bytes"> · {{ mediaSize(selectedWork.bytes) }}</template> · {{ selectedWork.originalDirectories.join(' / ') }}</p></div>
         </div>
-        <p v-else-if="model.workId" class="hint">对应作品 #{{ model.workId }}（展示资料未缓存；原选择不变）</p>
+        <p v-else-if="model.workId" class="hint">对应作品 #{{ model.workId }}（展示资料未缓存；原选择不变）{{ admissionSourceSummary(model) }}</p>
         <label class="check"><input v-model="model.primary" type="checkbox" @change="markManual" />本目录作为主副本（不选则保留已有主副本）</label>
         <div v-if="acceptExistingVersion&&selectedWork?.sources.length"><p>本次明确以本地副本满足以下来源的获取需求（仅限勾选项，不证明内容完整或相同）：</p><label v-for="source in selectedWork.sources" :key="source.sourceWorkId" class="check"><input v-model="model.acceptSourceIds" type="checkbox" :value="source.sourceWorkId" @change="markManual" />{{ source.sourceOrder }} {{ source.title }} · {{ source.mediaSummary||'来源数量未声明' }}</label></div>
       </template>
@@ -242,7 +242,7 @@ import AdmissionWorkPicker from './AdmissionWorkPicker.vue';
 import AdmissionCurrentDisposition from './AdmissionCurrentDisposition.vue';
 import AdmissionErrorNotice from './AdmissionErrorNotice.vue';
 import { vAdmissionDialog } from '../utils/admission-dialog';
-import { admissionAction,admissionActionLabels,admissionGroups,admissionMatchLabels,admissionReviewIssueLabels,admissionScopeReviewReason,isAdmissionCompletedLater,isAdmissionSelected,isPreviewableAdmissionImage,mediaSize,rememberAdmissionAdCancellations,type AdmissionEntry } from '../utils/admission-ui';
+import { admissionAction,admissionActionLabels,admissionGroups,admissionMatchLabels,admissionReviewIssueLabels,admissionScopeReviewReason,admissionSourceSummary,isAdmissionCompletedLater,isAdmissionSelected,isPreviewableAdmissionImage,mediaSize,rememberAdmissionAdCancellations,type AdmissionEntry } from '../utils/admission-ui';
 import { admissionStructureLayoutLabels,compareAdmissionCounts,comparePeerCounts,netAdmissionSummary,type AdmissionNetSummary } from '../utils/admission-triage';
 import { waitingPreviewImageUrl } from '../api/local-admission';
 import type { AdmissionAction,AdmissionActionKind,AdmissionItem,AdmissionPreviewSample,AdmissionWork } from '../types/local-admission';

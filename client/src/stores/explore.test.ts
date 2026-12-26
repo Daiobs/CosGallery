@@ -229,10 +229,51 @@ describe('explore recent search history thresholds', () => {
       expect(store.recentSearchQueries).toEqual(['session only']);
       store.removeRecentSearch('session only');
       expect(store.recentSearchQueries).toEqual([]);
+      store.clearRecentSearches();
+      expect(store.recentHistory?.sessionOnly).toBe(true);
     } finally {
       denied.mockRestore();
     }
     expect(storage.getItem('foldergram-recent-search-queries')).toBe('["unread"]');
+  });
+
+  it.each(['["prior",', '{"prior":true}', 'null', ''])('preserves damaged history %j until this role explicitly clears it', raw => {
+    const auth = useAuthStore();
+    auth.applyStatus({ ...auth.$state, enabled: true, accessMode: 'public' });
+    const key = 'foldergram-recent-search-queries:v1:admin';
+    const otherKey = 'foldergram-recent-search-queries:v1:viewer';
+    window.localStorage.setItem(key, raw);
+    window.localStorage.setItem(otherKey, '["other"]');
+    const store = useExploreStore();
+    store.recordRecentSearch('session only');
+    expect(store.recentSearchQueries).toEqual(['session only']);
+    expect(window.localStorage.getItem(key)).toBe(raw);
+    expect(store.recentHistory?.sessionOnly).toBe(true);
+    store.removeRecentSearch('session only');
+    expect(window.localStorage.getItem(key)).toBe(raw);
+
+    store.recordRecentSearch('another search');
+    store.clearRecentSearches();
+    expect(window.localStorage.getItem(key)).toBeNull();
+    expect(store.recentHistory?.sessionOnly).toBe(false);
+    store.recordRecentSearch('fresh');
+    expect(window.localStorage.getItem(key)).toBe('["fresh"]');
+    expect(window.localStorage.getItem(otherKey)).toBe('["other"]');
+  });
+
+  it('does not resume writes over damaged history if clearing fails', () => {
+    const key = 'foldergram-recent-search-queries';
+    window.localStorage.setItem(key, '[');
+    const store = useExploreStore();
+    const denied = vi.spyOn(Storage.prototype, 'removeItem').mockImplementationOnce(() => { throw new DOMException('Denied'); });
+    try {
+      store.clearRecentSearches();
+    } finally {
+      denied.mockRestore();
+    }
+    store.recordRecentSearch('session only');
+    expect(window.localStorage.getItem(key)).toBe('[');
+    expect(store.recentHistory?.sessionOnly).toBe(true);
   });
 
   it('records 2-character CJK queries and >=3-character queries while rejecting 1-CJK and 2-ASCII queries', () => {

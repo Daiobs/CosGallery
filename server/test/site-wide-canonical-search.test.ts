@@ -1134,6 +1134,70 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     }
   });
 
+  it('scores EXIF text past an embedded NUL consistently with filename and metadata-only matches', async () => {
+    const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
+    const folder = repositories.folderRepository.upsert({ name: 'Lab', slug: 'lab', folderPath: 'Lab' });
+    const add = (filename: string, sortTimestamp: number) => insertCarouselPost({
+      folderId: folder.id, sourcePath: 'Lab/' + sortTimestamp, filenames: [filename], sortTimestamp
+    });
+    const combined = add('sony-a.jpg', 100);
+    const filenameOnly = add('sony-b.jpg', 200);
+    const exifOnly = add('frame.jpg', 300);
+    const hiddenSuffix = add('other.jpg', 400);
+    const database = db.connection;
+    const update = database.prepare('UPDATE images SET exif_json = ? WHERE filename = ?');
+    update.run(JSON.stringify({ cameraMake: 'x\0sony' }), 'sony-a.jpg');
+    update.run(JSON.stringify({ cameraMake: 'sony' }), 'frame.jpg');
+    update.run(JSON.stringify({ cameraMake: 'x\0sony' }), 'other.jpg');
+    const results = searchVisiblePostMatches('sony', {
+      database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL
+    });
+    expect(results.map(row => [row.postId, row.searchRank])).toEqual([
+      [combined, 224], [filenameOnly, 198], [hiddenSuffix, 26], [exifOnly, 26]
+    ]);
+  });
+
+  it('narrows a broad leading filename term without changing phrase scores or matched member positions', async () => {
+    const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
+    const database = db.connection;
+    const folder = repositories.folderRepository.upsert({ name: 'Lab', slug: 'lab', folderPath: 'Lab' });
+    const add = (id: string, filenames: string[], caption?: string) =>
+      insertCarouselPost({ folderId: folder.id, sourcePath: 'Lab/' + id, filenames, caption });
+    const byName = add('1', ['initial.jpg', 'broad-2.jpg'], 'nebula');
+    const byLens = add('2', ['portrait.jpg', 'lens.jpg'], 'nebula');
+    const phrase = add('3', ['broad nebula.jpg', 'last.jpg']);
+    add('4', ['nebula.jpg', 'broad-split.jpg']);
+    add('5', ['cover.jpg', 'broad-hidden.jpg'], 'nebula');
+    database.prepare("UPDATE images SET exif_json=? WHERE filename='lens.jpg'").run(JSON.stringify({ lensModel: 'broad' }));
+    const search = (query: string) => searchVisiblePostMatches(query, {
+      database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL
+    });
+    const forward = 'broad nebula';
+    const reverse = 'nebula broad';
+    const expected = [search(forward), search(reverse)];
+    expect(expected.map(hits => hits.map(hit => [hit.postId, hit.searchRank]))).toEqual([
+      [[phrase, 216], [byName, 38], [byLens, 26]],
+      [[byName, 38], [phrase, 36], [byLens, 26]]
+    ]);
+    database.exec(`
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
+      INSERT INTO search_filename_dict(filename_lc) SELECT 'broad-unused-' || i FROM n
+    `);
+    const spy = vi.spyOn(database, 'prepare');
+    try {
+      expect([search(forward), search(reverse)]).toEqual(expected);
+      for (const query of [forward, reverse]) {
+        const page = repositories.postRepository.searchVisiblePosts(query, 1, 10);
+        expect(page.items.map(post => [post.id, post.matchedMediaIndex]).sort()).toEqual(
+          [[byName, 2], [byLens, 2], [phrase, 1]].sort()
+        );
+      }
+      expect(spy.mock.calls.some(([sql]) => sql.includes('FROM images AS i INDEXED BY idx_images_filename_lc_visible'))).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('ranks scoped filenames on the first pass and rescans just the eligible EXIF hits', async () => {
     const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
     const folder = repositories.folderRepository.upsert({ name: 'Case', slug: 'case', folderPath: 'Case' });

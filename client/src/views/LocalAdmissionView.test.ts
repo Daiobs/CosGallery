@@ -226,10 +226,10 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     expect(api.executeAdmission).not.toHaveBeenCalled();
   });
 
-  it.each([true,false])('restores only the original pending work target and source choices (target in preview: %s)',async inPreview=>{
+  it.each([[true,72],[false,72],[false,73]] as const)('restores the pending work and source choices (target in preview: %s, source: %s)',async (inPreview,sourceId)=>{
     const suggested={...work,thumbnailUrl:'/test-first.webp'};
     const chosen={...work,workId:92,title:'改选作品',thumbnailUrl:'/test-second.webp',
-      sources:[{...work.sources[0]!,sourceWorkId:72,title:'改选来源'}]};
+      sources:[{...work.sources[0]!,sourceWorkId:sourceId,title:'改选来源'}]};
     const entry:AdmissionItem={...item('first','B'),candidates:inPreview?[suggested,chosen]:[suggested],
       suggestedAction:{key:'first',action:'existing',workId:91,acceptSourceIds:[71]}};
     vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:[entry],total:1,page:1,pageSize:100});
@@ -245,7 +245,7 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     await wrapper.get('[role=dialog] input').setValue(true);
     await wrapper.get('[data-test=admission-execute]').trigger('click');await flushPromises();
     const original=vi.mocked(api.executeAdmission).mock.calls[0]![1];
-    expect(original.actions[0]).toMatchObject({action:'existing',workId:92,acceptSourceIds:[72]});
+    expect(original.actions[0]).toMatchObject({action:'existing',workId:92,acceptSourceIds:[sourceId]});
     wrapper.unmount();
     const {wrapper:reopened}=await render('?batch=batch-synthetic');
     const row=reopened.get('[data-test=admission-item-first]');
@@ -257,11 +257,15 @@ describe('web local admission without CLI or raw identity inputs',()=>{
     }else{
       expect.soft(row.find('.work-selection').exists()).toBe(false);
       expect.soft(row.text()).toContain('对应作品 #92');
+      expect.soft(row.text()).toContain('#'+sourceId);
     }
     await button(reopened,'查看并重试原提交').trigger('click');
     const confirmation=reopened.get('.confirmation-list').text();
     expect.soft(confirmation).not.toContain(suggested.title);
     expect.soft(confirmation).toContain(inPreview?chosen.title:'作品 #92');
+    expect.soft(confirmation).toContain('#'+sourceId);
+    expect.soft(confirmation).not.toContain('#71');
+    if(inPreview)expect.soft(confirmation).toContain('改选来源');
     if(!inPreview)expect.soft(confirmation).toContain('已选来源 1 项');
     await reopened.get('[role=dialog] input').setValue(true);
     await reopened.get('[data-test=admission-execute]').trigger('click');await flushPromises();
