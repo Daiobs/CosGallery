@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 import { resolveBinary } from 'dbmate';
+import { TEST_DBMATE_FLAGS } from '../src/db/test-migration-template.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ArchiveCatalogService } from '../src/services/archive-catalog-service.js';
@@ -44,7 +45,7 @@ function runDbmate(
 ): void {
   const result = spawnSync(
     resolveBinary(),
-    ['--url', toDbmateUrl(dbPath), '--migrations-dir', dir, '--no-dump-schema', command, ...extraArgs],
+    ['--url', toDbmateUrl(dbPath), '--migrations-dir', dir, ...TEST_DBMATE_FLAGS, '--no-dump-schema', command, ...extraArgs],
     { encoding: 'utf8' }
   );
   if (result.status !== 0) {

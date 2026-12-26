@@ -5,6 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveBinary } from 'dbmate';
+import { TEST_DBMATE_FLAGS } from '../src/db/test-migration-template.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { schemaSql } from '../src/db/schema.js';
@@ -59,7 +60,7 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
     const dbUrl = toDbmateUrl(dbPath);
     const dbmateBin = resolveBinary();
 
-    const up1 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'up'], {
+    const up1 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up1.status, up1.stderr).toBe(0);
@@ -89,13 +90,13 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
     const allMigrationFiles = (await fs.readdir(migrationsDir)).filter((f) => f.endsWith('.sql')).sort();
     const newerThan040 = allMigrationFiles.filter((f) => f.slice(0, 6) > '000040');
     for (let i = 0; i < newerThan040.length; i += 1) {
-      const downNewer = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
+      const downNewer = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'down'], {
         encoding: 'utf8'
       });
       expect(downNewer.status, downNewer.stderr).toBe(0);
     }
 
-    const down040 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
+    const down040 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'down'], {
       encoding: 'utf8'
     });
     expect(down040.status, down040.stderr).toBe(0);
@@ -112,7 +113,7 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       db.close();
     }
 
-    const down039 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
+    const down039 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'down'], {
       encoding: 'utf8'
     });
     expect(down039.status, down039.stderr).toBe(0);
@@ -127,7 +128,7 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       db.close();
     }
 
-    const up2 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'up'], {
+    const up2 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up2.status, up2.stderr).toBe(0);

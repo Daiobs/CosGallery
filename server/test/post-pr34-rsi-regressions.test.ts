@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { resolveBinary } from 'dbmate';
+import { TEST_DBMATE_FLAGS } from '../src/db/test-migration-template.js';
 import sharp from 'sharp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { schemaSql } from '../src/db/schema.js';
@@ -51,7 +52,7 @@ describe.sequential('Post-PR34 Autonomous RSI regressions (Clues A, C, D, F + Ho
         await fs.rm(path.join(through037, file));
       }
     }
-    const up37 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through037, '--no-dump-schema', 'up'], {
+    const up37 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through037, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up37.status).toBe(0);
@@ -97,7 +98,7 @@ describe.sequential('Post-PR34 Autonomous RSI regressions (Clues A, C, D, F + Ho
         await fs.rm(path.join(through038, file));
       }
     }
-    const up38 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through038, '--no-dump-schema', 'up'], {
+    const up38 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through038, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up38.status).toBe(0);
@@ -211,7 +212,7 @@ describe.sequential('Post-PR34 Autonomous RSI regressions (Clues A, C, D, F + Ho
       db.close();
     }
 
-    const downStep = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through038, '--no-dump-schema', 'down'], {
+    const downStep = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through038, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'down'], {
       encoding: 'utf8'
     });
     expect(downStep.status).toBe(0);
@@ -229,7 +230,7 @@ describe.sequential('Post-PR34 Autonomous RSI regressions (Clues A, C, D, F + Ho
       db.close();
     }
 
-    const up38Again = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through038, '--no-dump-schema', 'up'], {
+    const up38Again = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through038, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up38Again.status).toBe(0);

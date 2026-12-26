@@ -6,6 +6,10 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { isIsolatedTestDatabaseAllowed } from './database-open-guard.js';
 
+// dbmate reads the working directory's .env independently of Node's APP_ENV_FILE.
+// Pin the table as well: an inherited shell setting takes precedence over dotenv.
+export const TEST_DBMATE_FLAGS = ['--env-file', os.devNull, '--migrations-table', 'schema_migrations'] as const;
+
 export const TEST_MIGRATION_TEMPLATE_ENV = 'COSGALLERY_TEST_MIGRATION_TEMPLATE';
 export const TEST_MIGRATION_TEMPLATE_PATH_ENV = 'COSGALLERY_TEST_MIGRATION_TEMPLATE_PATH';
 

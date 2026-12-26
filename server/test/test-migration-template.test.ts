@@ -1,3 +1,4 @@
+import { spawnSync, type SpawnSyncOptions } from 'node:child_process';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -7,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   defaultMigrationsDirectory,
+  runDbmateUp,
   runStartupMigrations
 } from '../src/db/migration.js';
 import {
@@ -208,6 +210,27 @@ describe('test migration template cache guardrails and parity', () => {
       expect(fsSync.readFileSync(databasePath).equals(marker)).toBe(true);
     } finally {
       publish.mockRestore();
+    }
+  });
+
+  it.each(['file', 'shell'])('ignores dbmate table overrides from the caller %s in isolated tests', async source => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-dbm-env-'));
+    tempRoots.push(root);
+    const databasePath = path.join(root, 'fixture.sqlite');
+    await fs.writeFile(path.join(root, '.env'), 'DBMATE_MIGRATIONS_TABLE=outside_schema\n');
+    vi.stubEnv('DBMATE_MIGRATIONS_TABLE', source === 'shell' ? 'outside_schema' : undefined);
+    const fromFixture = (command: string, args: string[], options: SpawnSyncOptions) => {
+      expect(args[args.indexOf('--env-file') + 1]).toBe(os.devNull);
+      return spawnSync(command, args, { ...options, cwd: root });
+    };
+    runDbmateUp(databasePath, { spawnSyncImpl: fromFixture as typeof spawnSync });
+    const db = new DatabaseSync(databasePath, { readOnly: true });
+    try {
+      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(row => row.name);
+      expect.soft(tables).not.toContain('outside_schema');
+      expect(tables).toContain('schema_migrations');
+    } finally {
+      db.close();
     }
   });
 
