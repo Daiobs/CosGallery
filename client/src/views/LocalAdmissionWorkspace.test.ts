@@ -951,6 +951,19 @@ describe('independent multi-creator admission workspace',()=>{
     expect(wrapper.text()).not.toContain('原目录已不存在');
   });
 
+  it('locks the optional source while refreshing the selected waiting scope',async()=>{
+    const {wrapper}=await render('',false);
+    await wrapper.get('[data-folder="甲别名"] .folder-name input').setValue(true);await flushPromises();
+    const picker=()=>wrapper.get('[data-folder="甲别名"] details select');
+    expect(picker().attributes('disabled')).toBeUndefined();
+    let finish!:(value:AdmissionWorkspace)=>void;
+    vi.mocked(api.fetchAdmissionWorkspace).mockReturnValueOnce(new Promise(resolve=>{finish=resolve;}));
+    await button(wrapper,'重新读取等待区').trigger('click');await flushPromises();
+    expect(picker().attributes('disabled')).toBeDefined();
+    finish(workspace);await flushPromises();
+    expect(picker().attributes('disabled')).toBeUndefined();
+  });
+
   it('blocks a waiting-root refresh and stale-job dismissal while a selected directory is still loading',async()=>{
     vi.mocked(api.fetchAdmissionWorkspace).mockResolvedValue({...workspace,unpackedReadySummary:{
       targetVolumeId:1,onOtherVolume:false,pendingJobCount:1,creatorCount:0,dirCount:0,staleJobCount:1,staleJobIds:[77],groups:[]

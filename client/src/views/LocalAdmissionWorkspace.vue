@@ -190,7 +190,7 @@
                 </template>
               </details>
             </template>
-            <AdmissionSourcePicker v-if="choices[folder.name].creator" v-model="choices[folder.name].sourceEvidenceId" :creator-id="choices[folder.name].creator!.id" />
+            <AdmissionSourcePicker v-if="choices[folder.name].creator" v-model="choices[folder.name].sourceEvidenceId" :creator-id="choices[folder.name].creator!.id" :disabled="busy||loading" />
           </template>
         </template>
       </article>
