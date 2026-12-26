@@ -290,6 +290,7 @@ const dockHovered = ref(false);
 const preloadedUrls = new Set<string>();
 let unmounted = false;
 let scrollFrame = 0;
+let inputSincePin = false;
 let progressSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let resizeAnchorTimer: ReturnType<typeof setTimeout> | null = null;
 let preloadTimer: ReturnType<typeof setTimeout> | null = null;
@@ -339,6 +340,7 @@ function clearResizeAnchor() {
 }
 
 function handleUserInteractionStart() {
+  inputSincePin = pinnedIndex.value !== null;
   clearPendingJump();
   clearResizeAnchor();
   programmaticScrollUntil = 0;
@@ -636,6 +638,7 @@ function scheduleResizeAnchorSettle() {
 }
 
 function applyScrollForAnchor(restoredTop: number) {
+  inputSincePin = false;
   isRestoringAnchor = true;
   try {
     pendingJumpTargetIndex = null;
@@ -714,6 +717,17 @@ function handleLayoutResize() {
       }
     }
     return;
+  }
+
+  // The browser may scroll before it delivers either the scroll event or our frame.
+  // A resize alone can also move the page, especially when clamped at the document bottom.
+  if (inputSincePin && pinnedIndex.value !== null && activeResizeAnchor === null && !hasActivePendingJump()) {
+    const root = document.scrollingElement ?? document.documentElement;
+    if (window.scrollY + root.clientHeight < root.scrollHeight - 1) {
+      const previous = pinnedIndex.value;
+      readScrollPosition();
+      if (currentIndex.value !== previous) recordPendingProgress(currentIndex.value);
+    }
   }
 
   const anchor = captureAnchorBeforeLayoutChange();
@@ -868,6 +882,7 @@ function scrollToItemIndex(
   }
   // A resumed item can share the bottom scroll position with earlier items.
   const atEnd = jumpClampedAtEnd(top);
+  inputSincePin = false;
   pinnedIndex.value = atEnd || jumpOrigin.value !== null ? clamped : null;
   scrollY.value = atEnd ? window.scrollY : top;
 }
