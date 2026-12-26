@@ -1175,9 +1175,10 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     const forward = 'broad nebula';
     const reverse = 'nebula broad';
     const expected = [search(forward), search(reverse)];
-    expect(expected[0]?.map(hit => hit.postId).sort()).toEqual([byName, byLens, phrase].sort());
-    expect(expected[0]?.find(hit => hit.postId === phrase)?.searchRank)
-      .toBeGreaterThan(expected[1]!.find(hit => hit.postId === phrase)!.searchRank);
+    expect(expected.map(hits => hits.map(hit => [hit.postId, hit.searchRank]))).toEqual([
+      [[phrase, 216], [byName, 38], [byLens, 26]],
+      [[byName, 38], [phrase, 36], [byLens, 26]]
+    ]);
     database.exec(`
       WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
       INSERT INTO search_filename_dict(filename_lc) SELECT 'broad-unused-' || i FROM n
