@@ -74,6 +74,7 @@
       data-test="reader-floating-dock"
       @pointerenter="onDockPointerEnter"
       @pointerleave="onDockPointerLeave"
+      @focusout="onDockFocusOut"
     >
       <div
         v-if="dockExpanded"
@@ -82,6 +83,37 @@
         :aria-label="t('workGallery.readerControlsLabel')"
         data-test="reader-dock-panel"
       >
+        <form v-if="items.length > 1" class="work-reader__jump" data-test="reader-jump-form" @submit.prevent="jumpTo(jumpIndex)">
+          <input
+            ref="jumpInput"
+            v-model.trim="jumpNumber"
+            class="work-reader__jump-input"
+            type="text"
+            inputmode="numeric"
+            enterkeyhint="go"
+            autocomplete="off"
+            data-test="reader-jump-input"
+            :placeholder="`1–${items.length}`"
+            :aria-label="t('workGallery.readerJumpInput', { total: items.length })"
+            :aria-invalid="Boolean(jumpNumber && jumpIndex === null)"
+            @focus="dockPinned = true"
+          />
+          <button type="submit" class="work-reader__tool-btn" data-test="reader-jump-submit" :disabled="jumpIndex === null">
+            {{ t('workGallery.readerJump') }}
+          </button>
+          <button
+            v-if="nextVideoIndex !== undefined"
+            type="button"
+            class="work-reader__tool-btn"
+            data-test="reader-jump-video"
+            @click="jumpTo(nextVideoIndex)"
+          >
+            {{ t(nextVideoIndex === videoIndexes[0] ? 'workGallery.readerFirstVideo' : 'workGallery.readerNextVideo', { position: nextVideoIndex + 1 }) }}
+          </button>
+          <span v-if="jumpNumber && jumpIndex === null" class="work-reader__jump-error" role="alert">
+            {{ t('workGallery.readerJumpInvalid', { total: items.length }) }}
+          </span>
+        </form>
         <div class="work-reader__width-group" role="group" :aria-label="t('workGallery.readerWidthLabel')">
           <button
             v-for="option in READER_WIDTH_OPTIONS"
@@ -113,18 +145,19 @@
 
       <div class="work-reader__dock-pill">
         <button
+          ref="dockTrigger"
           type="button"
           class="work-reader__dock-trigger"
           data-test="reader-dock-toggle"
-          aria-haspopup="true"
           :aria-expanded="dockExpanded"
-          :aria-label="t('workGallery.readerQuickControls')"
-          :title="t('workGallery.readerQuickControls')"
+          :aria-label="`${dockLabel} · ${currentIndex + 1} / ${items.length}`"
+          :title="dockLabel"
           @click="toggleDockPinned"
         >
           <span class="work-reader__counter" data-test="reader-progress-counter">
             {{ currentIndex + 1 }} / {{ items.length }}
           </span>
+          <span v-if="items.length > 1">{{ t('workGallery.readerLocate') }}</span>
           <span
             class="work-reader__dock-chevron"
             :class="{ 'work-reader__dock-chevron--open': dockExpanded }"
@@ -134,6 +167,17 @@
           </span>
         </button>
 
+        <button
+          v-if="jumpOrigin"
+          type="button"
+          class="work-reader__dock-top-btn"
+          data-test="reader-jump-back"
+          :aria-label="t('workGallery.readerReturnPosition', { position: jumpOrigin.anchor.index + 1 })"
+          :title="t('workGallery.readerReturnPosition', { position: jumpOrigin.anchor.index + 1 })"
+          @click="returnFromJump"
+        >
+          {{ t('workGallery.readerJumpBack') }}
+        </button>
         <button
           type="button"
           class="work-reader__dock-top-btn"
@@ -226,6 +270,10 @@ const { readerWidth, setReaderWidth } = useWorkViewModePreference();
 const outerRef = ref<HTMLElement | null>(null);
 const streamRef = ref<HTMLElement | null>(null);
 const dockRef = ref<HTMLElement | null>(null);
+const dockTrigger = ref<HTMLButtonElement | null>(null);
+const jumpInput = ref<HTMLInputElement | null>(null);
+const jumpNumber = ref('');
+const jumpOrigin = ref<{ anchor: ReaderScrollAnchor; correction: number } | null>(null);
 const containerWidth = ref(0);
 const containerTop = ref(0);
 const windowWidth = ref(typeof window === 'undefined' ? 1024 : window.innerWidth);
@@ -376,14 +424,19 @@ function closeDock() {
   clearDockHoverTimer();
   dockPinned.value = false;
   dockHovered.value = false;
+  jumpNumber.value = '';
 }
 
-function toggleDockPinned() {
+function toggleDockPinned(event: MouseEvent) {
   clearDockHoverTimer();
-  dockPinned.value = !dockPinned.value;
-  if (!dockPinned.value) {
-    dockHovered.value = false;
-  }
+  if (dockPinned.value) return closeDock();
+  dockPinned.value = true;
+  // Avoid opening the software keyboard when tapping the video/width controls.
+  if (event.detail === 0) void nextTick(() => jumpInput.value?.focus({ preventScroll: true }));
+}
+
+function onDockFocusOut(event: FocusEvent) {
+  if (event.relatedTarget instanceof Node && !dockRef.value?.contains(event.relatedTarget)) closeDock();
 }
 
 function onDockPointerEnter(event: PointerEvent) {
@@ -435,6 +488,7 @@ const effectiveOriginalQuality = computed(
 );
 
 const dockExpanded = computed(() => !props.modalOpen && (dockPinned.value || dockHovered.value));
+const dockLabel = computed(() => t(props.items.length > 1 ? 'workGallery.readerQuickControls' : 'workGallery.readerControlsLabel'));
 
 const effectiveColumnWidth = computed(() =>
   resolveReaderColumnWidth(containerWidth.value || windowWidth.value || 1120, readerWidth.value)
@@ -457,6 +511,20 @@ const virtualWindow = computed(() =>
 );
 
 const currentIndex = computed(() => findTopVisibleItemIndex(layout.value, relTop.value));
+const jumpIndex = computed(() => {
+  const ordinal = Number(jumpNumber.value);
+  return /^\d+$/.test(jumpNumber.value) && ordinal >= 1 && ordinal <= props.items.length ? ordinal - 1 : null;
+});
+const videoIndexes = computed(() => {
+  const positions: number[] = [];
+  props.items.forEach((item, index) => {
+    if (item.mediaType === 'video') positions.push(index);
+  });
+  return positions;
+});
+const nextVideoIndex = computed(() =>
+  videoIndexes.value.find(index => index > currentIndex.value) ?? videoIndexes.value[0]
+);
 
 const visibleEntries = computed(() => {
   const { startIndex, endIndex } = virtualWindow.value;
@@ -770,7 +838,44 @@ function scrollToItemIndex(
   scrollY.value = top;
 }
 
+function finishJump() {
+  clearResizeAnchor();
+  flushPendingProgressSave();
+  activeVideoImageId.value = null;
+  closeDock();
+  dockTrigger.value?.focus({ preventScroll: true });
+}
+
+function jumpAnchorTop(anchor: ReaderScrollAnchor) {
+  return resolveAnchoredScrollTop(props.items, layout.value, containerTop.value, anchor) ?? 0;
+}
+
+function jumpTo(index: number | undefined | null) {
+  if (index == null || !props.items[index] || isModalScrollLocked()) return;
+  // A sequence of jumps has one way back. Never replace a saved bookmark merely
+  // because the user wanted to inspect a video or look up an ordinal.
+  if (!jumpOrigin.value) {
+    const anchor = captureAnchorBeforeLayoutChange();
+    if (!anchor) return;
+    // Keep the exact gap above the lookahead item or between the header and first item.
+    const top = hasActivePendingJump() ? scrollY.value : window.scrollY;
+    jumpOrigin.value = { anchor, correction: top - jumpAnchorTop(anchor) };
+    syncPendingScrollFrameForFlush();
+  }
+  finishJump();
+  scrollToItemIndex(index, 'auto', true);
+}
+
+function returnFromJump() {
+  if (!jumpOrigin.value || isModalScrollLocked()) return;
+  const { anchor, correction } = jumpOrigin.value;
+  jumpOrigin.value = null;
+  finishJump();
+  applyScrollForAnchor(Math.max(0, jumpAnchorTop(anchor) + correction));
+}
+
 async function continueFromSaved() {
+  jumpOrigin.value = null;
   const banner = resumeBanner.value;
   resumeBanner.value = null;
   clearResizeAnchor();
@@ -792,6 +897,7 @@ async function continueFromSaved() {
 }
 
 async function restartFromTop() {
+  jumpOrigin.value = null;
   clearResizeAnchor();
   discardPendingProgressSave();
   removeWorkReadingProgress(props.readingRole, props.postId);
@@ -804,6 +910,7 @@ async function restartFromTop() {
 }
 
 function scrollToTop() {
+  jumpOrigin.value = null;
   clearResizeAnchor();
   scrollToItemIndex(0, 'auto');
 }
@@ -870,6 +977,7 @@ async function onReaderKeydown(event: KeyboardEvent) {
   }
   if (event.key === 'Escape' && dockExpanded.value) {
     event.preventDefault();
+    if (dockRef.value?.contains(document.activeElement)) dockTrigger.value?.focus({ preventScroll: true });
     closeDock();
     return;
   }
@@ -1012,8 +1120,10 @@ watch(effectiveCanToggleOriginal, (available) => {
 });
 
 watch(
-  () => [props.postId, props.readingRole, props.items.length] as const,
+  () => [props.postId, props.readingRole, props.items.length, props.items] as const,
   ([nextPostId, nextRole, nextLength], previous) => {
+    jumpOrigin.value = null;
+    closeDock();
     const identityChanged = !previous || nextPostId !== previous[0] || nextRole !== previous[1];
     const initialHydration = previous !== undefined && previous[2] === 0 && nextLength > 0;
     if (previous && nextPostId !== previous[0] && nextRole === previous[1]) {
@@ -1045,7 +1155,7 @@ watch(currentIndex, (idx) => {
     schedulePreload();
     return;
   }
-  if (idx > 0 && resumeBanner.value !== null) {
+  if (idx > 0 && resumeBanner.value !== null && (!jumpOrigin.value || Date.now() >= programmaticScrollUntil)) {
     resumeBanner.value = null;
   }
   scheduleProgressSave();
@@ -1216,17 +1326,49 @@ defineExpose({
   align-items: center;
   flex-wrap: wrap;
   justify-content: flex-end;
+  max-width: min(100%, 19rem);
   gap: 0.4rem;
-  padding: 0.35rem 0.5rem;
-  border-radius: 999px;
+  padding: 0.5rem;
+  border-radius: 1rem;
   border: 1px solid var(--border);
   background: color-mix(in srgb, var(--surface) 94%, transparent);
   backdrop-filter: blur(10px);
   box-shadow: 0 8px 26px rgb(0 0 0 / 18%);
 }
+.work-reader__jump {
+  display: flex;
+  flex: 0 0 100%;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.2rem;
+}
+.work-reader__jump-input {
+  flex: 1 1 5rem;
+  min-width: 0;
+  padding: 0.25rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 1rem;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.work-reader__jump-input[aria-invalid='true'] {
+  border-color: var(--status-danger-text);
+}
+.work-reader__jump-error {
+  flex-basis: 100%;
+  color: var(--status-danger-text);
+  font-size: 0.8rem;
+}
 .work-reader__dock-pill {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 0.25rem;
   padding: 0.3rem 0.45rem;
   border-radius: 999px;
