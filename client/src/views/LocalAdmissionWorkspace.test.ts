@@ -640,6 +640,37 @@ describe('independent multi-creator admission workspace',()=>{
     release({items:[item('late')],total:1,page:1,pageSize:100});await flushPromises();
     expect(returned.wrapper.find('[data-test=admission-item-late]').exists()).toBe(false);
   });
+  it.each(['new','skip'] as const)('keeps the collection work target aligned with the %s action after editing and draft restoration',async kind=>{
+    const work={workId:91,title:'上次作品',catalogNo:1,images:2,videos:0,thumbnailUrl:'/test-first.webp',primaryLocalWorkId:19,
+      localState:'available',originalDirectories:['原目录'],sources:[{sourceWorkId:71,title:'上次来源',sourceOrder:'001',mediaSummary:'2P',taskIds:[]}]};
+    const candidate:AdmissionItem={...item('a-first','B'),ads:[],candidates:[work],
+      suggestedAction:{key:'a-first',action:'existing',workId:91,acceptSourceIds:[71]}};
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:[candidate],total:1,page:1,pageSize:100});
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValue({...collection(),batches:[batch()]});
+    const {wrapper}=await render('?collection=collection-one');
+    const row=await editItem(wrapper,'a-first');
+    expect(row.get('.work-selection').text()).toContain(work.title);
+    expect(row.text()).toContain('上次来源');
+    await row.get('select').setValue(kind);
+    await wrapper.get('[data-test=collection-confirm]').trigger('click');
+    expect.soft(wrapper.get('.confirmation-list').text()).not.toContain(work.title);
+    await button(wrapper,'返回核对').trigger('click');
+    await row.get('select').setValue('existing');
+    expect.soft(row.find('.work-selection').exists()).toBe(false);
+    expect.soft(row.text()).not.toContain('上次来源');
+    await wrapper.get('[data-test=collection-confirm]').trigger('click');
+    await wrapper.get('[role=dialog] input').setValue(true);
+    expect(wrapper.get<HTMLButtonElement>('[data-test=collection-execute]').element.disabled).toBe(true);
+    wrapper.unmount();
+    saveAdmissionDraft('collection-one',[{batchId:'a',creatorId:17,item:candidate,
+      action:{key:candidate.key,action:kind,displayTitle:candidate.displayTitle,selectionOrigin:'manual',acceptSourceIds:[],approvedAds:[]}}]);
+    const {wrapper:reopened}=await render('?collection=collection-one');
+    const restored=await editItem(reopened,'a-first');
+    expect(restored.get<HTMLSelectElement>('select').element.value).toBe(kind);
+    await reopened.get('[data-test=collection-confirm]').trigger('click');
+    expect.soft(reopened.get('.confirmation-list').text()).not.toContain(work.title);
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+  });
   it('shows the actual pending Work id rather than an older cached draft Work on retry',async()=>{
     const work={workId:91,title:'旧展示作品',catalogNo:1,images:2,videos:0,thumbnailUrl:null,primaryLocalWorkId:19,localState:'available',originalDirectories:['原目录'],sources:[]};
     vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:[{...item('a-first','B'),candidates:[work]}],total:1,page:1,pageSize:100});
