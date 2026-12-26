@@ -394,7 +394,7 @@ export const useExploreStore = defineStore('explore', {
       return (
         this.searchQuery === normalizedQuery &&
         this.searchFilterKey === filterKey &&
-        this.searchInitialized &&
+        (this.searchInitialized || (this.searchLoading && dataGeneration !== null)) &&
         this.searchError === null &&
         this.searchDataGeneration === dataGeneration
       );

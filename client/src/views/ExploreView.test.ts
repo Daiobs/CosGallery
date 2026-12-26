@@ -135,6 +135,137 @@ describe('explore back-navigation search state preservation', () => {
   });
   afterEach(() => { vi.useRealTimers(); });
 
+  it.each(['media', 'folders', 'filter'])('loads the random feed only when leaving a direct %s search', async mode => {
+    routerState.route.query = mode === 'filter' ? { rating: 'R18' } : { q: 'sample', tab: mode };
+    vi.mocked(fetchFeed).mockResolvedValue(page([89]));
+    const wrapper = mountView();
+    try {
+      await vi.advanceTimersByTimeAsync(180);
+      await flushPromises();
+      expect(fetchFolders).toHaveBeenCalledTimes(1);
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(mode === 'folders' ? 0 : 1);
+      expect(fetchFeed).not.toHaveBeenCalled();
+      if (mode === 'media') await wrapper.get('button[aria-label="Clear search"]').trigger('click');
+      else await wrapper.get(`button[aria-label="${i18n.global.t('explore.back')}"]`).trigger('click');
+      await flushPromises();
+      const seed = useExploreStore().randomSeed;
+      expect(fetchFeed).toHaveBeenCalledWith(1, 30, 'random', seed);
+      expect(wrapper.get('[data-test=results]').text()).toBe('89');
+      await wrapper.get('input[type=search]').setValue('brief');
+      await wrapper.get('button[aria-label="Clear search"]').trigger('click');
+      await vi.advanceTimersByTimeAsync(180);
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(mode === 'folders' ? 0 : 1);
+      expect(fetchFeed).toHaveBeenCalledTimes(1);
+      expect(useExploreStore().randomSeed).toBe(seed);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('keeps the active filter when clearing text and never loads the random feed behind it', async () => {
+    routerState.route.query = { q: 'sample', rating: 'R18' };
+    vi.mocked(fetchFeedSearch).mockResolvedValueOnce(page([1])).mockResolvedValueOnce(page([1, 2]));
+    const wrapper = mountView();
+    try {
+      await vi.advanceTimersByTimeAsync(180);
+      await wrapper.get('button[aria-label="Clear search"]').trigger('click');
+      await vi.advanceTimersByTimeAsync(180);
+      await flushPromises();
+      expect(routerState.route.query).toEqual({ rating: 'R18' });
+      expect(fetchFeedSearch).toHaveBeenLastCalledWith('', 1, 30, { rating: 'R18' });
+      expect(wrapper.get('[data-test=results]').text()).toBe('1,2');
+      expect(fetchFeed).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it.each([179, 180])('keeps the filter-only search when clearing whitespace at %d ms', async elapsed => {
+    routerState.route.query = { rating: 'R18' };
+    vi.mocked(fetchFeedSearch).mockResolvedValue(page([12], true));
+    const wrapper = mountView();
+    try {
+      await vi.advanceTimersByTimeAsync(elapsed);
+      await flushPromises();
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(elapsed === 179 ? 0 : 1);
+      const input = wrapper.get('input[type=search]');
+      await input.setValue('  ');
+      await wrapper.get('button[aria-label="Clear search"]').trigger('click');
+      expect((input.element as HTMLInputElement).value).toBe('');
+      await vi.advanceTimersByTimeAsync(180 - elapsed);
+      await flushPromises();
+      expect(fetchFeedSearch).toHaveBeenCalledWith('', 1, 30, { rating: 'R18' });
+      expect(wrapper.get('[data-test=results]').text()).toBe('12');
+      expect(useExploreStore().searchPage).toBe(2);
+      await vi.advanceTimersByTimeAsync(180);
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(1);
+      expect(fetchFeed).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it.each(['query', 'filter'])('hides stale links and ignores queued pagination while a %s change is debounced', async mode => {
+    routerState.route.query = { q: 'sample' };
+    vi.mocked(fetchFeedSearch).mockResolvedValueOnce(page([1], true)).mockResolvedValue(page([2]));
+    const wrapper = mount(ExploreView, { global: { stubs: {
+      Avatar: true, ResilientImage: true,
+      InfiniteLoader: { name: 'LoaderProbe', template: '<div />' }
+    } } });
+    try {
+      await vi.advanceTimersByTimeAsync(180);
+      await flushPromises();
+      expect(wrapper.get('a.explore-grid__item').text()).toContain('1.jpg');
+      const queuedLoadMore = wrapper.getComponent({ name: 'LoaderProbe' }).vm.$attrs.onLoadMore as () => Promise<void>;
+      if (mode === 'query') await wrapper.get('input[type=search]').setValue('new search');
+      else routerState.route.query = { q: 'sample', rating: 'R18' };
+      await vi.advanceTimersByTimeAsync(179);
+      const staleLink = wrapper.find('a.explore-grid__item');
+      if (staleLink.exists()) await staleLink.trigger('click', { button: 0 });
+      await queuedLoadMore();
+      expect.soft(routerState.push).not.toHaveBeenCalled();
+      expect.soft(fetchFeedSearch).toHaveBeenCalledTimes(1);
+      expect(wrapper.find('a.explore-grid__item').exists()).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await flushPromises();
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(2);
+      if (mode === 'query') expect(fetchFeedSearch).toHaveBeenLastCalledWith('new search', 1, 30);
+      else expect(fetchFeedSearch).toHaveBeenLastCalledWith('sample', 1, 30, { rating: 'R18' });
+      expect(wrapper.get('a.explore-grid__item').text()).toContain('2.jpg');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it.each(['same', 'auth', 'caption'])('reuses a pending first search only for the same generation on return (%s)', async change => {
+    routerState.route.query = { q: 'sample' };
+    let finish!: (value: ReturnType<typeof page>) => void;
+    vi.mocked(fetchFeedSearch)
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(page([2]));
+    const first = mountView();
+    await vi.advanceTimersByTimeAsync(180);
+    first.unmount();
+    if (change === 'caption') useExploreStore().updateImageCaption(1, 'edited');
+    if (change === 'auth') {
+      const auth = useAuthStore();
+      auth.applyStatus({
+        ...auth.$state, enabled: true, authenticated: false, accessMode: 'public',
+        role: 'anonymous', capabilities: { ...auth.capabilities, canAccessSettings: false }
+      });
+    }
+    const returned = mountView();
+    try {
+      await vi.advanceTimersByTimeAsync(180);
+      finish(page([1]));
+      await flushPromises();
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(change === 'same' ? 1 : 2);
+      expect(returned.get('[data-test=results]').text()).toBe(change === 'same' ? '1' : '2');
+    } finally {
+      returned.unmount();
+    }
+  });
+
   it('preserves loaded search pages when remounting with the same query and generation', async () => {
     routerState.route.query = { q: 'sample' };
     vi.mocked(fetchFeedSearch)
@@ -161,6 +292,15 @@ describe('explore back-navigation search state preservation', () => {
 
     expect(fetchFeedSearch).toHaveBeenCalledTimes(2);
     expect(secondMount.get('[data-test=results]').text()).toBe('1,2');
+    expect(useExploreStore().searchPage).toBe(3);
+    const input = secondMount.get('input[type=search]');
+    await input.setValue('brief');
+    await vi.advanceTimersByTimeAsync(179);
+    expect(secondMount.find('[data-test=results]').exists()).toBe(false);
+    await input.setValue('sample');
+    expect(secondMount.get('[data-test=results]').text()).toBe('1,2');
+    await vi.advanceTimersByTimeAsync(180);
+    expect(fetchFeedSearch).toHaveBeenCalledTimes(2);
     expect(useExploreStore().searchPage).toBe(3);
     secondMount.unmount();
   });
