@@ -947,6 +947,53 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     }
   });
 
+  it('reads explicit titles without collecting sibling paths while preserving mixed legacy ambiguity', async () => {
+    const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
+    const folder = repositories.folderRepository.upsert({ name: 'Museum', slug: 'museum', folderPath: 'Museum' });
+    const creatorId = insertCreator({ name: 'North', seedId: 'north' });
+    const localCreatorFolderId = linkFolder({ folderId: folder.id, creatorId, relativePath: 'Museum', folderName: 'Museum' });
+    const addPost = (name: string, caption: string) => insertSinglePost({
+      folderId: folder.id, sourcePath: 'Museum/' + name, caption, filename: 'frame.jpg'
+    });
+    const addCopy = (relativePath: string, postId: number | null, isActive: 0 | 1 = 1) => insertWorkAndLocalCopy({
+      creatorId, localCreatorFolderId, relativePath, folderName: relativePath, postId, displayTitle: 'Jasper', isActive
+    });
+    const direct = addPost('A', 'Copper');
+    addCopy('A', direct);
+    const read = (term: string) => searchVisiblePostMatches(term, {
+      database: db.connection, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL
+    });
+    const spy = vi.spyOn(db.connection, 'prepare');
+    try {
+      expect(read('copper jasper').map(x => x.postId)).toEqual([direct]);
+      expect.soft(spy.mock.calls.some(([sql]) => sql.includes('copy.relative_path AS copyRelativePath'))).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+
+    const legacy = addPost('B', 'Jasper');
+    const blocked = addPost('C', 'Jasper');
+    const ambiguous = addPost('D', 'Jasper');
+    const foreign = addPost('F', 'Jasper');
+    const otherCreator = insertCreator({ name: 'West', seedId: 'west' });
+    insertWorkAndLocalCopy({
+      creatorId: otherCreator, localCreatorFolderId, relativePath: 'F', folderName: 'F', postId: foreign, displayTitle: 'Jasper'
+    });
+    addCopy('B', null);
+    addCopy('C', null);
+    // Even an inactive explicit link rules out interpreting the path as a legacy copy.
+    addCopy('Old', blocked, 0);
+    addCopy('D', null);
+    // An active copy bound to another post still competes for the same normalized path.
+    addCopy('/D', addPost('E', ''));
+    const ranked = new Map(read('jasper').map(row => [row.postId, row.searchRank]));
+    expect(ranked.get(direct)).toBe(270);
+    expect(ranked.get(legacy)).toBe(540);
+    expect(ranked.get(blocked)).toBe(270);
+    expect(ranked.get(ambiguous)).toBe(270);
+    expect(ranked.get(foreign)).toBe(270);
+  });
+
   function seedSearchPages() {
     const { id: folderId } = repositories.folderRepository.upsert({ name: 'Lens', slug: 'lens', folderPath: 'Lens' });
     return [1, 2, 3, 4].map(i => insertCarouselPost({
