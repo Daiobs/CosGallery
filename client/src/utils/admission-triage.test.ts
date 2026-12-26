@@ -160,6 +160,23 @@ describe('admission-triage helpers & safety guardrails', () => {
     expect(comparePeerCounts(pending, peerBigger)).toBe('对方比本项 +4 图');
   });
 
+  it('compares peer sizes by net bytes in both directions, including legacy attachment-only deductions', () => {
+    const pending = makeItem({
+      key: 'pending',
+      summary: { images: 20, videos: 1, other: 1, bytes: 120_000, netBytes: 100_000, adOther: 1 }
+    });
+    const legacy = makeItem({
+      key: 'legacy',
+      summary: { images: 20, videos: 1, other: 1, bytes: 120_000 },
+      ads: [{ relativePath: 'readme.txt', size: 10_000 }]
+    });
+    const clean = makeItem({ key: 'clean' });
+    expect(comparePeerCounts(pending, legacy)).toBe('净媒体数一致（体积不同）');
+    expect(comparePeerCounts(legacy, pending)).toBe('净媒体数一致（体积不同）');
+    expect(comparePeerCounts(pending, clean)).toBe('净媒体数与体积一致');
+    expect(comparePeerCounts(clean, pending)).toBe('净媒体数与体积一致');
+  });
+
   it('sinks target_conflict and read_error to the bottom and clusters duplicate peers adjacently in triage mode', () => {
     const items = [
       makeItem({ key: 'err', group: 'D', reviewIssues: ['read_error'], conflicts: ['read failed'], summary: { images: 0, videos: 0, other: 0, bytes: 10 } }),

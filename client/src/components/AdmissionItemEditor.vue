@@ -34,7 +34,7 @@
       <span class="item-metrics" data-test="item-media-summary">
         {{ net.netImages }} 图 · {{ net.videos }} 视频
         <small v-if="net.adImages>0" class="ad-count-note" data-test="item-ad-count-note">已扣除 {{ net.adImages }} 张广告图（总 {{ net.totalImages }} 图）</small>
-        <small>{{ mediaSize(net.adImages>0&&net.netBytes>0?net.netBytes:net.bytes) }}<template v-if="net.adImages>0">（总 {{ mediaSize(net.bytes) }}）</template> · {{ net.other }} 附件 / 其他</small>
+        <small>{{ previewSize(net) }} · {{ net.other }} 附件 / 其他</small>
       </span>
     </div>
     <div v-if="hasWaitingSamples" class="waiting-samples-bar" data-test="waiting-samples-bar">
@@ -159,7 +159,7 @@
             <span v-else class="candidate-cover candidate-cover-fallback">无预览</span>
           </button>
           <div class="candidate-body waiting-vs-body">
-            <strong>等待区待入库：{{ item.sourceRelativePath }}</strong>{{ ' ' }}<small>{{ net.netImages }} 正片图 · {{ net.videos }} 视频 · {{ mediaSize(net.adImages>0&&net.netBytes>0?net.netBytes:net.bytes) }}（与下方已有库内作品封面并排对照）</small>
+            <strong>等待区待入库：{{ item.sourceRelativePath }}</strong>{{ ' ' }}<small>{{ net.netImages }} 正片图 · {{ net.videos }} 视频 · {{ previewSize(net) }}（与下方已有库内作品封面并排对照）</small>
           </div>
         </div>
         <p class="hint">候选显示预览时的副本登记数，与图库可见数量可能不同。登记容量可能含附件。未比较媒体内容，标题或数量相同也不能证明是同一套。请核对版本、副标题和内部编号，外站 NO 不作为作品身份。</p>
@@ -243,7 +243,7 @@ import AdmissionCurrentDisposition from './AdmissionCurrentDisposition.vue';
 import AdmissionErrorNotice from './AdmissionErrorNotice.vue';
 import { vAdmissionDialog } from '../utils/admission-dialog';
 import { admissionAction,admissionActionLabels,admissionGroups,admissionMatchLabels,admissionReviewIssueLabels,admissionScopeReviewReason,isAdmissionCompletedLater,isAdmissionSelected,isPreviewableAdmissionImage,mediaSize,rememberAdmissionAdCancellations,type AdmissionEntry } from '../utils/admission-ui';
-import { admissionStructureLayoutLabels,compareAdmissionCounts,comparePeerCounts,netAdmissionSummary } from '../utils/admission-triage';
+import { admissionStructureLayoutLabels,compareAdmissionCounts,comparePeerCounts,netAdmissionSummary,type AdmissionNetSummary } from '../utils/admission-triage';
 import { waitingPreviewImageUrl } from '../api/local-admission';
 import type { AdmissionAction,AdmissionActionKind,AdmissionItem,AdmissionPreviewSample,AdmissionWork } from '../types/local-admission';
 const props=defineProps<{item:AdmissionItem;creatorId:number;batchId?:string;peers:AdmissionEntry[];locked:boolean;acceptExistingVersion:boolean;selectedWork?:AdmissionWork;recycleAds?:boolean}>();
@@ -292,7 +292,15 @@ const selectableSameAsPeers=computed(()=>{
   return [...candidates].sort((a,b)=>Number(peerCandidatePaths.value.has(b.item.sourceRelativePath))-Number(peerCandidatePaths.value.has(a.item.sourceRelativePath)));
 });
 function peerEntryFor(sourceRelativePath:string):AdmissionEntry|undefined{return peerByPath.value.get(sourceRelativePath);}
-function peerSummaryText(peerItem:AdmissionItem):string{const s=netAdmissionSummary(peerItem);return `${s.netImages} 图 · ${s.videos} 视频 · ${mediaSize(s.bytes)}`;}
+function previewSize({netBytes,bytes}:AdmissionNetSummary):string{
+  const total = mediaSize(bytes);
+  if (netBytes === bytes) return total;
+  const preview = mediaSize(netBytes);
+  return preview === total && bytes > netBytes
+    ? `总 ${total} · 广告及附件候选 ${mediaSize(bytes - netBytes)}`
+    : `扣除广告及附件候选后 ${preview}（总 ${total}）`;
+}
+function peerSummaryText(peerItem:AdmissionItem):string{const s=netAdmissionSummary(peerItem);return `${s.netImages} 图 · ${s.videos} 视频 · ${previewSize(s)}`;}
 function candidateComparison(candidate:AdmissionWork){return compareAdmissionCounts(props.item,candidate);}
 function setSameAsPeer(peerKey:string){if(props.locked)return;model.value={...admissionAction(props.item,'same-as',model.value),sameAsKey:peerKey,reason:'人工核对本批重复：设为与同组目录同套'};emit('change');}
 function markManual(){if(props.locked)return;if(model.value.selectionOrigin==='scope-review'&&model.value.reason===admissionScopeReviewReason)delete model.value.reason;model.value.selectionOrigin='manual';emit('change');}

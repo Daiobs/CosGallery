@@ -221,7 +221,8 @@ export function comparePeerCounts(item: AdmissionItem, peerItem: AdmissionItem):
   const b = netAdmissionSummary(peerItem);
   const imgDiff = b.netImages - a.netImages;
   const vidDiff = b.videos - a.videos;
-  const sameBytes = a.netBytes === b.netBytes || a.bytes === b.bytes;
+  // Equal folder totals can hide different attachment deductions.
+  const sameBytes = a.netBytes === b.netBytes;
   if (imgDiff === 0 && vidDiff === 0 && sameBytes) return '净媒体数与体积一致';
   if (imgDiff === 0 && vidDiff === 0) return '净媒体数一致（体积不同）';
   const parts: string[] = [];
