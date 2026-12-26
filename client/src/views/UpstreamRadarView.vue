@@ -553,7 +553,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue';
 import { useUpstreamActionMenu } from '../composables/useUpstreamActionMenu';
 import { RouterLink } from 'vue-router';
 
@@ -653,7 +653,8 @@ const loadedPendingFeedSource = ref<string | null>(null);
 const sourceLoadFailed = ref(false);
 const sources = ref<UpstreamSourceSummary[]>([]);
 const overview = ref<UpstreamRadarOverviewItem[]>([]);
-const pendingFeed = ref<UpstreamPendingFeedResult | null>(null);
+// The feed is replaced as a whole. Selections and filters live outside the response.
+const pendingFeed = shallowRef<UpstreamPendingFeedResult | null>(null);
 const pendingFeedLoading = ref(false);
 const pendingFeedError = ref('');
 const hasLoadedOnce = ref(false);
