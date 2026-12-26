@@ -1155,6 +1155,11 @@ function freshValue<T>(entry: CachedUpstreamEntry<T> | undefined, now: number): 
   return entry && now < entry.expiresAt ? entry.value : undefined;
 }
 
+function cachedRadarSnapshot(cache: UpstreamDbReadCache | undefined, source: string | undefined, now: number) {
+  return freshValue(cache?.bySource.get('*'), now)
+    ?? (source ? freshValue(cache?.bySource.get(source), now) : undefined);
+}
+
 function isDatabaseQueryOnly(db: DatabaseSync): boolean {
   try {
     const row = db.prepare('PRAGMA query_only').get() as { query_only?: number } | undefined;
@@ -1227,7 +1232,10 @@ export class UpstreamRadarService {
   ) {}
 
   static async waitForIdle(): Promise<void> {
-    await Promise.allSettled([...UpstreamRadarService.activeOperations]);
+    // A write during a sliced read can replace the operation being drained.
+    while (UpstreamRadarService.activeOperations.size) {
+      await Promise.allSettled([...UpstreamRadarService.activeOperations]);
+    }
   }
 
   private getDbActiveSyncMap(): Map<string, Promise<UpstreamSyncResult>> {
@@ -5566,19 +5574,22 @@ export class UpstreamRadarService {
       .map((item) => ({ ...item, counts: { ...item.counts } }));
   }
 
-  // HTTP readers share one cold all-site read per connection and generation.
-  // Scoped reads keep their cheaper path unless a full read is already underway.
-  async prepareRadarRead(source?: string, refresh = false): Promise<boolean> {
-    if (source) this.requireAdapter(source);
+  // Serialize cold HTTP projections per connection and generation. A scoped
+  // overview must stay scoped, a manual reread must replace all projections.
+  async prepareRadarRead(
+    { source, refresh, view = 'feed' }: { source?: string; refresh?: boolean; view?: 'summary' | 'overview' | 'feed' } = {}
+  ): Promise<boolean> {
+    const validated = source ? this.requireAdapter(source).source : undefined;
+    const scope = refresh ? undefined : validated;
     const ttl = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS;
     const managed = databaseManager.getOpenConnectionOrNull() === this.db;
     for (let attempt = 0; attempt < 2; attempt++) {
       const cache = getRadarReadCache(this.db, ttl, refresh && attempt === 0);
       if (!cache || !tableExists(this.db, 'upstream_subscriptions')) return false;
-      if (freshValue(cache.bySource.get('*'), Date.now())) return true;
+      if (view === 'summary' && freshValue(cache.summary, Date.now())) return true;
+      if (cachedRadarSnapshot(cache, scope, Date.now())) return true;
       if (!cache.loading) {
-        if (source && !refresh) return false;
-        const loading = this.fillRadarCache(cache, ttl).finally(() => {
+        const loading = this.fillRadarCache(cache, ttl, scope, !scope || view === 'feed').finally(() => {
           delete cache.loading;
           UpstreamRadarService.activeOperations.delete(loading);
         });
@@ -5589,22 +5600,24 @@ export class UpstreamRadarService {
       if (this.db.isOpen === false || (managed && databaseManager.getOpenConnectionOrNull() !== this.db) || this.db.isTransaction) {
         throw new UpstreamRadarError('图库连接已变化，请重新加载。', 'DATABASE_UNAVAILABLE', 503);
       }
-      if (getRadarReadCache(this.db, ttl) === cache && freshValue(cache.bySource.get('*'), Date.now())) return true;
+      if (getRadarReadCache(this.db, ttl) === cache && cachedRadarSnapshot(cache, scope, Date.now())) return true;
     }
     // Sustained writes: let the normal synchronous reader compute from scratch.
     return false;
   }
 
-  private async fillRadarCache(cache: UpstreamDbReadCache, ttl: number): Promise<void> {
+  private async fillRadarCache(
+    cache: UpstreamDbReadCache, ttl: number, scope: string | undefined, withFeed: boolean
+  ): Promise<void> {
     const expiresAt = Date.now() + ttl;
     let since = performance.now();
-    const { activeSubs, configBySource } = this.loadRadarInputs();
-    const steps = this.reconciliationSteps(activeSubs, configBySource, { view: 'feed' }, true);
+    const { activeSubs, configBySource } = this.loadRadarInputs(scope);
+    const steps = this.reconciliationSteps(activeSubs, configBySource, { view: withFeed ? 'feed' : 'overview' }, true);
     for (;;) {
       const step = steps.next();
       if (step.done) {
-        const value = this.buildRadarSnapshot(activeSubs, step.value, true);
-        if (getRadarReadCache(this.db, ttl) === cache) cache.bySource.set('*', { expiresAt, value });
+        const value = this.buildRadarSnapshot(activeSubs, step.value, withFeed);
+        if (getRadarReadCache(this.db, ttl) === cache) this.cacheRadarSnapshot(cache, scope, { expiresAt, value });
         return;
       }
       if (performance.now() - since < 10) continue;
@@ -5616,6 +5629,11 @@ export class UpstreamRadarService {
     }
   }
 
+  private cacheRadarSnapshot(cache: UpstreamDbReadCache, scope: string | undefined, entry: CachedUpstreamEntry<RadarSnapshot>) {
+    cache.bySource.set(scope ?? '*', entry);
+    if (scope && !this.hasOtherSourceActiveSubscriptions(scope)) cache.bySource.set('*', entry);
+  }
+
   // The header, overview and feed can arrive in any order. A cacheable all-site
   // read prepares both views. A site-only overview avoids peer and staging queries.
   // The snapshot stays private. Public readers copy only the rows they expose.
@@ -5625,12 +5643,10 @@ export class UpstreamRadarService {
     cache: UpstreamDbReadCache | undefined,
     needFeed = false
   ): RadarSnapshot {
-    const cacheKey = filterSource ?? '*';
     const now = Date.now();
     // A later all-site read may already have prepared the feed that the
     // site-only overview omitted. Both public views apply their own filter.
-    const cached = freshValue(cache?.bySource.get('*'), now)
-      ?? (filterSource ? freshValue(cache?.bySource.get(filterSource), now) : undefined);
+    const cached = cachedRadarSnapshot(cache, filterSource, now);
     if (cached) return cached;
     if (!tableExists(this.db, 'upstream_subscriptions')) {
       return { items: [], ownedNetMissingEntryIds: [], netMissingCandidates: [], creatorNamesByCreatorId: {}, pendingCreators: [] };
@@ -5642,11 +5658,7 @@ export class UpstreamRadarService {
       view: withFeed ? 'feed' : 'overview'
     });
     const snapshot = this.buildRadarSnapshot(activeSubs, batchResults, withFeed);
-    if (cache) {
-      const entry = { expiresAt: now + ttlMs, value: snapshot };
-      cache.bySource.set(cacheKey, entry);
-      if (filterSource && !this.hasOtherSourceActiveSubscriptions(filterSource)) cache.bySource.set('*', entry);
-    }
+    if (cache) this.cacheRadarSnapshot(cache, filterSource, { expiresAt: now + ttlMs, value: snapshot });
     return snapshot;
   }
 

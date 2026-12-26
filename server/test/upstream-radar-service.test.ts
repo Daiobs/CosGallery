@@ -2749,8 +2749,8 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       forceReadSlices();
       const first = service.prepareRadarRead();
       const joined = other.prepareRadarRead();
-      const filtered = other.prepareRadarRead('ecytt');
-      const refreshed = service.prepareRadarRead('ecytt', true);
+      const filtered = other.prepareRadarRead({ source: 'ecytt' });
+      const refreshed = service.prepareRadarRead({ source: 'ecytt', refresh: true });
       await UpstreamRadarService.waitForIdle();
       expect(await Promise.all([first, joined, filtered, refreshed])).toEqual([true, true, true, true]);
       expect(load).toHaveBeenCalledTimes(2);
@@ -2758,7 +2758,7 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       expect(service.getPendingFeed({ source: 'ecytt' }).totalEntries).toBe(1);
       expect(service.getSummary().totalNetMissing).toBe(1);
       expect(load).toHaveBeenCalledTimes(2);
-      await expect(service.prepareRadarRead('unknown', true)).rejects.toMatchObject({ status: 404, code: 'UNSUPPORTED_SOURCE' });
+      await expect(service.prepareRadarRead({ source: 'unknown', refresh: true })).rejects.toMatchObject({ status: 404, code: 'UNSUPPORTED_SOURCE' });
       expect(await service.prepareRadarRead()).toBe(true);
       expect(load).toHaveBeenCalledTimes(2);
     } finally {
@@ -2781,7 +2781,7 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
       expect(service.getPendingFeed().totalEntries).toBe(0);
       expect(service.getOverview()[0]?.counts.totalActiveEntries).toBe(0);
       expect(service.getSummary().totalNetMissing).toBe(0);
-      const next = service.prepareRadarRead(undefined, true);
+      const next = service.prepareRadarRead({ refresh: true });
       db.exec('BEGIN; UPDATE upstream_catalog_entries SET is_active=1');
       expect(await service.prepareRadarRead()).toBe(false);
       db.exec('ROLLBACK');
@@ -2805,11 +2805,84 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
         .mockImplementationOnce(() => { throw new Error('synthetic read failure'); });
       await expect(service.prepareRadarRead()).rejects.toThrow('synthetic read failure');
       expect(await service.prepareRadarRead()).toBe(true);
-      const interrupted = service.prepareRadarRead(undefined, true);
+      const interrupted = service.prepareRadarRead({ refresh: true });
       db.close();
       await expect(interrupted).rejects.toMatchObject({ status: 503, code: 'DATABASE_UNAVAILABLE' });
     } finally {
       if (db.isOpen) db.close();
+    }
+  });
+
+  it('waits for a replacement cold read if a write lands after draining has begun', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { service } = seedPendingRadar(db);
+      forceReadSlices();
+      const built = vi.spyOn(service as unknown as { buildOverviewPayload(): unknown }, 'buildOverviewPayload');
+      const first = service.prepareRadarRead();
+      const idle = UpstreamRadarService.waitForIdle();
+      db.exec('UPDATE upstream_catalog_entries SET is_active=0');
+      await idle;
+      const completedAtIdle = built.mock.calls.length;
+      await first;
+      expect(completedAtIdle).toBe(1);
+      expect(service.getPendingFeed().totalEntries).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('does not rebuild a cold feed just to serve a younger, still valid summary', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { service } = seedPendingRadar(db);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+      service.getPendingFeed();
+      clock.mockReturnValue(51_000);
+      expect(service.getSummary().totalNetMissing).toBe(1);
+      const build = vi.spyOn(service as unknown as { buildOverviewPayload(): unknown }, 'buildOverviewPayload');
+      clock.mockReturnValue(62_000);
+      await service.prepareRadarRead({ view: 'summary' });
+      expect(service.getSummary().totalNetMissing).toBe(1);
+      expect(build).not.toHaveBeenCalled();
+      await service.prepareRadarRead();
+      expect(build).toHaveBeenCalledTimes(1);
+      db.exec('UPDATE upstream_catalog_entries SET is_active=0');
+      await service.prepareRadarRead({ view: 'summary' });
+      expect(service.getSummary().totalNetMissing).toBe(0);
+      expect(build).toHaveBeenCalledTimes(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('prepares a scoped cold projection without widening it or warming the other source', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { service } = seedPendingRadar(db);
+      db.exec(`INSERT INTO upstream_sources(source,adapter_kind,display_name,enabled,mirror_domains_json,active_domain,
+                 category_slugs_json,excluded_category_ids_json,created_at,updated_at)
+                 VALUES('costuan','wordpress-zibll','Site B',1,'["other.example"]','other.example','[]','[]','now','now');
+               INSERT INTO upstream_subscriptions(id,source,creator_id,source_collection_id,wp_post_id,
+                 collection_title,is_active,created_at,updated_at)
+                 VALUES(33,'costuan',1,'post:9103',9103,'Synth',1,'now','now');
+               INSERT INTO upstream_catalog_entries(subscription_id,source,entry_key,source_order,
+                 raw_title,clean_title,content_hash)
+                 VALUES(33,'costuan','ord:2',2,'New set','New set','two')`);
+      const expected = service.getPendingFeed({ source: 'ecytt' }, 0);
+      const build = vi.spyOn(service as unknown as { loadRadarInputs(source?: string): unknown }, 'loadRadarInputs');
+      expect(await service.prepareRadarRead({ source: 'ecytt' })).toBe(true);
+      expect(service.getPendingFeed({ source: 'ecytt' })).toEqual(expected);
+      expect(service.getOverview('ecytt')).toHaveLength(1);
+      expect(build.mock.calls).toEqual([['ecytt']]);
+      expect(await service.prepareRadarRead({ view: 'overview', source: 'costuan' })).toBe(true);
+      expect(service.getOverview('costuan')).toHaveLength(1);
+      expect(build.mock.calls).toEqual([['ecytt'], ['costuan']]);
+      expect(await service.prepareRadarRead({ source: 'costuan', refresh: true })).toBe(true);
+      expect(service.getOverview()).toHaveLength(2);
+      expect(build).toHaveBeenCalledTimes(3);
+    } finally {
+      db.close();
     }
   });
 

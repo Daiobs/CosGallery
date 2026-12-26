@@ -101,7 +101,7 @@ export function createUpstreamRadarRouter(
 
   router.get('/summary', settingsRead, async (_req, res) => {
     const radar = current();
-    await radar.prepareRadarRead();
+    await radar.prepareRadarRead({ view: 'summary' });
     res.json(radar.getSummary());
   });
 
@@ -207,7 +207,7 @@ export function createUpstreamRadarRouter(
       ? sourceParam.parse(req.query.source)
       : undefined;
     const radar = current();
-    await radar.prepareRadarRead(src);
+    await radar.prepareRadarRead({ view: 'overview', source: src });
     res.json({ items: radar.getOverview(src) });
   });
 
@@ -230,7 +230,7 @@ export function createUpstreamRadarRouter(
         : undefined;
     const refresh = req.query.refresh === undefined ? false : booleanQueryParam.parse(req.query.refresh);
     const radar = current();
-    const prepared = await radar.prepareRadarRead(src, refresh);
+    const prepared = await radar.prepareRadarRead({ source: src, refresh });
     res.json(
       radar.getPendingFeed({
         source: src,
