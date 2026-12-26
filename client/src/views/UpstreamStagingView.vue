@@ -218,6 +218,7 @@
         :loading-creator-options="loadingCreatorOptions"
         :manual-cache-reset-token="manualCacheResetToken"
         :registered-sources="registeredSources"
+        :refreshing="loading"
         :working="working"
         :scanning="scanning"
         @scan-inbox="handleScanInbox"
@@ -1213,7 +1214,7 @@ async function handleUnpackManual(payload: {
   entryId?: number;
 }) {
   const { item, source, creatorId, entryId } = payload;
-  if (!creatorId || working.value || item.isUnpacking || item.isProcessed) return;
+  if (!creatorId || working.value || loading.value || item.isUnpacking || item.isProcessed) return;
   working.value = true;
   activeUnpackingArchivePath.value = item.archivePath;
   error.value = '';

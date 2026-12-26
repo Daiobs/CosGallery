@@ -775,6 +775,127 @@ describe('UpstreamStagingView', () => {
     wrapper.unmount();
   });
 
+  async function manualDrop() {
+    const { wrapper } = await mountStagingView();
+    onTestFinished(() => wrapper.unmount());
+    const get = (id: string) => wrapper.get(`[data-test="${id}"]`);
+    const scan = async () => {
+      await get('unpack-scan-btn').trigger('click');
+      await flushPromises();
+    };
+    await scan();
+    return { get, scan, select: () => get('manual-entry-select'), submit: () => get('unpack-manual-btn') };
+  }
+
+  it('manual binding keeps an explicit unbound choice after a rescan', async () => {
+    const { select, scan, submit } = await manualDrop();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+    await select().setValue('0');
+    await scan();
+    expect((select().element as HTMLSelectElement).value).toBe('0');
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(1);
+    expect(apiMocks.executeUpstreamUnpackItem.mock.calls[0]![0]).not.toHaveProperty('entryId');
+  });
+
+  it.each(['ambiguous', 'same-order', 'occupied', 'collision'])('manual binding asks again when the automatic match becomes %s', async reason => {
+    const { get, select, scan, submit } = await manualDrop();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+    const initial = await apiMocks.scanUpstreamUnpackInbox.mock.results[0]!.value;
+    const entry = { entryId: 9291, sourceOrder: 291, cleanTitle: 'Same', orderCollision: reason === 'collision',
+      unpackStatus: reason === 'occupied' ? 'unpacked' : null };
+    const entries = reason === 'same-order' ? [entry, { ...entry, entryId: 9380 }] : [entry];
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({ buckets: { netMissing: entries } });
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce({
+      ...initial, manualItems: [{ ...initial.manualItems[0], ambiguousTarget: reason === 'ambiguous' }]
+    });
+    await scan();
+    expect(submit().attributes('disabled')).toBeDefined();
+    expect(get('manual-entry-review').text()).toContain('重新选择');
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+    await select().setValue('0');
+    expect(submit().attributes('disabled')).toBeUndefined();
+  });
+
+  it('manual binding preserves an explicit valid entry but blocks an obsolete choice', async () => {
+    const { get, select, scan, submit } = await manualDrop();
+    await select().setValue('0');
+    await select().setValue('9291');
+    const explicit = { entryId: 9291, sourceOrder: 291, cleanTitle: 'Same', orderCollision: true };
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({ buckets: { netMissing: [explicit] } });
+    await scan();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+    expect(submit().attributes('disabled')).toBeUndefined();
+    apiMocks.fetchCreatorReconciliation.mockResolvedValueOnce({ buckets: { netMissing: [] } });
+    await scan();
+    expect(submit().attributes('disabled')).toBeDefined();
+    expect(get('manual-entry-review').text()).toContain('重新选择');
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+  });
+
+  it('manual binding keeps the current request pending when an older response arrives first', async () => {
+    let old!: (data: unknown) => void;
+    let fresh!: (data: unknown) => void;
+    apiMocks.fetchCreatorReconciliation
+      .mockReturnValueOnce(new Promise(resolve => { old = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { fresh = resolve; }));
+    const { select, scan, submit } = await manualDrop();
+    await scan();
+    old({ buckets: { netMissing: [{ entryId: 10, sourceOrder: 291, cleanTitle: 'Stale' }] } });
+    await flushPromises();
+    expect(select().text()).not.toContain('Stale');
+    expect(submit().attributes('disabled')).toBeDefined();
+    fresh({ buckets: { netMissing: [{ entryId: 11, sourceOrder: 291, cleanTitle: 'New' }] } });
+    await flushPromises();
+    expect((select().element as HTMLSelectElement).value).toBe('11');
+  });
+
+  it('manual binding allows an explicit failed-task fallback but never auto-selects it', async () => {
+    const task = { entryId: 41, sourceOrder: 291, cleanTitle: 'Fallback', stagingStatus: 'failed' };
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue({ buckets: { netMissing: [task] } });
+    const { select, scan, submit } = await manualDrop();
+    expect((select().element as HTMLSelectElement).value).toBe('0');
+    await select().setValue('41');
+    await scan();
+    expect(submit().attributes('disabled')).toBeUndefined();
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledWith(expect.objectContaining({ entryId: 41 }));
+  });
+
+  it('manual binding blocks the old target during a background rescan while keeping manual scan available', async () => {
+    const { get, submit } = await manualDrop();
+    let release!: (data: unknown) => void;
+    apiMocks.scanUpstreamUnpackInbox.mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    await get('staging-refresh-btn').trigger('click');
+    expect(get('unpack-scan-btn').attributes('disabled')).toBeUndefined();
+    expect(submit().attributes('disabled')).toBeDefined();
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+    release(await apiMocks.scanUpstreamUnpackInbox.mock.results[0]!.value);
+    await flushPromises();
+    expect(submit().attributes('disabled')).toBeUndefined();
+  });
+
+  it('manual binding blocks submission during reread and ignores a superseded response', async () => {
+    const { select, scan, submit } = await manualDrop();
+    let finish!: (data: unknown) => void;
+    apiMocks.fetchCreatorReconciliation.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await scan();
+    expect(submit().attributes('disabled')).toBeDefined();
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+    await scan();
+    expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledTimes(3);
+    finish({ buckets: { netMissing: [] } });
+    await flushPromises();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+    expect(submit().attributes('disabled')).toBeUndefined();
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledWith(expect.objectContaining({ entryId: 9291 }));
+  });
+
   it('loads net-missing candidates when creator is selected manually, auto-preselects 010.7z, and keeps unmatched files unbound', async () => {
     apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce({
       unpackInboxRoot: 'R:\\cos原始压缩包',
