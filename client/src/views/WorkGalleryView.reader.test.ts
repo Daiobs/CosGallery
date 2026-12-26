@@ -588,7 +588,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('9 / 300');
   });
 
-  it.each(['rotate', 'same-position scroll'])('keeps distinct video targets at a shared bottom clamp through %s', async scenario => {
+  async function mountBottomReader(resumePosition?: number) {
     vi.useFakeTimers();
     window.innerWidth = 390;
     window.innerHeight = 844;
@@ -601,6 +601,9 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     vi.spyOn(window, 'scrollTo').mockImplementation((options?: ScrollToOptions | number, y?: number) => {
       window.scrollY = Math.min(maxTop(), typeof options === 'number' ? y ?? 0 : options?.top ?? 0);
     });
+    if (resumePosition) {
+      saveWorkReadingProgress('admin', 123, { imageId: items[resumePosition - 1]!.imageId, position: resumePosition });
+    }
     useWorkViewModePreference().setViewMode('reader');
     const { wrapper } = await mountCanonical(workDetail(items));
     const counter = () => wrapper.get('[data-test="reader-progress-counter"]').text();
@@ -608,6 +611,11 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
       await flushPromises();
       await vi.advanceTimersByTimeAsync(750);
     }
+    return { layout, maxTop, wrapper, counter, settle };
+  }
+
+  it.each(['rotate', 'same-position scroll'])('keeps distinct video targets at a shared bottom clamp through %s', async scenario => {
+    const { layout, maxTop, wrapper, counter, settle } = await mountBottomReader();
     async function jumpToVideo(ordinal: number) {
       window.dispatchEvent(new Event('pointerdown'));
       await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
@@ -674,6 +682,52 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     expect(counter()).toBe('6 / 14');
     expect(getWorkReadingProgress('admin', 123)?.position).toBe(6);
   });
+
+  it.each(['rotate', 'same viewport', 'scrolled away', 'successive jumps', 'penultimate'])(
+    'returns to a resumed item at the bottom after a temporary jump (%s)', async scenario => {
+      const resumed = scenario === 'penultimate' ? 13 : 14;
+      const { layout, maxTop, wrapper, counter, settle } = await mountBottomReader(resumed);
+      await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+      window.dispatchEvent(new Event('scroll'));
+      await settle();
+      expect(window.scrollY).toBe(maxTop());
+      expect(counter()).toBe(`${resumed} / 14`);
+
+      const scrolled = scenario === 'scrolled away';
+      const origin = scrolled ? 6 : resumed;
+      const height = layout().heights[origin - 1]!;
+      if (scrolled) {
+        window.dispatchEvent(new Event('wheel'));
+        window.scrollY = layout().offsets[origin - 1]! + 75;
+        window.dispatchEvent(new Event('scroll'));
+        await settle();
+      }
+      for (const target of scenario === 'successive jumps' ? [3, 7, 5] : [3]) {
+        window.dispatchEvent(new Event('pointerdown'));
+        await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
+        await wrapper.get('[data-test="reader-jump-input"]').setValue(String(target));
+        await wrapper.get('[data-test="reader-jump-form"]').trigger('submit');
+        await settle();
+        expect(counter()).toBe(`${target} / 14`);
+        expect(wrapper.get('[data-test="reader-jump-back"]').attributes('aria-label')).toContain(String(origin));
+      }
+      if (scenario !== 'same viewport') {
+        window.innerWidth = 844;
+        window.innerHeight = 390;
+        window.dispatchEvent(new Event('resize'));
+        await settle();
+      }
+      await wrapper.get('[data-test="reader-jump-back"]').trigger('click');
+      window.dispatchEvent(new Event('scroll'));
+      await settle();
+      const offset = layout().offsets[origin - 1]!;
+      const within = scrolled ? Math.round(75 * layout().heights[origin - 1]! / height) : 0;
+      expect(window.scrollY).toBe(Math.min(maxTop(), offset + within));
+      expect(counter()).toBe(`${origin} / 14`);
+      expect(getWorkReadingProgress('admin', 123)?.position).toBe(origin);
+      expect(fetchPlaybackMock).not.toHaveBeenCalled();
+    }
+  );
 
   it('bounds typed jumps, yields keyboard input and restores the reading anchor without losing pending progress', async () => {
     vi.useFakeTimers();
