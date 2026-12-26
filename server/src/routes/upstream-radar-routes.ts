@@ -99,8 +99,10 @@ export function createUpstreamRadarRouter(
     next();
   };
 
-  router.get('/summary', settingsRead, (_req, res) => {
-    res.json(current().getSummary());
+  router.get('/summary', settingsRead, async (_req, res) => {
+    const radar = current();
+    await radar.prepareRadarRead();
+    res.json(radar.getSummary());
   });
 
   router.get('/sources', settingsRead, (_req, res) => {
@@ -200,14 +202,16 @@ export function createUpstreamRadarRouter(
     }
   );
 
-  router.get('/overview', settingsRead, (req, res) => {
+  router.get('/overview', settingsRead, async (req, res) => {
     const src = typeof req.query.source === 'string' && req.query.source.trim()
       ? sourceParam.parse(req.query.source)
       : undefined;
-    res.json({ items: current().getOverview(src) });
+    const radar = current();
+    await radar.prepareRadarRead(src);
+    res.json({ items: radar.getOverview(src) });
   });
 
-  router.get('/pending-feed', settingsRead, (req, res) => {
+  router.get('/pending-feed', settingsRead, async (req, res) => {
     const src =
       typeof req.query.source === 'string' && req.query.source.trim()
         ? sourceParam.parse(req.query.source.trim())
@@ -225,12 +229,15 @@ export function createUpstreamRadarRouter(
         ? recentDaysParam.parse(req.query.recentDays.trim())
         : undefined;
     const refresh = req.query.refresh === undefined ? false : booleanQueryParam.parse(req.query.refresh);
+    const radar = current();
+    const prepared = await radar.prepareRadarRead(src, refresh);
     res.json(
-      current().getPendingFeed({
+      radar.getPendingFeed({
         source: src,
         onlyNew,
         recentDays,
         refresh,
+        refreshPrepared: refresh && prepared,
         excludeInFlight
       })
     );

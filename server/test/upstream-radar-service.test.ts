@@ -2734,6 +2734,85 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
     }
   });
 
+  // Force the elapsed-time checkpoints without a slow fixture or wall-clock assertions.
+  function forceReadSlices() {
+    let tick = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => (tick += 20));
+  }
+
+  it('shares cold reads across callers and replaces an in-flight generation on a manual reread', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { service } = seedPendingRadar(db);
+      const other = new UpstreamRadarService(db);
+      const load = vi.spyOn(service as unknown as { loadRadarInputs(): unknown }, 'loadRadarInputs');
+      forceReadSlices();
+      const first = service.prepareRadarRead();
+      const joined = other.prepareRadarRead();
+      const filtered = other.prepareRadarRead('ecytt');
+      const refreshed = service.prepareRadarRead('ecytt', true);
+      await UpstreamRadarService.waitForIdle();
+      expect(await Promise.all([first, joined, filtered, refreshed])).toEqual([true, true, true, true]);
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(service.getOverview()[0]?.counts.netMissing).toBe(1);
+      expect(service.getPendingFeed({ source: 'ecytt' }).totalEntries).toBe(1);
+      expect(service.getSummary().totalNetMissing).toBe(1);
+      expect(load).toHaveBeenCalledTimes(2);
+      await expect(service.prepareRadarRead('unknown', true)).rejects.toMatchObject({ status: 404, code: 'UNSUPPORTED_SOURCE' });
+      expect(await service.prepareRadarRead()).toBe(true);
+      expect(load).toHaveBeenCalledTimes(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('holds no cursor when yielding and discards partial reads after another connection commits', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-radar-slices-'));
+    tempRoots.push(root);
+    const file = path.join(root, 'isolated.sqlite');
+    const db = new DatabaseSync(file);
+    const writer = new DatabaseSync(file);
+    try {
+      const { service } = seedPendingRadar(db);
+      forceReadSlices();
+      const first = service.prepareRadarRead();
+      writer.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE; UPDATE upstream_catalog_entries SET is_active=0; COMMIT');
+      expect(await first).toBe(true);
+      expect(service.getPendingFeed().totalEntries).toBe(0);
+      expect(service.getOverview()[0]?.counts.totalActiveEntries).toBe(0);
+      expect(service.getSummary().totalNetMissing).toBe(0);
+      const next = service.prepareRadarRead(undefined, true);
+      db.exec('BEGIN; UPDATE upstream_catalog_entries SET is_active=1');
+      expect(await service.prepareRadarRead()).toBe(false);
+      db.exec('ROLLBACK');
+      expect(await next).toBe(true);
+      expect(service.getPendingFeed().totalEntries).toBe(0);
+      db.exec('UPDATE upstream_catalog_entries SET is_active=1');
+      expect(await service.prepareRadarRead()).toBe(true);
+      expect(service.getPendingFeed().totalEntries).toBe(1);
+    } finally {
+      writer.close();
+      db.close();
+    }
+  });
+
+  it('never caches read failures or resumes against a closed connection', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { service } = seedPendingRadar(db);
+      forceReadSlices();
+      vi.spyOn(service as unknown as { buildOverviewPayload(): unknown }, 'buildOverviewPayload')
+        .mockImplementationOnce(() => { throw new Error('synthetic read failure'); });
+      await expect(service.prepareRadarRead()).rejects.toThrow('synthetic read failure');
+      expect(await service.prepareRadarRead()).toBe(true);
+      const interrupted = service.prepareRadarRead(undefined, true);
+      db.close();
+      await expect(interrupted).rejects.toMatchObject({ status: 503, code: 'DATABASE_UNAVAILABLE' });
+    } finally {
+      if (db.isOpen) db.close();
+    }
+  });
+
   it.each(['pending', 'overview', 'summary'])('never caches a stale %s result across a concurrent commit', async (view) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-radar-version-'));
     tempRoots.push(root);
