@@ -7,7 +7,7 @@
     data-test="radar-cart-bar"
   >
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="min-w-0 flex-1 space-y-1">
+      <div class="cart-summary min-w-0 space-y-1">
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold text-foreground" data-test="cart-summary-text">
             已选 {{ selectedCreatorCount }} 位博主 · {{ cartItems.length }} 条来源记录
@@ -99,7 +99,7 @@
         </div>
       </div>
 
-      <div class="flex shrink-0 flex-wrap items-center gap-2">
+      <div class="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2">
         <button
           type="button"
           class="btn-ghost px-2.5 py-1 text-xs"
@@ -205,6 +205,10 @@ const ambiguousSampleText = computed(() =>
   position: sticky;
   bottom: 0.75rem;
   z-index: 40;
+}
+
+.cart-summary {
+  flex: 1 1 19rem;
 }
 
 @media (max-width: 767.98px) {
