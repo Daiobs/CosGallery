@@ -1027,7 +1027,7 @@ function commitSearch(query = trimmedSearchQuery.value) {
 }
 
 function handleArrowDown(event: KeyboardEvent) {
-  if (hasActiveQuery.value || recentSearchQueries.value.length === 0) {
+  if (hasActiveSearchOrFilter.value || recentSearchQueries.value.length === 0) {
     return;
   }
 
@@ -1139,6 +1139,8 @@ function clearDiscoveryFilters() {
 }
 
 watch(discoveryFilterKey, () => {
+  // Clearing the last filter must not reopen history over the filter controls.
+  dismissRecentPopover();
   saveSmartCollectionError.value = null;
 });
 

@@ -75,8 +75,9 @@ function makeFeedPage(ids: number[]) {
   };
 }
 
-const mountExplore = () =>
+const mountExplore = (attachTo?: HTMLElement) =>
   mount(ExploreView, {
+    attachTo,
     global: {
       stubs: {
         Avatar: true,
@@ -297,6 +298,41 @@ describe('ExploreView dual-mode Work tag & structured discovery filters (Wave 1B
     await flushPromises();
     expect(wrapper.find('[data-test="explore-filter-preference-group"]').exists()).toBe(true);
     wrapper.unmount();
+  });
+
+  it('keeps recent searches closed when removing the last filter until the input is activated again', async () => {
+    const auth = useAuthStore();
+    auth.applyStatus(auth.$state);
+    localStorage.setItem('foldergram-recent-search-queries', '["saved"]');
+    routerState.route.query = { hasVideo: '1' };
+    const wrapper = mountExplore(document.body);
+    try {
+      await vi.advanceTimersByTimeAsync(180);
+      const input = wrapper.get<HTMLInputElement>('input[role="combobox"]');
+      input.element.focus();
+      const down = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+      input.element.dispatchEvent(down);
+      expect.soft(down.defaultPrevented).toBe(false);
+      const toggle = wrapper.get<HTMLButtonElement>('[data-test="explore-filters-toggle"]');
+      await toggle.trigger('pointerdown');
+      toggle.element.focus();
+      await toggle.trigger('click');
+      const video = wrapper.get<HTMLButtonElement>('[data-test="explore-filter-has-video"]');
+      await video.trigger('pointerdown');
+      video.element.focus();
+      await video.trigger('click');
+      await flushPromises();
+      expect(routerState.route.query).toEqual({});
+      expect(document.activeElement).toBe(video.element);
+      expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(false);
+      expect(input.attributes('aria-expanded')).toBe('false');
+      input.element.focus();
+      await input.trigger('click');
+      expect(wrapper.get('[data-test="recent-search-option"]').text()).toContain('saved');
+      expect(input.attributes('aria-activedescendant')).toBeUndefined();
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it('isolates Escape inside the filter panel tag search input without clearing active Explore filters (P2-3)', async () => {
