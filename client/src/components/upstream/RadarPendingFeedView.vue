@@ -46,7 +46,16 @@
       <div v-if="feed && !stale" class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
         <span>筛选结果 {{ visibleUniqueCreatorCount }} 位博主 · {{ visibleEntryTotal }} 条来源记录</span>
         <span v-if="selectionLimitWarning" class="order-last w-full text-amber-700 dark:text-amber-300 lg:order-none lg:ml-auto lg:w-auto" data-test="feed-selection-limit">
-          全选后本批共 {{ selectionLimitWarning.projectedCreatorCount }} 位博主，上限 {{ selectionLimitWarning.limit }} 位。建议缩小范围或分批。
+          全选后本批共 {{ selectionLimitWarning.projectedCreatorCount }} 位博主，上限 {{ selectionLimitWarning.limit }} 位。
+          <button
+            v-if="firstBatchItems.length"
+            type="button"
+            class="font-medium text-accent underline underline-offset-2"
+            data-test="feed-select-first-batch"
+            :disabled="busy"
+            @click="$emit('set-cart-entries', { items: firstBatchItems, checked: true })"
+          >勾选前 {{ selectionLimitWarning.limit }} 位的展开项</button>
+          <template v-else>建议缩小范围或分批。</template>
         </span>
         <button
           v-if="visibleEntryTotal"
@@ -446,6 +455,7 @@ import type {
 } from '../../api/upstream-radar';
 import {
   computeProjectedBatchCreatorCount,
+  MAX_CART_ENTRIES,
   formatDateShort,
   formatUpstreamMediaBadge,
   isEntryUnnumbered,
@@ -748,6 +758,19 @@ const selectionLimitWarning = computed(() => {
   const batch = props.openStagingBatches.find(item => item.id === props.targetStagingBatchId);
   const projected = computeProjectedBatchCreatorCount(batch, [...props.cartItems, ...visibleAutoSelectableItems.value]);
   return projected.exceedsLimit ? projected : null;
+});
+
+// Only offer a shortcut for an empty new batch. Keep later groups for the
+// same creators in their original order, including matches on other sites.
+const firstBatchItems = computed(() => {
+  const limit = selectionLimitWarning.value?.limit;
+  if (!limit || props.targetStagingBatchId || props.cartItems.length) return [];
+  const creators = new Set<number>();
+  const items = visibleAutoSelectableItems.value.filter(({ creatorId }) => {
+    if (creators.size < limit) creators.add(creatorId);
+    return creators.has(creatorId);
+  });
+  return items.length <= MAX_CART_ENTRIES ? items : [];
 });
 
 function isCreatorAllAutoSelected(group: UpstreamPendingFeedCreatorGroup): boolean {

@@ -2452,9 +2452,40 @@ describe('UpstreamRadarView', () => {
     expect(wrapper.find('[data-test="radar-cart-bar"]').exists()).toBe(false);
     await wrapper.get('[data-test="feed-select-all-visible-btn"]').trigger('click');
     expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 51 位博主');
+    expect(wrapper.find('[data-test="feed-select-first-batch"]').exists()).toBe(false);
     expect(wrapper.get('[data-test="cart-creator-limit-warning"]').text()).toContain('51 位博主');
+    expect(wrapper.get('[data-test="cart-creator-limit-warning"]').text()).not.toContain('改选新建批次');
     expect(apiMocks.createOrAppendUpstreamStagingBatch).not.toHaveBeenCalled();
     wrapper.unmount();
+  });
+
+  it('offers one explicit selection of the first eligible creators without dropping sources or submitting', async () => {
+    localStorage.removeItem('cosgallery:radar-view-mode');
+    const creators = Array.from({ length: 52 }, (_, i) => ({
+      subscriptionId: i + 1, creatorId: i + 1, creatorName: `Synth-${i + 1}`, source: 'ecytt', localWorkCount: 1,
+      entries: [{ entryId: 1000 + i, sourceOrder: 1, cleanTitle: '样例新作', declaredImages: 10, orderCollision: i === 0 }]
+    }));
+    // The second source for creator 2 comes after creator 52, with one collapsed item.
+    creators.push({ ...creators[1]!, subscriptionId: 99, source: 'costuan',
+      entries: Array.from({ length: 6 }, (_, i) => ({
+        entryId: 2000 + i, sourceOrder: 10 + i, cleanTitle: '同博主另一来源', declaredImages: 10, orderCollision: false
+      })) });
+    apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({ creators, totalCreators: 52, totalEntries: 58 });
+    const { wrapper } = await mountRadar();
+    try {
+      await wrapper.get('[data-test="feed-select-first-batch"]').trigger('click');
+      expect(wrapper.get('[data-test="cart-summary-text"]').text()).toContain('已选 50 位博主 · 55 条');
+      expect(wrapper.find('[data-test="feed-select-first-batch"]').exists()).toBe(false);
+      const checked = (id: number) => (wrapper.get(`[data-test="feed-entry-check-${id}"]`).element as HTMLInputElement).checked;
+      expect(checked(1000)).toBe(false);
+      expect(checked(1050)).toBe(true);
+      expect(checked(1051)).toBe(false);
+      expect(checked(2004)).toBe(true);
+      expect(wrapper.get('[data-test="cart-submit-btn"]').attributes('disabled')).toBeUndefined();
+      expect(apiMocks.createOrAppendUpstreamStagingBatch).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it('Phase 3: enforces 50-creator batch pre-check, shares cart across feed <-> creators, retains cart on enqueue error, and hides sticky cart bar when modals open', async () => {

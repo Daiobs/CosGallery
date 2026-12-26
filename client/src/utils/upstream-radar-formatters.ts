@@ -285,6 +285,8 @@ export function isUpstreamMissingPlaceholder(entry: {
   return UPSTREAM_MISSING_PLACEHOLDER_TITLE_RE.test(title);
 }
 
+export const MAX_CART_ENTRIES = 2000;
+
 export function computeProjectedBatchCreatorCount(
   targetBatch: UpstreamStagingBatchView | null | undefined,
   cartItems: readonly Pick<RadarCartItem, 'creatorId'>[],

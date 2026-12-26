@@ -47,7 +47,7 @@
           role="alert"
           data-test="cart-creator-limit-warning"
         >
-          超出单批博主上限：合并后将达到 {{ projection.projectedCreatorCount }} 位博主（上限 {{ projection.limit }} 位），请改选新建批次或减少勾选。
+          本批共 {{ projection.projectedCreatorCount }} 位博主，超过上限 {{ projection.limit }} 位。{{ selectedTargetBatch ? '请减少勾选或改选新建批次。' : '请减少勾选，分批提交。' }}
         </p>
         <p
           v-if="exceedsEntryLimit"
@@ -125,10 +125,9 @@ import { computed } from 'vue';
 import type { SkippedAmbiguousStagingTarget, UpstreamStagingBatchView } from '../../api/upstream-radar';
 import {
   computeProjectedBatchCreatorCount,
+  MAX_CART_ENTRIES,
   type RadarCartItem
 } from '../../utils/upstream-radar-formatters';
-
-const MAX_CART_ENTRIES = 2000;
 
 const props = withDefaults(
   defineProps<{
