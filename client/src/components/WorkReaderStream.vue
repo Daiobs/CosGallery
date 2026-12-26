@@ -273,7 +273,7 @@ const dockRef = ref<HTMLElement | null>(null);
 const dockTrigger = ref<HTMLButtonElement | null>(null);
 const jumpInput = ref<HTMLInputElement | null>(null);
 const jumpNumber = ref('');
-const jumpOrigin = ref<{ anchor: ReaderScrollAnchor; correction: number } | null>(null);
+const jumpOrigin = ref<{ anchor: ReaderScrollAnchor; correction: number; targetIndex: number | null } | null>(null);
 const containerWidth = ref(0);
 const containerTop = ref(0);
 const windowWidth = ref(typeof window === 'undefined' ? 1024 : window.innerWidth);
@@ -394,7 +394,8 @@ function syncPendingScrollFrameForFlush() {
     activeResizeAnchor === null &&
     !hasActivePendingJump() &&
     scrollFrame !== 0 &&
-    typeof window !== 'undefined'
+    typeof window !== 'undefined' &&
+    (jumpOrigin.value?.targetIndex == null || Math.abs(window.scrollY - scrollY.value) > 1)
   ) {
     const latestIdx = findTopVisibleItemIndex(layout.value, window.scrollY - containerTop.value);
     recordPendingProgress(latestIdx);
@@ -510,7 +511,9 @@ const virtualWindow = computed(() =>
   findReaderWindow(layout.value, relTop.value, viewportHeight.value)
 );
 
-const currentIndex = computed(() => findTopVisibleItemIndex(layout.value, relTop.value));
+// Short items at the end can share the same physical scroll position. Keep the
+// chosen ordinal until the reader actually moves, without offsetting the virtual window.
+const currentIndex = computed(() => jumpOrigin.value?.targetIndex ?? findTopVisibleItemIndex(layout.value, relTop.value));
 const jumpIndex = computed(() => {
   const ordinal = Number(jumpNumber.value);
   return /^\d+$/.test(jumpNumber.value) && ordinal >= 1 && ordinal <= props.items.length ? ordinal - 1 : null;
@@ -561,6 +564,19 @@ function clearPreloadTimer() {
   }
 }
 
+function readScrollPosition() {
+  if (jumpOrigin.value?.targetIndex != null) {
+    if (Math.abs(window.scrollY - scrollY.value) <= 1) return;
+    jumpOrigin.value.targetIndex = null;
+  }
+  scrollY.value = window.scrollY;
+}
+
+function jumpClampedAtEnd(top: number) {
+  return jumpOrigin.value?.targetIndex != null && window.scrollY < top &&
+    window.scrollY + viewportHeight.value >= containerTop.value + layout.value.totalHeight - 1;
+}
+
 function measureContainer() {
   // Freeze background scroll/position measurements while App.vue holds position:fixed modal lock.
   if (isModalScrollLocked()) return;
@@ -572,7 +588,7 @@ function measureContainer() {
   if (typeof window !== 'undefined') {
     windowWidth.value = window.innerWidth;
     viewportHeight.value = window.innerHeight;
-    scrollY.value = window.scrollY;
+    readScrollPosition();
     if (stream && (outer?.clientWidth ?? 0) > 0) {
       containerTop.value = stream.getBoundingClientRect().top + window.scrollY;
     }
@@ -583,14 +599,15 @@ function captureAnchorBeforeLayoutChange(): ReaderScrollAnchor | null {
   if (activeResizeAnchor !== null) {
     return activeResizeAnchor;
   }
-  if (pendingJumpTargetIndex !== null && Date.now() < pendingJumpExpiresAt) {
-    const jumpedItem = props.items[pendingJumpTargetIndex];
+  const target = jumpOrigin.value?.targetIndex ?? (Date.now() < pendingJumpExpiresAt ? pendingJumpTargetIndex : null);
+  if (target !== null) {
+    const jumpedItem = props.items[target];
     if (jumpedItem) {
       return {
         imageId: jumpedItem.imageId,
-        index: pendingJumpTargetIndex,
+        index: target,
         intraItemRatio: 0,
-        atTop: pendingJumpTargetIndex === 0 && scrollY.value <= containerTop.value
+        atTop: target === 0 && scrollY.value <= containerTop.value
       };
     }
   }
@@ -626,7 +643,7 @@ function applyScrollForAnchor(restoredTop: number) {
     } catch {
       // Ignore unimplemented window.scrollTo in non-browser environments.
     }
-    scrollY.value = restoredTop;
+    scrollY.value = jumpClampedAtEnd(restoredTop) ? window.scrollY : restoredTop;
   } finally {
     isRestoringAnchor = false;
   }
@@ -715,20 +732,26 @@ function handleLayoutResize() {
   }
 }
 
+function cancelScrollMeasure() {
+  if (scrollFrame === 0) return;
+  window.cancelAnimationFrame(scrollFrame);
+  scrollFrame = 0;
+}
+
 function scheduleScrollMeasure() {
   if (isModalScrollLocked() || isRestoringAnchor || scrollFrame !== 0) return;
   scrollFrame = window.requestAnimationFrame(() => {
     scrollFrame = 0;
     if (isModalScrollLocked() || isRestoringAnchor) return;
     if (hasActivePendingJump()) {
-      if (pendingJumpTop !== null && Math.abs(window.scrollY - pendingJumpTop) <= 8) {
+      if (pendingJumpTop !== null && (Math.abs(window.scrollY - pendingJumpTop) <= 8 || jumpClampedAtEnd(pendingJumpTop))) {
         clearPendingJump();
         scrollY.value = window.scrollY;
       }
       // Ignore stale pre-landing async scroll frames so J/K rapid presses and resize anchoring never bounce back.
       return;
     }
-    scrollY.value = window.scrollY;
+    readScrollPosition();
   });
 }
 
@@ -835,7 +858,7 @@ function scrollToItemIndex(
   } catch {
     // Ignore unimplemented window.scrollTo in non-browser environments.
   }
-  scrollY.value = top;
+  scrollY.value = jumpClampedAtEnd(top) ? window.scrollY : top;
 }
 
 function finishJump() {
@@ -859,8 +882,10 @@ function jumpTo(index: number | undefined | null) {
     if (!anchor) return;
     // Keep the exact gap above the lookahead item or between the header and first item.
     const top = hasActivePendingJump() ? scrollY.value : window.scrollY;
-    jumpOrigin.value = { anchor, correction: top - jumpAnchorTop(anchor) };
     syncPendingScrollFrameForFlush();
+    jumpOrigin.value = { anchor, correction: top - jumpAnchorTop(anchor), targetIndex: index };
+  } else {
+    jumpOrigin.value.targetIndex = index;
   }
   finishJump();
   scrollToItemIndex(index, 'auto', true);
@@ -1005,6 +1030,7 @@ async function onReaderKeydown(event: KeyboardEvent) {
       ? pendingJumpTargetIndex
       : currentIndex.value;
   const nextIndex = key === 'j' ? Math.min(props.items.length - 1, baseIndex + 1) : Math.max(0, baseIndex - 1);
+  if (jumpOrigin.value?.targetIndex != null) jumpOrigin.value.targetIndex = nextIndex;
   if (resumeBanner.value && nextIndex > 0) {
     // Keep rapid J/K presses relative to the pending item while the banner leaves the layout.
     const expectedPostId = props.postId;
@@ -1122,6 +1148,8 @@ watch(effectiveCanToggleOriginal, (available) => {
 watch(
   () => [props.postId, props.readingRole, props.items.length, props.items] as const,
   ([nextPostId, nextRole, nextLength], previous) => {
+    // Unpinning can change the visible ordinal without a scroll by the new reader.
+    if (jumpOrigin.value?.targetIndex != null) programmaticScrollUntil = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
     jumpOrigin.value = null;
     closeDock();
     const identityChanged = !previous || nextPostId !== previous[0] || nextRole !== previous[1];
@@ -1130,6 +1158,7 @@ watch(
       flushPendingProgressSave();
     }
     if (identityChanged) {
+      cancelScrollMeasure();
       activeVideoImageId.value = null;
       hadOriginalFallback.value = false;
       preModalAnchor = null;
@@ -1181,10 +1210,7 @@ watch(
       observer?.disconnect();
       window.removeEventListener('resize', handleLayoutResize);
       window.removeEventListener('scroll', scheduleScrollMeasure);
-      if (scrollFrame !== 0) {
-        window.cancelAnimationFrame(scrollFrame);
-        scrollFrame = 0;
-      }
+      cancelScrollMeasure();
     });
   },
   { immediate: true, flush: 'post' }
@@ -1212,10 +1238,7 @@ onBeforeUnmount(() => {
   clearPendingJump();
   discardPendingProgressSave();
   clearPreloadTimer();
-  if (scrollFrame !== 0) {
-    window.cancelAnimationFrame(scrollFrame);
-    scrollFrame = 0;
-  }
+  cancelScrollMeasure();
   window.removeEventListener('keydown', onReaderKeydown);
   window.removeEventListener('wheel', handleUserInteractionStart);
   window.removeEventListener('touchstart', handleUserInteractionStart);

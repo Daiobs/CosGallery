@@ -16,6 +16,7 @@ import * as diagnostics from '../utils/media-load-diagnostics';
 import { useAuthStore } from '../stores/auth';
 import { useJustifiedAlbumGridPreference } from '../composables/useJustifiedAlbumGridPreference';
 import { useWorkViewModePreference } from '../composables/useWorkViewModePreference';
+import { buildReaderLayout } from '../utils/work-reader-layout';
 import {
   getWorkReadingProgress,
   saveWorkReadingProgress
@@ -475,6 +476,93 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('9 / 300');
   });
 
+  it.each(['rotate', 'same-position scroll'])('keeps distinct video targets at a shared bottom clamp through %s', async scenario => {
+    vi.useFakeTimers();
+    window.innerWidth = 390;
+    window.innerHeight = 844;
+    const items = Array.from({ length: 14 }, (_, i) =>
+      mediaItem(i + 1, i < 12 ? { width: 1000, height: 1000 } : { mediaType: 'video', width: 1920, height: 1080 })
+    );
+    const layout = () => buildReaderLayout(items, window.innerWidth, window.innerHeight);
+    const maxTop = () => layout().totalHeight + 100 - window.innerHeight;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, -window.scrollY, window.innerWidth, 0));
+    vi.spyOn(window, 'scrollTo').mockImplementation((options?: ScrollToOptions | number, y?: number) => {
+      window.scrollY = Math.min(maxTop(), typeof options === 'number' ? y ?? 0 : options?.top ?? 0);
+    });
+    useWorkViewModePreference().setViewMode('reader');
+    const { wrapper } = await mountCanonical(workDetail(items));
+    const counter = () => wrapper.get('[data-test="reader-progress-counter"]').text();
+    async function settle() {
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(750);
+    }
+    async function jumpToVideo(ordinal: number) {
+      window.dispatchEvent(new Event('pointerdown'));
+      await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
+      const jump = wrapper.get('[data-test="reader-jump-video"]');
+      expect(jump.text()).toContain(String(ordinal));
+      await jump.trigger('click');
+      await settle();
+      expect(window.scrollY).toBe(maxTop());
+      expect(counter()).toBe(`${ordinal} / 14`);
+    }
+    async function checkLanding(ordinal: number) {
+      if (scenario === 'rotate') {
+        for (const [width, height] of [[844, 390], [390, 844]] as const) {
+          window.innerWidth = width;
+          window.innerHeight = height;
+          window.dispatchEvent(new Event('resize'));
+          await settle();
+          expect(counter()).toBe(`${ordinal} / 14`);
+          expect(window.scrollY).toBe(Math.min(maxTop(), layout().offsets[ordinal - 1]!));
+        }
+      } else {
+        window.dispatchEvent(new Event('scroll'));
+        window.dispatchEvent(new Event('pagehide'));
+        await settle();
+        expect(counter()).toBe(`${ordinal} / 14`);
+      }
+    }
+    const origin = layout().offsets[1]! + 97;
+    window.scrollY = origin;
+    window.dispatchEvent(new Event('scroll'));
+    await settle();
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(2);
+    await jumpToVideo(13);
+    await checkLanding(13);
+    await jumpToVideo(14);
+    await jumpToVideo(13);
+    expect(fetchPlaybackMock).not.toHaveBeenCalled();
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(2);
+    await wrapper.get('[data-test="reader-jump-back"]').trigger('click');
+    await settle();
+    expect(window.scrollY).toBe(origin);
+    expect(counter()).toBe('2 / 14');
+    await jumpToVideo(13);
+    for (const [key, ordinal] of [['j', 14], ['k', 13]] as const) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key }));
+      await settle();
+      expect(getWorkReadingProgress('admin', 123)?.position).toBe(ordinal);
+      await checkLanding(ordinal);
+      expect(getWorkReadingProgress('admin', 123)?.position).toBe(ordinal);
+    }
+    await jumpToVideo(14);
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(13);
+    window.dispatchEvent(new Event('touchstart'));
+    // Accumulated motion must release the jump even on one-pixel scroll frames.
+    for (let frame = 0; frame < 3; frame++) {
+      window.scrollY -= 1;
+      window.dispatchEvent(new Event('scroll'));
+      await vi.advanceTimersByTimeAsync(32);
+    }
+    expect(counter()).toBe('12 / 14');
+    window.scrollY = layout().offsets[5]!;
+    window.dispatchEvent(new Event('scroll'));
+    await settle();
+    expect(counter()).toBe('6 / 14');
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(6);
+  });
+
   it('bounds typed jumps, yields keyboard input and restores the reading anchor without losing pending progress', async () => {
     vi.useFakeTimers();
     const items = Array.from({ length: 2743 }, (_, i) => mediaItem(i + 1, { width: 1000, height: 1000 }));
@@ -545,7 +633,13 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
   });
 
   it('discards the transient jump, input and return point when the reader identity changes', async () => {
-    const items = [mediaItem(1), mediaItem(2, { mediaType: 'video' })];
+    vi.useFakeTimers();
+    window.innerWidth = 390;
+    window.innerHeight = 844;
+    // Both items already fit on screen. Clearing a clamped jump must not save
+    // the previous reader's physical top item to the incoming identity.
+    vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const items = [mediaItem(1, { width: 390, height: 390 }), mediaItem(2, { mediaType: 'video', width: 1920, height: 1080 })];
     const router = galleryTestRouter();
     const wrapper = mount(WorkReaderStream, {
       attachTo: document.body,
@@ -555,12 +649,20 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     for (const change of [{ readingRole: 'anonymous' as const }, { postId: 124 }]) {
       await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
       await wrapper.get('[data-test="reader-jump-video"]').trigger('click');
+      await vi.advanceTimersByTimeAsync(750);
+      expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('2 / 2');
       expect(wrapper.find('[data-test="reader-jump-back"]').exists()).toBe(true);
       await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
       await wrapper.get('[data-test="reader-jump-input"]').setValue('2');
+      window.dispatchEvent(new Event('scroll'));
+      useAuthStore().$patch({ enabled: true, authenticated: false, role: 'anonymous', accessMode: 'public' });
       await wrapper.setProps(change);
+      window.dispatchEvent(new Event('pagehide'));
+      await vi.advanceTimersByTimeAsync(750);
+      expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('1 / 2');
       expect(wrapper.find('[data-test="reader-jump-back"]').exists()).toBe(false);
       expect(wrapper.find('[data-test="reader-jump-input"]').exists()).toBe(false);
+      expect(getWorkReadingProgress('anonymous', change.postId ?? 123)).toBeNull();
     }
     await wrapper.setProps({ items: [mediaItem(1)] });
     await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
