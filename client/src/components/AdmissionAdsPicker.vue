@@ -19,7 +19,9 @@
           </button>
         </div>
         <div v-if="canPreviewAdRow(ad)&&expandedAdRows.has(ad.filename)" class="ad-row-preview-box" data-test="batch-ad-preview-box">
-          <div class="preview-img-frame ad-row-preview-frame" :class="{'is-loading':!loadedThumbs.has(adRowKey(ad))&&!failedThumbs.has(adRowKey(ad))}">
+          <button class="preview-img-frame ad-row-preview-frame" :class="{'is-loading':!loadedThumbs.has(adRowKey(ad))&&!failedThumbs.has(adRowKey(ad))}"
+            type="button" aria-haspopup="dialog" :disabled="failedThumbs.has(adRowKey(ad))"
+            @click="openLightbox(adRowPreviewUrl(ad, 480), ad.filename, `${ad.sample!.sourceRelativePath} / ${ad.sample!.relativePath}（${mediaSize(ad.sample!.size)}）`)">
             <span v-if="!loadedThumbs.has(adRowKey(ad))&&!failedThumbs.has(adRowKey(ad))" class="preview-loading-hint" data-test="preview-loading-hint" aria-hidden="true">加载中…</span>
             <img
               v-if="!failedThumbs.has(adRowKey(ad))"
@@ -31,10 +33,9 @@
               decoding="async"
               @load="loadedThumbs.add(adRowKey(ad))"
               @error="failedThumbs.add(adRowKey(ad))"
-              @click="openLightbox(adRowPreviewUrl(ad, 480), ad.filename, `${ad.sample!.sourceRelativePath} / ${ad.sample!.relativePath}（${mediaSize(ad.sample!.size)}）`)"
             />
-            <div v-else class="batch-ad-preview-fallback" data-test="batch-ad-preview-fallback" aria-hidden="true">无法预览</div>
-          </div>
+            <span v-else class="batch-ad-preview-fallback" data-test="batch-ad-preview-fallback">无法预览</span>
+          </button>
           <small class="ad-row-preview-caption">样例：{{ ad.sample!.sourceRelativePath }} / {{ ad.sample!.relativePath }}（{{ mediaSize(ad.sample!.size) }}） · 点击图片放大，仅只读内存缩略图</small>
         </div>
       </div>
@@ -51,7 +52,9 @@
       <p v-if="suspectedLoaded&&!suspectedLoading&&!suspectedAds.length" class="suspected-empty">当前草稿未发现跨多套重复出现的未收录同名同大小图片。</p>
       <div v-if="suspectedAds.length" class="suspected-list" data-test="suspected-ads-list">
         <article v-for="item in suspectedAds" :key="`${item.normalizedFilename}:${item.fileSize}`" class="suspected-row" :data-suspected-ad="item.filename">
-          <div class="preview-img-frame suspected-thumb-frame" :class="{'is-loading':!loadedThumbs.has(thumbKey(item))&&!failedThumbs.has(thumbKey(item))}">
+          <button class="preview-img-frame suspected-thumb-frame" :class="{'is-loading':!loadedThumbs.has(thumbKey(item))&&!failedThumbs.has(thumbKey(item))}"
+            type="button" aria-haspopup="dialog" :disabled="failedThumbs.has(thumbKey(item))"
+            @click="openSuspectedLightbox(item)">
             <span v-if="!loadedThumbs.has(thumbKey(item))&&!failedThumbs.has(thumbKey(item))" class="preview-loading-hint" aria-hidden="true">加载中</span>
             <img
               v-if="!failedThumbs.has(thumbKey(item))"
@@ -62,10 +65,9 @@
               decoding="async"
               @load="loadedThumbs.add(thumbKey(item))"
               @error="failedThumbs.add(thumbKey(item))"
-              @click="openSuspectedLightbox(item)"
             />
-            <div v-else class="suspected-thumb suspected-thumb-fallback" aria-hidden="true">无法预览</div>
-          </div>
+            <span v-else class="suspected-thumb suspected-thumb-fallback">无法预览</span>
+          </button>
           <div class="suspected-meta">
             <strong>{{ item.filename }}</strong>
             <small>{{ mediaSize(item.fileSize) }}（{{ item.fileSize }} B）· 出现在 {{ item.directoryCount }} 套作品目录（共 {{ item.fileCount }} 个文件）</small>
@@ -98,7 +100,9 @@
     <p v-if="suspectedLoaded&&!suspectedLoading&&!suspectedAds.length" class="suspected-empty">当前草稿未发现跨多套重复出现的未收录同名同大小图片。</p>
     <div v-if="suspectedAds.length" class="suspected-list" data-test="suspected-ads-list">
       <article v-for="item in suspectedAds" :key="`${item.normalizedFilename}:${item.fileSize}`" class="suspected-row" :data-suspected-ad="item.filename">
-        <div class="preview-img-frame suspected-thumb-frame" :class="{'is-loading':!loadedThumbs.has(thumbKey(item))&&!failedThumbs.has(thumbKey(item))}">
+        <button class="preview-img-frame suspected-thumb-frame" :class="{'is-loading':!loadedThumbs.has(thumbKey(item))&&!failedThumbs.has(thumbKey(item))}"
+          type="button" aria-haspopup="dialog" :disabled="failedThumbs.has(thumbKey(item))"
+          @click="openSuspectedLightbox(item)">
           <span v-if="!loadedThumbs.has(thumbKey(item))&&!failedThumbs.has(thumbKey(item))" class="preview-loading-hint" aria-hidden="true">加载中</span>
           <img
             v-if="!failedThumbs.has(thumbKey(item))"
@@ -109,10 +113,9 @@
             decoding="async"
             @load="loadedThumbs.add(thumbKey(item))"
             @error="failedThumbs.add(thumbKey(item))"
-            @click="openSuspectedLightbox(item)"
           />
-          <div v-else class="suspected-thumb suspected-thumb-fallback" aria-hidden="true">无法预览</div>
-        </div>
+          <span v-else class="suspected-thumb suspected-thumb-fallback">无法预览</span>
+        </button>
         <div class="suspected-meta">
           <strong>{{ item.filename }}</strong>
           <small>{{ mediaSize(item.fileSize) }}（{{ item.fileSize }} B）· 出现在 {{ item.directoryCount }} 套作品目录（共 {{ item.fileCount }} 个文件）</small>
@@ -145,7 +148,9 @@
     <p v-else-if="suspectedLoaded&&!suspectedAds.length" class="suspected-empty">当前草稿未发现跨 2 套以上重复出现的未收录同名同大小图片。</p>
     <div v-else-if="suspectedAds.length" class="suspected-list" data-test="suspected-ads-list">
       <article v-for="item in suspectedAds" :key="`${item.normalizedFilename}:${item.fileSize}`" class="suspected-row" :data-suspected-ad="item.filename">
-        <div class="preview-img-frame suspected-thumb-frame" :class="{'is-loading':!loadedThumbs.has(thumbKey(item))&&!failedThumbs.has(thumbKey(item))}">
+        <button class="preview-img-frame suspected-thumb-frame" :class="{'is-loading':!loadedThumbs.has(thumbKey(item))&&!failedThumbs.has(thumbKey(item))}"
+          type="button" aria-haspopup="dialog" :disabled="failedThumbs.has(thumbKey(item))"
+          @click="openSuspectedLightbox(item)">
           <span v-if="!loadedThumbs.has(thumbKey(item))&&!failedThumbs.has(thumbKey(item))" class="preview-loading-hint" aria-hidden="true">加载中</span>
           <img
             v-if="!failedThumbs.has(thumbKey(item))"
@@ -156,10 +161,9 @@
             decoding="async"
             @load="loadedThumbs.add(thumbKey(item))"
             @error="failedThumbs.add(thumbKey(item))"
-            @click="openSuspectedLightbox(item)"
           />
-          <div v-else class="suspected-thumb suspected-thumb-fallback" aria-hidden="true">无法预览</div>
-        </div>
+          <span v-else class="suspected-thumb suspected-thumb-fallback">无法预览</span>
+        </button>
         <div class="suspected-meta">
           <strong>{{ item.filename }}</strong>
           <small>{{ mediaSize(item.fileSize) }}（{{ item.fileSize }} B）· 出现在 {{ item.directoryCount }} 套作品目录（共 {{ item.fileCount }} 个文件）</small>
@@ -343,6 +347,9 @@ watch(
 );
 </script>
 <style scoped>
+button.preview-img-frame{padding:0;cursor:zoom-in}
+button.preview-img-frame:focus-visible{outline:2px solid var(--accent,currentColor);outline-offset:2px}
+button.preview-img-frame:disabled{cursor:default;opacity:1}
 .batch-ads{border:1px solid #8883;border-radius:.8rem;padding:1rem;margin:1rem 0}summary{cursor:pointer;font-weight:600}p,small{font-size:.8rem;opacity:.8;line-height:1.6}small{display:block}.actions{display:flex;flex-wrap:wrap;gap:.5rem}.ad-summary-row{display:grid;gap:.5rem;border-top:1px solid #8883;padding:.6rem 0;overflow-wrap:anywhere}.ad-summary-head{display:flex;justify-content:space-between;align-items:flex-start;gap:.75rem;flex-wrap:wrap}fieldset{border:0;padding:0;min-width:0}button{font:inherit;padding:.5rem .7rem;border:1px solid #8884;border-radius:.5rem;background:var(--bg);color:inherit;cursor:pointer}button:disabled{opacity:.4;cursor:default}
 .ad-summary-row label{display:flex;align-items:flex-start;gap:.7rem;cursor:pointer;flex:1;min-width:12rem}.ad-summary-row input{margin-top:.4rem}
 .ad-row-preview-btn{font-size:.76rem;padding:.26rem .6rem;white-space:nowrap;flex:none}

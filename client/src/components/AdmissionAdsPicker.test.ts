@@ -62,11 +62,17 @@ describe('grouped advertisement selection',()=>{
       template: `<section v-if="parentOpen" data-test="parent-dialog" v-admission-dialog="{ close: closeParent, locked: false }"><AdmissionAdsPicker expanded :entries="imgEntries" :locked="false" /></section>`
     }, { attachTo: host });
     await parentWrapper.get('[data-ad-filename="宣传横幅.jpg"] [data-test=batch-ad-preview-toggle]').trigger('click');
+    const thumbnail = parentWrapper.get('[data-test=batch-ad-preview-img]').element.closest('button');
+    expect(thumbnail?.type).toBe('button');
+    expect(thumbnail?.getAttribute('aria-haspopup')).toBe('dialog');
+    thumbnail!.focus();
     await parentWrapper.get('[data-test=batch-ad-preview-img]').trigger('click');
     expect(parentWrapper.find('[data-test=ad-preview-lightbox]').exists()).toBe(true);
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await parentWrapper.vm.$nextTick();
     expect(parentWrapper.find('[data-test=ad-preview-lightbox]').exists()).toBe(false);
+    expect(document.activeElement).toBe(thumbnail);
+    expect(imgEntries[0]!.action.approvedAds).toEqual(['宣传横幅.jpg','说明.txt']);
     expect(parentOpen.value).toBe(true);
     expect(parentWrapper.find('[data-test=parent-dialog]').exists()).toBe(true);
     // Second Escape closes the parent dialog cleanly

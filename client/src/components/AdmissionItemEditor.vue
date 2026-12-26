@@ -2,7 +2,9 @@
   <article class="item-card" :data-test="'admission-item-'+item.key">
     <div class="item-heading">
       <div class="item-title-block">
-        <div v-if="waitingCover" class="preview-img-frame waiting-cover-frame" :class="{'is-loading':!loadedWaitingPaths.has(waitingCover.relativePath)&&!failedWaitingPaths.has(waitingCover.relativePath)}">
+        <button v-if="waitingCover" class="preview-img-frame waiting-cover-frame" :class="{'is-loading':!loadedWaitingPaths.has(waitingCover.relativePath)&&!failedWaitingPaths.has(waitingCover.relativePath)}"
+          type="button" aria-haspopup="dialog" :disabled="failedWaitingPaths.has(waitingCover.relativePath)"
+          @click="openSampleLightbox(waitingCover.relativePath, waitingCover.url)">
           <span v-if="!loadedWaitingPaths.has(waitingCover.relativePath)&&!failedWaitingPaths.has(waitingCover.relativePath)" class="preview-loading-hint" data-test="preview-loading-hint" aria-hidden="true">加载中</span>
           <img
             v-if="!failedWaitingPaths.has(waitingCover.relativePath)"
@@ -14,10 +16,9 @@
             decoding="async"
             @load="loadedWaitingPaths.add(waitingCover.relativePath)"
             @error="failedWaitingPaths.add(waitingCover.relativePath)"
-            @click="openSampleLightbox(waitingCover.relativePath, waitingCover.url)"
           />
-          <div v-else class="waiting-cover waiting-cover-fallback" data-test="waiting-cover-fallback" aria-hidden="true">无法预览</div>
-        </div>
+          <span v-else class="waiting-cover waiting-cover-fallback" data-test="waiting-cover-fallback">无法预览</span>
+        </button>
         <div class="item-title-meta">
           <small>{{ item.group }} · {{ admissionGroups[item.group] }}</small>
           <div v-if="item.upstreamOrigin" class="upstream-origin-badge" data-test="admission-upstream-origin-badge">
@@ -47,7 +48,9 @@
         <strong>根目录抽样 ({{ item.previewSamples!.rootSamples.length }})</strong>
         <div class="sample-grid">
           <figure v-for="sample in item.previewSamples!.rootSamples" :key="sample.relativePath" class="sample-tile" :data-sample-path="sample.relativePath">
-            <div class="preview-img-frame sample-img-frame" :class="{'is-loading':!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)}">
+            <button class="preview-img-frame sample-img-frame" :class="{'is-loading':!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)}"
+              type="button" aria-haspopup="dialog" :disabled="failedWaitingPaths.has(sample.relativePath)"
+              @click="openSampleLightbox(sample.relativePath, sample.url)">
               <span v-if="!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)" class="preview-loading-hint" data-test="preview-loading-hint" aria-hidden="true">加载中…</span>
               <img
                 v-if="!failedWaitingPaths.has(sample.relativePath)"
@@ -57,10 +60,9 @@
                 decoding="async"
                 @load="loadedWaitingPaths.add(sample.relativePath)"
                 @error="failedWaitingPaths.add(sample.relativePath)"
-                @click="openSampleLightbox(sample.relativePath, sample.url)"
               />
-              <div v-else class="sample-fallback" aria-hidden="true">无法预览</div>
-            </div>
+              <span v-else class="sample-fallback">无法预览</span>
+            </button>
             <figcaption>{{ sample.relativePath }}</figcaption>
           </figure>
         </div>
@@ -69,7 +71,9 @@
         <strong>📁 {{ branchName }} ({{ branchList.length }})</strong>
         <div class="sample-grid">
           <figure v-for="sample in branchList" :key="sample.relativePath" class="sample-tile" :data-sample-path="sample.relativePath">
-            <div class="preview-img-frame sample-img-frame" :class="{'is-loading':!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)}">
+            <button class="preview-img-frame sample-img-frame" :class="{'is-loading':!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)}"
+              type="button" aria-haspopup="dialog" :disabled="failedWaitingPaths.has(sample.relativePath)"
+              @click="openSampleLightbox(sample.relativePath, sample.url)">
               <span v-if="!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)" class="preview-loading-hint" data-test="preview-loading-hint" aria-hidden="true">加载中…</span>
               <img
                 v-if="!failedWaitingPaths.has(sample.relativePath)"
@@ -79,10 +83,9 @@
                 decoding="async"
                 @load="loadedWaitingPaths.add(sample.relativePath)"
                 @error="failedWaitingPaths.add(sample.relativePath)"
-                @click="openSampleLightbox(sample.relativePath, sample.url)"
               />
-              <div v-else class="sample-fallback" aria-hidden="true">无法预览</div>
-            </div>
+              <span v-else class="sample-fallback">无法预览</span>
+            </button>
             <figcaption>{{ sample.relativePath }}</figcaption>
           </figure>
         </div>
@@ -107,7 +110,9 @@
           <strong>📁 {{ entry.branch }} 抽样</strong>
           <div class="sample-grid">
             <figure v-for="sample in entry.samples" :key="sample.relativePath" class="sample-tile" :data-branch-sample="sample.relativePath">
-              <div class="preview-img-frame sample-img-frame" :class="{'is-loading':!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)}">
+              <button class="preview-img-frame sample-img-frame" :class="{'is-loading':!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)}"
+                type="button" aria-haspopup="dialog" :disabled="failedWaitingPaths.has(sample.relativePath)"
+                @click="openSampleLightbox(sample.relativePath, sample.url)">
                 <span v-if="!loadedWaitingPaths.has(sample.relativePath)&&!failedWaitingPaths.has(sample.relativePath)" class="preview-loading-hint" data-test="preview-loading-hint" aria-hidden="true">加载中…</span>
                 <img
                   v-if="!failedWaitingPaths.has(sample.relativePath)"
@@ -117,10 +122,9 @@
                   decoding="async"
                   @load="loadedWaitingPaths.add(sample.relativePath)"
                   @error="failedWaitingPaths.add(sample.relativePath)"
-                  @click="openSampleLightbox(sample.relativePath, sample.url)"
                 />
-                <div v-else class="sample-fallback" aria-hidden="true">无法预览</div>
-              </div>
+                <span v-else class="sample-fallback">无法预览</span>
+              </button>
               <figcaption>{{ sample.relativePath }}</figcaption>
             </figure>
           </div>
@@ -138,7 +142,9 @@
       <section v-if="item.candidates.length||item.candidatesTruncated" class="candidate-review" aria-label="已有作品候选及依据">
         <strong>已有作品候选 · {{ item.candidates.length }} 项{{ item.candidatesTruncated?'（仅展示部分）':'' }}</strong>
         <div v-if="waitingCover&&showWaitingComparisonStrip" class="waiting-vs-candidate" data-test="waiting-vs-candidate-strip">
-          <div class="preview-img-frame candidate-cover-frame" :class="{'is-loading':!loadedWaitingPaths.has(waitingCover.relativePath)&&!failedWaitingPaths.has(waitingCover.relativePath)}">
+          <button class="preview-img-frame candidate-cover-frame" :class="{'is-loading':!loadedWaitingPaths.has(waitingCover.relativePath)&&!failedWaitingPaths.has(waitingCover.relativePath)}"
+            type="button" aria-haspopup="dialog" :disabled="failedWaitingPaths.has(waitingCover.relativePath)"
+            @click="openSampleLightbox(waitingCover.relativePath, waitingCover.url)">
             <span v-if="!loadedWaitingPaths.has(waitingCover.relativePath)&&!failedWaitingPaths.has(waitingCover.relativePath)" class="preview-loading-hint" aria-hidden="true">加载中</span>
             <img
               v-if="!failedWaitingPaths.has(waitingCover.relativePath)"
@@ -149,10 +155,9 @@
               decoding="async"
               @load="loadedWaitingPaths.add(waitingCover.relativePath)"
               @error="failedWaitingPaths.add(waitingCover.relativePath)"
-              @click="openSampleLightbox(waitingCover.relativePath, waitingCover.url)"
             />
-            <div v-else class="candidate-cover candidate-cover-fallback" aria-hidden="true">无预览</div>
-          </div>
+            <span v-else class="candidate-cover candidate-cover-fallback">无预览</span>
+          </button>
           <div class="candidate-body waiting-vs-body">
             <strong>等待区待入库：{{ item.sourceRelativePath }}</strong>{{ ' ' }}<small>{{ net.netImages }} 正片图 · {{ net.videos }} 视频 · {{ mediaSize(net.adImages>0&&net.netBytes>0?net.netBytes:net.bytes) }}（与下方已有库内作品封面并排对照）</small>
           </div>
@@ -209,7 +214,15 @@
       </template>
       <template v-if="model.action==='same-as'"><label>同套的本博主目录<select v-model="model.sameAsKey" @change="markManual"><option :value="undefined">选择目录，不以同名自动确认</option><option v-for="peer in selectableSameAsPeers" :key="peer.item.key" :value="peer.item.key">{{ peerCandidatePaths.has(peer.item.sourceRelativePath)?'★ 候选 · ':'' }}{{ peer.item.sourceRelativePath }}</option></select></label><label class="check"><input v-model="model.primary" type="checkbox" @change="markManual" />使用本目录作为这一套的主副本，另一份保留</label></template>
       <details v-if="!['new','defer'].includes(model.action)"><summary>选择依据 / 备注</summary><label>备注<input v-model="model.reason" maxlength="2000" placeholder="记录本次依据，不默认声称逐字节相同" @input="markManual" /></label></details>
-      <details class="item-ads" v-if="item.ads.length&&isAdmissionSelected(model)"><summary>附件候选 · {{ item.ads.length }} 项（已选 {{ model.approvedAds?.length||0 }} 项）</summary><p class="hint">首次选择接纳时默认勾选全部候选；需要保留的文件请取消，重新核对后仍保留取消选择。最终确认后，勾选的具体文件{{ recycleAds?'完成索引后送入Windows回收站':'按原确认方式移至可恢复附件区' }}，不永久删除，不打开链接。</p><div v-for="ad in item.ads" :key="ad.relativePath" class="item-ad-entry"><label class="check"><input v-model="model.approvedAds" type="checkbox" :value="ad.relativePath" @change="changeAds" /><span>{{ ad.relativePath }} · {{ mediaSize(ad.size) }}<small v-if="ad.automatic">全局已确认广告（可取消）</small></span></label><button v-if="batchId&&isImagePath(ad.relativePath)" type="button" class="ad-preview-btn" data-test="preview-ad-image" @click="toggleAdPreview(ad.relativePath)">{{ expandedAdPreviews.has(ad.relativePath) ? '收起图' : '看图' }}</button><div v-if="batchId&&expandedAdPreviews.has(ad.relativePath)" class="item-ad-preview-row"><div class="preview-img-frame ad-preview-frame" :class="{'is-loading':!loadedWaitingPaths.has(ad.relativePath)&&!failedWaitingPaths.has(ad.relativePath)}"><span v-if="!loadedWaitingPaths.has(ad.relativePath)&&!failedWaitingPaths.has(ad.relativePath)" class="preview-loading-hint" data-test="preview-loading-hint" aria-hidden="true">加载中…</span><img v-if="!failedWaitingPaths.has(ad.relativePath)" class="ad-preview-thumb" :src="adPreviewUrl(ad.relativePath)" :alt="ad.relativePath" loading="lazy" decoding="async" @load="loadedWaitingPaths.add(ad.relativePath)" @error="failedWaitingPaths.add(ad.relativePath)" @click="openSampleLightbox(ad.relativePath, adPreviewUrl(ad.relativePath))" /><div v-else class="ad-preview-fallback" aria-hidden="true">无法预览</div></div><small class="hint">点击图片放大查看，仅只读内存缩略图</small></div></div></details>
+      <details class="item-ads" v-if="item.ads.length&&isAdmissionSelected(model)"><summary>附件候选 · {{ item.ads.length }} 项（已选 {{ model.approvedAds?.length||0 }} 项）</summary><p class="hint">首次选择接纳时默认勾选全部候选；需要保留的文件请取消，重新核对后仍保留取消选择。最终确认后，勾选的具体文件{{ recycleAds?'完成索引后送入Windows回收站':'按原确认方式移至可恢复附件区' }}，不永久删除，不打开链接。</p><div v-for="ad in item.ads" :key="ad.relativePath" class="item-ad-entry"><label class="check"><input v-model="model.approvedAds" type="checkbox" :value="ad.relativePath" @change="changeAds" /><span>{{ ad.relativePath }} · {{ mediaSize(ad.size) }}<small v-if="ad.automatic">全局已确认广告（可取消）</small></span></label><button v-if="batchId&&isImagePath(ad.relativePath)" type="button" class="ad-preview-btn" data-test="preview-ad-image" @click="toggleAdPreview(ad.relativePath)">{{ expandedAdPreviews.has(ad.relativePath) ? '收起图' : '看图' }}</button><div v-if="batchId&&expandedAdPreviews.has(ad.relativePath)" class="item-ad-preview-row">
+        <button class="preview-img-frame ad-preview-frame" :class="{'is-loading':!loadedWaitingPaths.has(ad.relativePath)&&!failedWaitingPaths.has(ad.relativePath)}"
+          type="button" aria-haspopup="dialog" :disabled="failedWaitingPaths.has(ad.relativePath)"
+          @click="openSampleLightbox(ad.relativePath, adPreviewUrl(ad.relativePath))">
+          <span v-if="!loadedWaitingPaths.has(ad.relativePath)&&!failedWaitingPaths.has(ad.relativePath)" class="preview-loading-hint" data-test="preview-loading-hint" aria-hidden="true">加载中…</span>
+          <img v-if="!failedWaitingPaths.has(ad.relativePath)" class="ad-preview-thumb" :src="adPreviewUrl(ad.relativePath)" :alt="ad.relativePath" loading="lazy" decoding="async" @load="loadedWaitingPaths.add(ad.relativePath)" @error="failedWaitingPaths.add(ad.relativePath)" />
+          <span v-else class="ad-preview-fallback">无法预览</span>
+        </button>
+        <small class="hint">点击图片放大查看，仅只读内存缩略图</small></div></div></details>
     </fieldset><p v-if="!isAdmissionCompletedLater(item)&&isAdmissionSelected(model)" class="path">实际目标：{{ item.targetPath }}</p>
     <div v-if="lightbox" class="preview-lightbox-overlay" data-test="item-preview-lightbox" @click.self="closeLightbox">
       <div class="preview-lightbox-card" role="dialog" aria-modal="true" :aria-label="`${lightbox.title} 放大预览`" v-admission-dialog="{ close: closeLightbox, locked: false }">
@@ -289,6 +302,9 @@ function changeKind(event:Event){if(props.locked)return;const value=(event.targe
 function selectWork(work:AdmissionWork){if(props.locked)return;model.value={...admissionAction(props.item,'existing',model.value),workId:work.workId,reason:'用户在确认页选择对应已有作品'};showPicker.value=false;emit('select-work',work);emit('change');}
 </script>
 <style scoped>
+button.preview-img-frame{padding:0;cursor:zoom-in}
+button.preview-img-frame:focus-visible{outline:2px solid var(--accent,currentColor);outline-offset:2px}
+button.preview-img-frame:disabled{cursor:default;opacity:1}
 .review-issues{display:flex;flex-wrap:wrap;gap:.4rem;list-style:none;padding:0}.review-issues li,.match-label,.count-compare,.peer-status-badge,.archive-badge,.upstream-origin-badge{font-size:.76rem;border:1px solid #aa773344;padding:.18rem .45rem;border-radius:.3rem;display:inline-block}
 .upstream-origin-badge{margin:.2rem 0;border-color:#2c8a4b55;background:#2c8a4b14;color:#216b3a;font-weight:600}
 .count-compare{border-color:#5b7fb844;background:#5b7fb810}.count-compare.exact{border-color:#2c8a4b55;background:#2c8a4b14;color:#216b3a}.peer-status-badge{border-color:#7764b044;background:#7764b012}.archive-badge{border-color:#bb443355;background:#bb443314;color:#992e22}
