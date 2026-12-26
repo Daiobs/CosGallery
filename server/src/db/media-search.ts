@@ -445,9 +445,9 @@ function findImageMatchedPostIdsForToken(
   } = {}
 ): TokenImageMatchResult {
   const matchedPostIds = new Set<number>();
-  const likePattern = toContainsLike(token);
 
-  // 1. Dictionary EXIF lookup (~752 rows -> sub-millisecond).
+  // The dictionary is already lowercased. Use the same literal search as scoring:
+  // LIKE stops at embedded NULs that can survive EXIF import.
   // Use CROSS JOIN from json_each -> image_search_exif -> post_items so SQLite
   // never flips the join order into a full scan of posts/post_items x json_each.
   const matchingExifDictRows = database
@@ -455,12 +455,12 @@ function findImageMatchedPostIdsForToken(
       `
       SELECT id
       FROM search_exif_dict
-      WHERE camera_make LIKE ? ESCAPE '\\'
-         OR camera_model LIKE ? ESCAPE '\\'
-         OR lens_model LIKE ? ESCAPE '\\'
+      WHERE INSTR(camera_make, ?) > 0
+         OR INSTR(camera_model, ?) > 0
+         OR INSTR(lens_model, ?) > 0
       `
     )
-    .all(likePattern, likePattern, likePattern) as Array<{ id: number }>;
+    .all(token, token, token) as Array<{ id: number }>;
 
   const hasExifMatch = matchingExifDictRows.length > 0;
   if (hasExifMatch) {

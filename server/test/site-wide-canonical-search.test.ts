@@ -1134,6 +1134,29 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     }
   });
 
+  it('scores EXIF text past an embedded NUL consistently with filename and metadata-only matches', async () => {
+    const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
+    const folder = repositories.folderRepository.upsert({ name: 'Lab', slug: 'lab', folderPath: 'Lab' });
+    const add = (filename: string, sortTimestamp: number) => insertCarouselPost({
+      folderId: folder.id, sourcePath: 'Lab/' + sortTimestamp, filenames: [filename], sortTimestamp
+    });
+    const combined = add('sony-a.jpg', 100);
+    const filenameOnly = add('sony-b.jpg', 200);
+    const exifOnly = add('frame.jpg', 300);
+    const hiddenSuffix = add('other.jpg', 400);
+    const database = db.connection;
+    const update = database.prepare('UPDATE images SET exif_json = ? WHERE filename = ?');
+    update.run(JSON.stringify({ cameraMake: 'x\0sony' }), 'sony-a.jpg');
+    update.run(JSON.stringify({ cameraMake: 'sony' }), 'frame.jpg');
+    update.run(JSON.stringify({ cameraMake: 'x\0sony' }), 'other.jpg');
+    const results = searchVisiblePostMatches('sony', {
+      database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL
+    });
+    expect(results.map(row => [row.postId, row.searchRank])).toEqual([
+      [combined, 224], [filenameOnly, 198], [hiddenSuffix, 26], [exifOnly, 26]
+    ]);
+  });
+
   it('ranks scoped filenames on the first pass and rescans just the eligible EXIF hits', async () => {
     const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
     const folder = repositories.folderRepository.upsert({ name: 'Case', slug: 'case', folderPath: 'Case' });
