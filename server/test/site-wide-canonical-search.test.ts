@@ -1165,22 +1165,42 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     const spy = vi.spyOn(database, 'prepare');
     try {
       expect(search('zylith')).toEqual(expected);
-      expect(spy.mock.calls.some(([sql]) => sql.includes('GLOB ?'))).toBe(true);
+      expect(spy.mock.calls.some(([sql]) => sql.includes('LOWER(i.filename) >= ? AND LOWER(i.filename) < ?'))).toBe(true);
       spy.mockClear();
       // Neither old dictionary entries nor a common prefix justify the containment plan.
       expect(search('img')).toHaveLength(4);
       expect(search('oldname')).toEqual([]);
-      expect(spy.mock.calls.some(([sql]) => sql.includes('GLOB ?'))).toBe(false);
-      // Even a dense literal with GLOB syntax must not match unrelated prefixes.
+      expect(spy.mock.calls.some(([sql]) => sql.includes('LOWER(i.filename) >= ? AND LOWER(i.filename) < ?'))).toBe(false);
+      // Pattern metacharacters are literal in a binary range.
       database.exec("UPDATE images SET filename = filename || '-zylith*-zylith?-zylith[ab]' WHERE filename LIKE 'img-%'");
       add(5, ['zylitha', 'plain.jpg']);
       for (const literal of ['zylith*', 'zylith?', 'zylith[ab]']) {
-        expect(search(literal)).toHaveLength(4);
+        const result = search(literal);
+        expect(result).toHaveLength(4);
+        expect(result.every(([, rank]) => rank === 158)).toBe(true);
       }
-      expect(spy.mock.calls.some(([sql]) => sql.includes('GLOB ?'))).toBe(false);
+      expect(spy.mock.calls.some(([sql]) => sql.includes('LOWER(i.filename) >= ? AND LOWER(i.filename) < ?'))).toBe(true);
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('bounds dense numeric prefixes without including the next number or hiding Unicode tails', async () => {
+    const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
+    const folder = repositories.folderRepository.upsert({ name: 'Lab', slug: 'lab', folderPath: 'Lab' });
+    const add = (label: string, tail: string) => insertCarouselPost({
+      folderId: folder.id, sourcePath: 'Lab/' + label, filenames: [label + '-series1.jpg', tail]
+    });
+    const exact = add('First', '1');
+    const prefix = add('Second', '1夏.jpg');
+    const inner = add('Third', '2');
+    const database = db.connection;
+    database.exec(`
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
+      INSERT INTO search_filename_dict(filename_lc) SELECT 'series1-' || i FROM n
+    `);
+    const result = searchVisiblePostMatches('1', { database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL });
+    expect(result.map(row => [row.postId, row.searchRank])).toEqual([[exact, 258], [prefix, 198], [inner, 158]]);
   });
 
   it('scores EXIF text past an embedded NUL consistently with filename and metadata-only matches', async () => {

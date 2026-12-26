@@ -449,7 +449,8 @@ const SINGLE_FILENAME_SCORE_SQL = `CASE INSTR(LOWER(i.filename), ?)
   ELSE 158 END`;
 
 function isDenseFilenameToken(database: DatabaseSync, token: string): boolean {
-  if (/[*?\[]/.test(token)) return false; // GLOB must treat the token literally.
+  // Only advance an ASCII final character to form an exact binary prefix range.
+  if (token.charCodeAt(token.length - 1) >= 0x7f) return false;
   // A bounded sample chooses the plan only. Old dictionary names and prefix
   // hits (which would still need scoring) are poor predictors of early exits.
   const sample = database.prepare(`
@@ -619,8 +620,10 @@ function findImageMatchedPostIdsForToken(
         UNION ALL
         ${select} FROM images AS i INDEXED BY idx_images_filename_lc_visible
         CROSS JOIN post_items AS pi ON pi.image_id = i.id
-        WHERE i.is_deleted = 0 AND i.is_trashed = 0 AND LOWER(i.filename) GLOB ?`;
-      params = [token, single, single, `${token}*`];
+        WHERE i.is_deleted = 0 AND i.is_trashed = 0 AND LOWER(i.filename) >= ? AND LOWER(i.filename) < ?`;
+      // Explicit bounds keep the expression index usable for numeric prefixes too.
+      const end = token.slice(0, -1) + String.fromCharCode(token.charCodeAt(token.length - 1) + 1);
+      params = [token, single, single, token, end];
     } else {
       sql = `${select} FROM images AS i INDEXED BY idx_images_filename_lc_visible
         CROSS JOIN post_items AS pi ON pi.image_id = i.id
