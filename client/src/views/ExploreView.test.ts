@@ -205,6 +205,27 @@ describe('explore back-navigation search state preservation', () => {
     }
   });
 
+  it('submits only the pending media query on explicit Enter, keeping composition and filters intact', async () => {
+    routerState.route.query = { rating: 'R15' };
+    const wrapper = mountView();
+    try {
+      const input = wrapper.get('input[type=search]');
+      await input.setValue('ab');
+      await vi.advanceTimersByTimeAsync(100);
+      await input.setValue('abc');
+      input.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fetchFeedSearch).not.toHaveBeenCalled();
+      await input.trigger('keydown', { key: 'Enter' });
+      expect(fetchFeedSearch).toHaveBeenCalledWith('abc', 1, 30, { rating: 'R15' });
+      await input.trigger('keydown', { key: 'Enter' });
+      await vi.advanceTimersByTimeAsync(180);
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(1);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it.each(['query', 'filter'])('hides stale links and ignores queued pagination while a %s change is debounced', async mode => {
     routerState.route.query = { q: 'sample' };
     vi.mocked(fetchFeedSearch).mockResolvedValueOnce(page([1], true)).mockResolvedValue(page([2]));
@@ -637,6 +658,21 @@ describe('explore search popover (Plan A) and canonical folder search', () => {
       expect(wrapper.find('[data-test="recent-searches-popover"]').exists()).toBe(false);
       expect(useExploreStore().recentSearchQueries).toEqual([]);
       expect(document.activeElement).toBe(input.element);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('runs a picked recent query immediately and leaves no delayed duplicate', async () => {
+    window.localStorage.setItem('foldergram-recent-search-queries', JSON.stringify(['Lantern Pavilion']));
+    const wrapper = mountAttached();
+    try {
+      await wrapper.get('input[type=search]').trigger('focus');
+      await wrapper.get('[data-test=recent-search-option] button').trigger('click');
+      await flushPromises();
+      expect(fetchFeedSearch).toHaveBeenCalledWith('Lantern Pavilion', 1, 30);
+      await vi.advanceTimersByTimeAsync(180);
+      expect(fetchFeedSearch).toHaveBeenCalledTimes(1);
     } finally {
       wrapper.unmount();
     }

@@ -1026,6 +1026,13 @@ function commitSearch(query = trimmedSearchQuery.value) {
   exploreStore.recordRecentSearch(query);
 }
 
+function flushPendingSearch() {
+  // Submit an explicit choice now, without restarting an in-flight or reusable search.
+  if (searchDebounceTimer.value !== null && !disposed && isExploreForegroundActive()) {
+    reloadActiveExploreSurface({ includeDefault: false });
+  }
+}
+
 function handleArrowDown(event: KeyboardEvent) {
   if (hasActiveSearchOrFilter.value || recentSearchQueries.value.length === 0) {
     return;
@@ -1062,6 +1069,7 @@ function handleEnter() {
   }
 
   commitSearch();
+  flushPendingSearch();
 }
 
 function isEscapeKey(event: KeyboardEvent): boolean {
@@ -1107,6 +1115,7 @@ async function applyRecentSearch(query: string) {
   searchQuery.value = query;
 
   await nextTick();
+  flushPendingSearch();
   searchInput.value?.focus();
   searchInput.value?.setSelectionRange(query.length, query.length);
 }
