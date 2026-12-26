@@ -143,6 +143,41 @@ describe('PostViewer work context', () => {
     expect(cover).toHaveBeenLastCalledWith('creator', 703);
   });
 
+  it.each(['success', 'failure'])('keeps a late cover %s scoped to the media that was submitted', async outcome => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve, reject) => {
+      finish = () => outcome === 'success' ? resolve() : reject(new Error('Cover unavailable'));
+    });
+    const cover = vi.spyOn(useFoldersStore(), 'setFolderCover').mockReturnValue(pending);
+    const { wrapper, router } = await render();
+    const coverButton = () => wrapper.get<HTMLButtonElement>('button[aria-label="Set as folder cover"]');
+    await coverButton().trigger('click');
+    expect(cover).toHaveBeenCalledWith('creator', 702);
+    await wrapper.get('button[aria-label="Next carousel item"]').trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.query.media).toBe('703');
+    expect(coverButton().element.disabled).toBe(true);
+    finish();
+    await flushPromises();
+    expect.soft(coverButton().element.disabled).toBe(false);
+    expect.soft(wrapper.find('[data-test="cover-action-error"]').exists()).toBe(false);
+    await wrapper.get('button[aria-label="Previous carousel item"]').trigger('click');
+    await flushPromises();
+    expect(router.currentRoute.value.query.media).toBe('702');
+    expect(coverButton().element.disabled).toBe(outcome === 'success');
+    expect(cover).toHaveBeenCalledTimes(1);
+  });
+
+  it('honors the next folder’s own cover after setting a cover in the previous folder', async () => {
+    vi.spyOn(useFoldersStore(), 'setFolderCover').mockResolvedValue();
+    const { wrapper } = await render('', workDetail([mediaItem(1)]));
+    await wrapper.get('button[aria-label="Set as folder cover"]').trigger('click');
+    await flushPromises();
+    const next = { ...workDetail([mediaItem(3)]), id: 124, folderId: 8, folderSlug: 'other', folderAvatarImageId: 703 };
+    await wrapper.setProps({ image: next });
+    expect(wrapper.get<HTMLButtonElement>('button[aria-label="Set as folder cover"]').element.disabled).toBe(true);
+  });
+
   it('keeps likes, bookmarks and caption at Post level but trashes the selected media', async () => {
     const like = vi.spyOn(useLikesStore(), 'toggleLike').mockResolvedValue();
     const { wrapper } = await render();
