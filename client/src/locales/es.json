@@ -1903,6 +1903,7 @@
     "unpinTag": "Desfijar de barra rápida",
     "manageOnWorkPage": "Gestionar etiquetas en la página de obra",
     "manageTagsLink": "Gestionar etiquetas",
+    "loadError": "No se pudieron cargar las etiquetas.",
     "actionError": "No se pudieron actualizar las etiquetas.",
     "namespaces": {
       "all": "Todas",

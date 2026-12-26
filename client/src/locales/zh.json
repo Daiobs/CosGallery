@@ -1903,6 +1903,7 @@
     "unpinTag": "取消置顶",
     "manageOnWorkPage": "前往作品页管理标签",
     "manageTagsLink": "管理标签",
+    "loadError": "作品标签加载失败。",
     "actionError": "更新作品标签失败。",
     "namespaces": {
       "all": "全部",

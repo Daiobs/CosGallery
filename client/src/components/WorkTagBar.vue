@@ -106,10 +106,17 @@
             class="work-tag-picker__input"
             data-test="work-tag-search-input"
             :placeholder="t('workTags.searchPlaceholder')"
-            @keydown.enter.prevent="handleEnter"
+            @keydown.enter="handleEnter"
           />
 
           <div class="work-tag-picker__list">
+            <p v-if="workTagsStore.error" class="work-tag-picker__empty" role="alert">
+              {{ t('workTags.loadError') }}
+              <button type="button" class="work-tag-bar__btn" data-test="work-tag-retry" @click.stop="retryDictionary">
+                {{ t('common.retry') }}
+              </button>
+            </p>
+            <p v-else-if="!dictionaryReady" class="work-tag-picker__empty" role="status">{{ t('common.loading') }}</p>
             <button
               v-if="canCreateInline"
               type="button"
@@ -154,7 +161,7 @@
             </div>
 
             <p
-              v-if="filteredCandidates.length === 0 && !canCreateInline"
+              v-if="dictionaryReady && filteredCandidates.length === 0 && !canCreateInline"
               class="work-tag-picker__empty"
             >
               {{ t('workTags.noMatches') }}
@@ -236,7 +243,9 @@ const pinnedItems = computed(() => workTagsStore.pinnedItems);
 const attachedIdSet = computed(() => new Set(props.tags.map((item) => item.id)));
 const trimmedSearch = computed(() => searchText.value.trim());
 
+const dictionaryReady = computed(() => workTagsStore.loaded && !workTagsStore.loading && !workTagsStore.error);
 const filteredCandidates = computed(() => {
+  if (!dictionaryReady.value) return [];
   const q = trimmedSearch.value.toLowerCase();
   const list = workTagsStore.items.filter((item) => {
     if (!q) {
@@ -249,12 +258,21 @@ const filteredCandidates = computed(() => {
       item.aliases.some((alias) => alias.isEnabled !== false && (alias.alias.toLowerCase().includes(q) || alias.normalizedAlias.includes(q)))
     );
   });
+  // Enter and the visible list must agree even when partial matches fill the first 30 rows.
+  if (q) {
+    const exact = list.find(item => item.namespace === selectedNamespace.value && isExactCandidateMatch(item, q))
+      ?? list.find(item => isExactCandidateMatch(item, q));
+    if (exact && exact !== list[0]) {
+      list.splice(list.indexOf(exact), 1);
+      list.unshift(exact);
+    }
+  }
   return list.slice(0, 30);
 });
 
 const canCreateInline = computed(() => {
   const q = trimmedSearch.value;
-  if (!q) return false;
+  if (!q || !dictionaryReady.value) return false;
   const qLc = q.toLowerCase();
   return !workTagsStore.items.some(
     (item) =>
@@ -271,6 +289,11 @@ async function togglePicker() {
     await nextTick();
     searchInputRef.value?.focus();
   }
+}
+
+function retryDictionary() {
+  searchInputRef.value?.focus();
+  void workTagsStore.ensureLoaded(true);
 }
 
 function togglePinnedBar() {
@@ -298,7 +321,7 @@ async function handleAttachExisting(candidate: WorkTagDefinitionSummary) {
 }
 
 async function handleCreateAndAttach() {
-  if (!props.workId || !trimmedSearch.value || busy.value) return;
+  if (!props.workId || !canCreateInline.value || busy.value) return;
   busy.value = true;
   actionError.value = null;
   try {
@@ -333,25 +356,21 @@ function isExactCandidateMatch(item: WorkTagDefinitionSummary, queryLc: string):
   );
 }
 
-async function handleEnter() {
+async function handleEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  if (event.repeat || !trimmedSearch.value || !dictionaryReady.value) return;
+
   const candidates = filteredCandidates.value;
-  if (candidates.length > 0) {
-    const attachable = candidates.filter((item) => !attachedIdSet.value.has(item.id));
-    if (attachable.length === 0) {
-      // Existing matches are already attached; require explicit "+ Create & attach" click to avoid cross-namespace duplicates.
-      return;
-    }
-    const queryLc = trimmedSearch.value.toLowerCase();
-    const exactSameNamespace = attachable.find(
-      (item) => item.namespace === selectedNamespace.value && isExactCandidateMatch(item, queryLc)
-    );
-    const exactAnyNamespace = attachable.find((item) => isExactCandidateMatch(item, queryLc));
-    await handleAttachExisting(exactSameNamespace ?? exactAnyNamespace ?? attachable[0]!);
+  const first = candidates[0];
+  if (!first) {
+    if (canCreateInline.value) await handleCreateAndAttach();
     return;
   }
-  if (canCreateInline.value) {
-    await handleCreateAndAttach();
-  }
+  // An attached exact match must not silently select an unrelated partial match.
+  const target = isExactCandidateMatch(first, trimmedSearch.value.toLowerCase())
+    ? first : candidates.find(item => !attachedIdSet.value.has(item.id));
+  if (target) await handleAttachExisting(target);
 }
 
 async function handleDetach(tag: { id: number }) {

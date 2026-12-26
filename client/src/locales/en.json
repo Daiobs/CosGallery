@@ -1903,6 +1903,7 @@
     "unpinTag": "Unpin from quick bar",
     "manageOnWorkPage": "Manage tags on work page",
     "manageTagsLink": "Manage tags",
+    "loadError": "Unable to load work tags.",
     "actionError": "Unable to update work tags.",
     "namespaces": {
       "all": "All",
