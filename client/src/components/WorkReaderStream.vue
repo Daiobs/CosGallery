@@ -343,12 +343,14 @@ function handleUserInteractionStart() {
   programmaticScrollUntil = 0;
 }
 
-function currentActiveRole(): ReadingProgressRole {
-  if (getActivePinia()) {
-    return resolveReadingProgressRole(useAuthStore());
-  }
-  return props.readingRole;
-}
+// A failed status read can leave the shell's provisional admin defaults in place.
+// Keep reading available, but never use a bookmark until its owner is confirmed.
+const auth = getActivePinia() ? useAuthStore() : null;
+const progressRole = computed(() => {
+  if (!auth) return props.readingRole;
+  if (!auth.ready || !auth.statusConfirmed || !auth.accessGranted) return null;
+  return props.readingRole === resolveReadingProgressRole(auth) ? props.readingRole : null;
+});
 
 function discardPendingProgressSave() {
   clearProgressTimer();
@@ -357,12 +359,13 @@ function discardPendingProgressSave() {
 }
 
 function recordPendingProgress(index: number, itemOverride?: PostMediaItem): boolean {
-  if (props.items.length <= 1) return false;
+  const role = progressRole.value;
+  if (!role || props.items.length <= 1) return false;
   if (resumeBanner.value !== null && index === 0) return false;
   const item = itemOverride ?? props.items[index];
   if (!item) return false;
   lastStableProgress = {
-    role: props.readingRole,
+    role,
     postId: props.postId,
     imageId: item.imageId,
     position: index + 1
@@ -377,7 +380,7 @@ function flushPendingProgressSave() {
   const pending = lastStableProgress;
   hasPendingProgressSave = false;
   // Never resurrect authenticated progress after explicit sign-out or role transition.
-  if (pending.role !== currentActiveRole()) {
+  if (pending.role !== progressRole.value) {
     lastStableProgress = null;
     return;
   }
@@ -824,8 +827,9 @@ function schedulePreload() {
 
 function hydrateResumeBanner() {
   resumeBanner.value = null;
-  if (props.items.length <= 1) return;
-  const saved = getWorkReadingProgress(props.readingRole, props.postId);
+  const role = progressRole.value;
+  if (!role || props.items.length <= 1) return;
+  const saved = getWorkReadingProgress(role, props.postId);
   if (!saved || saved.position <= 1) return;
   const targetIndex = resolveResumeTargetIndex(props.items, saved);
   if (targetIndex > 0) {
@@ -900,6 +904,8 @@ function returnFromJump() {
 }
 
 async function continueFromSaved() {
+  const role = progressRole.value;
+  if (!role) return;
   jumpOrigin.value = null;
   const banner = resumeBanner.value;
   resumeBanner.value = null;
@@ -909,12 +915,12 @@ async function continueFromSaved() {
   const expectedPostId = props.postId;
   // Wait for the resume banner to unmount before re-measuring containerTop so the jump lands cleanly.
   await nextTick();
-  if (unmounted || props.postId !== expectedPostId || isModalScrollLocked()) return;
+  if (unmounted || props.postId !== expectedPostId || role !== progressRole.value || isModalScrollLocked()) return;
   measureContainer();
   scrollToItemIndex(banner.targetIndex, 'auto', true);
   const targetItem = props.items[banner.targetIndex];
-  if (targetItem && props.readingRole === currentActiveRole()) {
-    saveWorkReadingProgress(props.readingRole, props.postId, {
+  if (targetItem && role === progressRole.value) {
+    saveWorkReadingProgress(role, props.postId, {
       imageId: targetItem.imageId,
       position: banner.targetIndex + 1
     });
@@ -922,14 +928,16 @@ async function continueFromSaved() {
 }
 
 async function restartFromTop() {
+  const role = progressRole.value;
+  if (!role) return;
   jumpOrigin.value = null;
   clearResizeAnchor();
   discardPendingProgressSave();
-  removeWorkReadingProgress(props.readingRole, props.postId);
+  removeWorkReadingProgress(role, props.postId);
   resumeBanner.value = null;
   const expectedPostId = props.postId;
   await nextTick();
-  if (unmounted || props.postId !== expectedPostId || isModalScrollLocked()) return;
+  if (unmounted || props.postId !== expectedPostId || role !== progressRole.value || isModalScrollLocked()) return;
   measureContainer();
   scrollToItemIndex(0, 'auto', true);
 }
@@ -1146,7 +1154,7 @@ watch(effectiveCanToggleOriginal, (available) => {
 });
 
 watch(
-  () => [props.postId, props.readingRole, props.items.length, props.items] as const,
+  () => [props.postId, progressRole.value, props.items.length, props.items] as const,
   ([nextPostId, nextRole, nextLength], previous) => {
     // Unpinning can change the visible ordinal without a scroll by the new reader.
     if (jumpOrigin.value?.targetIndex != null) programmaticScrollUntil = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;

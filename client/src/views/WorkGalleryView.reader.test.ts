@@ -5,11 +5,13 @@ import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  fetchAuthStatus,
   fetchCanonicalCreator,
   fetchCanonicalCreatorWork,
   fetchFolder,
   fetchGalleryVideoPlayback,
-  fetchImage
+  fetchImage,
+  logout
 } from '../api/gallery';
 import { useAppStore } from '../stores/app';
 import * as diagnostics from '../utils/media-load-diagnostics';
@@ -39,6 +41,8 @@ function mediaItem(position: number, overrides: Partial<PostMediaItem> = {}): Po
 }
 
 vi.mock('../api/gallery', () => ({
+  fetchAuthStatus: vi.fn(),
+  logout: vi.fn(),
   fetchFolder: vi.fn().mockResolvedValue({ canonicalCreatorId: null }),
   fetchImage: vi.fn(),
   fetchCanonicalCreator: vi.fn(),
@@ -79,8 +83,14 @@ if (!customElements.get('media-player')) {
 describe('WorkGalleryView continuous stream reader (PR-A)', () => {
   enableAutoUnmount(afterEach);
 
+  let pinia: ReturnType<typeof createPinia>;
   beforeEach(() => {
-    setActivePinia(createPinia());
+    pinia = createPinia();
+    setActivePinia(pinia);
+    const auth = useAuthStore();
+    auth.applyStatus(auth.$state);
+    vi.mocked(fetchAuthStatus).mockReset();
+    vi.mocked(logout).mockReset();
     window.localStorage.clear();
     document.body.style.position = '';
     useJustifiedAlbumGridPreference().setEnabled(false);
@@ -140,7 +150,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     const wrapper = mount(WorkGalleryView, {
       attachTo: document.body,
       props: { creatorId: '166', postId: String(detailOverride.id) },
-      global: { plugins: [router] }
+      global: { plugins: [pinia, router] }
     });
     await flushPromises();
     return { wrapper, router };
@@ -438,6 +448,108 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     expect(wrapper.find('[data-test="reader-dock-panel"]').exists()).toBe(false);
   });
 
+  it('keeps reading available without touching any bookmark after failed initial auth, then restores the confirmed role', async () => {
+    vi.useFakeTimers();
+    const auth = useAuthStore();
+    auth.$reset();
+    vi.mocked(fetchAuthStatus).mockRejectedValueOnce(new Error('status unavailable'));
+    await expect(auth.initialize()).rejects.toThrow('status unavailable');
+    auth.clearError();
+    const items = Array.from({ length: 14 }, (_, i) => mediaItem(i + 1));
+    const bookmark = { imageId: items[9]!.imageId, position: 10, updatedAt: 1000 };
+    saveWorkReadingProgress('admin', 123, bookmark);
+    const reads = vi.spyOn(Storage.prototype, 'getItem');
+    useWorkViewModePreference().setViewMode('reader');
+    const { wrapper } = await mountCanonical(workDetail(items));
+    expect.soft(wrapper.find('[data-test="reader-resume-banner"]').exists()).toBe(false);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j' }));
+    await vi.advanceTimersByTimeAsync(750);
+    window.dispatchEvent(new Event('pagehide'));
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('2 / 14');
+    expect.soft(reads.mock.calls.filter(([key]) => key.startsWith('foldergram-work-reading-progress:'))).toEqual([]);
+    expect.soft(getWorkReadingProgress('admin', 123)).toEqual(bookmark);
+    expect(getWorkReadingProgress('anonymous', 123)).toBeNull();
+    vi.mocked(fetchAuthStatus).mockResolvedValueOnce(auth.$state);
+    await auth.initialize(true);
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-resume-banner"]').text()).toContain('10 / 14');
+    await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('10 / 14');
+  });
+
+  it('discards pending progress on a failed auth refresh and preserves the public 401 and explicit sign-out rules', async () => {
+    vi.useFakeTimers();
+    const auth = useAuthStore();
+    const admin = { ...auth.$state, enabled: true, accessMode: 'public' as const };
+    auth.applyStatus(admin);
+    saveWorkReadingProgress('admin', 123, { imageId: 704, position: 4 });
+    saveWorkReadingProgress('anonymous', 123, { imageId: 703, position: 3 });
+    useWorkViewModePreference().setViewMode('reader');
+    const { wrapper } = await mountCanonical();
+    const banner = () => wrapper.get('[data-test="reader-resume-banner"]').text();
+    expect(banner()).toContain('4 / 5');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j' }));
+    await flushPromises();
+    vi.mocked(fetchAuthStatus).mockRejectedValueOnce(new Error('status unavailable'));
+    await expect(auth.initialize(true)).rejects.toThrow('status unavailable');
+    window.dispatchEvent(new Event('pagehide'));
+    await vi.advanceTimersByTimeAsync(750);
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(4);
+    vi.mocked(fetchAuthStatus).mockResolvedValueOnce(admin);
+    await auth.initialize(true);
+    await flushPromises();
+    expect(banner()).toContain('4 / 5');
+    auth.handleUnauthorized();
+    await flushPromises();
+    expect(banner()).toContain('3 / 5');
+    const guest = { ...auth.$state };
+    auth.applyStatus(admin);
+    await flushPromises();
+    expect(banner()).toContain('4 / 5');
+    vi.mocked(logout).mockResolvedValueOnce({ ok: true, auth: guest });
+    await auth.logout();
+    await flushPromises();
+    expect(getWorkReadingProgress('admin', 123)).toBeNull();
+    expect(banner()).toContain('3 / 5');
+  });
+
+  it.each(['continue', 'restart'])('rejects a stale %s action when status confirmation is lost', async action => {
+    const auth = useAuthStore();
+    const bookmark = { imageId: 704, position: 4, updatedAt: 1000 };
+    saveWorkReadingProgress('admin', 123, bookmark);
+    useWorkViewModePreference().setViewMode('reader');
+    const { wrapper } = await mountCanonical();
+    const button = wrapper.get(`[data-test="reader-resume-${action}"]`);
+    const pending = action === 'continue' ? button.trigger('click') : null;
+    auth.applyStatus(auth.$state, false);
+    await (pending ?? button.trigger('click'));
+    await flushPromises();
+    expect(getWorkReadingProgress('admin', 123)).toEqual(bookmark);
+    expect(window.scrollY).toBe(0);
+    expect(wrapper.find('[data-test="reader-resume-banner"]').exists()).toBe(false);
+  });
+
+  it.each(['standalone', 'mismatched role', 'blocked'])('honors the bookmark owner for a %s reader', mode => {
+    if (mode === 'standalone') setActivePinia(undefined);
+    if (mode === 'blocked') {
+      const auth = useAuthStore();
+      auth.applyStatus({ ...auth.$state, enabled: true, authenticated: false, accessMode: 'password', role: 'anonymous' });
+    }
+    saveWorkReadingProgress('viewer', 123, { imageId: 702, position: 2 });
+    saveWorkReadingProgress('anonymous', 123, { imageId: 702, position: 2 });
+    const wrapper = mount(WorkReaderStream, {
+      props: {
+        items: [mediaItem(1), mediaItem(2)], postId: 123, readingRole: mode === 'blocked' ? 'anonymous' : 'viewer',
+        volumeOnline: true, modalOpen: false, backgroundPath: '/'
+      },
+      global: { plugins: mode === 'standalone' ? [] : [pinia], stubs: { WorkReaderItem: true } }
+    });
+    const banner = wrapper.find('[data-test="reader-resume-banner"]');
+    if (mode === 'standalone') expect(banner.text()).toContain('2 / 2');
+    else expect(banner.exists()).toBe(false);
+  });
+
   it('locates sparse videos by visible ordinal without starting playback, reloading or moving the saved bookmark', async () => {
     vi.useFakeTimers();
     const items = Array.from({ length: 300 }, (_, i) => mediaItem((i + 1) * 2, {
@@ -644,7 +756,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     const wrapper = mount(WorkReaderStream, {
       attachTo: document.body,
       props: { items, postId: 123, readingRole: 'admin', volumeOnline: true, modalOpen: false, backgroundPath: '/' },
-      global: { plugins: [router] }
+      global: { plugins: [pinia, router] }
     });
     for (const change of [{ readingRole: 'anonymous' as const }, { postId: 124 }]) {
       await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
@@ -725,7 +837,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     const wrapper = mount(WorkGalleryView, {
       attachTo: document.body,
       props: { postId: '123', slug: 'creator' },
-      global: { plugins: [router] }
+      global: { plugins: [pinia, router] }
     });
     await flushPromises();
 
@@ -886,7 +998,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
       attachTo: document.body,
       props: { creatorId: '166', postId: '123' },
       global: {
-        plugins: [router],
+        plugins: [pinia, router],
         stubs: {
           WorkRemovalDialog: { template: '<div data-test="work-removal-dialog-stub" />' }
         }
