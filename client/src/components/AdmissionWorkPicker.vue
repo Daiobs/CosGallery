@@ -2,7 +2,7 @@
   <section class="work-picker" aria-label="选择已有作品">
     <form @submit.prevent="search(1)"><label>搜索已有作品<input v-model="query" placeholder="作品名、目录 NO 或原目录名" /></label><button :disabled="loading">查找作品</button><button type="button" @click="emit('close')">取消选择</button></form>
     <p v-if="error" role="alert">{{ error }}</p><p v-if="loading" role="status">正在读取当前博主的作品…</p>
-    <p class="hint">目录 NO 仅用于查找，选择会使用稳定作品身份；不会合并两个既有作品。</p>
+    <p class="hint">数量取自副本记录，容量可能含附件。目录 NO 仅用于查找，选择会使用稳定作品身份，不会合并两个既有作品。</p>
     <ul><li v-for="work in page?.items" :key="work.workId"><button type="button" class="work-option" @click="emit('select', work)"><img v-if="work.thumbnailUrl && !failedCovers.has(work.workId)" :src="work.thumbnailUrl" alt="" loading="lazy" decoding="async" @error="failedCovers.add(work.workId)" /><div v-else class="work-cover-fallback" aria-hidden="true">无封面</div><span><strong>{{ work.catalogNo ? `NO.${String(work.catalogNo).padStart(3, '0')} · ` : '' }}{{ work.title }}</strong><small>{{ work.images }} 图 · {{ work.videos }} 视频<template v-if="work.bytes"> · {{ mediaSize(work.bytes) }}</template> · {{ work.localState }}</small><small>{{ work.originalDirectories.join(' / ') }}</small><small>{{ work.primaryLocalWorkId ? '已有主副本，默认保留' : '当前无主副本' }}</small></span></button></li></ul>
     <p v-if="page && !page.items.length">没有匹配的已有作品。可以保留为独立新作品或暂缓，不强行对应。</p>
     <div v-if="page" class="actions"><button :disabled="loading || page.page <= 1" @click="search(page.page - 1)">上一页作品</button><span>共 {{ page.total }} 套</span><button :disabled="loading || page.page * page.pageSize >= page.total" @click="search(page.page + 1)">下一页作品</button></div>

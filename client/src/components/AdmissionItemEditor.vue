@@ -162,7 +162,7 @@
             <strong>等待区待入库：{{ item.sourceRelativePath }}</strong>{{ ' ' }}<small>{{ net.netImages }} 正片图 · {{ net.videos }} 视频 · {{ mediaSize(net.adImages>0&&net.netBytes>0?net.netBytes:net.bytes) }}（与下方已有库内作品封面并排对照）</small>
           </div>
         </div>
-        <p class="hint">标题、原目录名及文件数量只能辅助核对，未比较媒体内容；精确命中也不代表同一套。版本、副标题或内部编号不同需人工判断，外站 NO 不作为作品身份。</p>
+        <p class="hint">候选显示预览时的副本登记数，与图库可见数量可能不同。登记容量可能含附件。未比较媒体内容，标题或数量相同也不能证明是同一套。请核对版本、副标题和内部编号，外站 NO 不作为作品身份。</p>
         <p v-if="item.candidatesTruncated" class="warning">候选超过展示上限，请使用“查找已有作品”缩小范围，不自动确认。</p>
         <ul class="candidate-list"><li v-for="candidate in item.candidates" :key="candidate.workId" :data-work-candidate="candidate.workId" class="candidate-row">
           <img v-if="candidate.thumbnailUrl&&!failedCovers.has(candidate.workId)" class="candidate-cover" :src="candidate.thumbnailUrl" :alt="`${candidate.title} 封面`" loading="lazy" decoding="async" @error="failedCovers.add(candidate.workId)" />
@@ -206,7 +206,7 @@
         <div v-if="selectedWork" class="work-selection">
           <img v-if="selectedWork.thumbnailUrl&&!failedCovers.has(selectedWork.workId)" :src="selectedWork.thumbnailUrl" alt="所选作品封面" loading="lazy" decoding="async" @error="failedCovers.add(selectedWork.workId)" />
           <div v-else class="candidate-cover candidate-cover-fallback" aria-hidden="true">无封面</div>
-          <div><strong>对应：{{ selectedWork.title }}</strong><p>{{ selectedWork.images }} 图 · {{ selectedWork.videos }} 视频<template v-if="selectedWork.bytes"> · {{ mediaSize(selectedWork.bytes) }}</template> · {{ selectedWork.originalDirectories.join(' / ') }}</p></div>
+          <div><strong>对应：{{ selectedWork.title }}</strong><p>副本记录 {{ selectedWork.images }} 图 · {{ selectedWork.videos }} 视频<template v-if="selectedWork.bytes"> · {{ mediaSize(selectedWork.bytes) }}</template> · {{ selectedWork.originalDirectories.join(' / ') }}</p></div>
         </div>
         <p v-else-if="model.workId" class="hint">对应作品 #{{ model.workId }}（展示资料未缓存；原选择不变）</p>
         <label class="check"><input v-model="model.primary" type="checkbox" @change="markManual" />本目录作为主副本（不选则保留已有主副本）</label>

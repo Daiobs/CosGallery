@@ -117,7 +117,10 @@ describe('admission candidate review evidence',()=>{
 
     const candRow=wrapper.get('[data-work-candidate="19"]');
     expect(candRow.text()).toContain('NO.012');
-    expect(candRow.get('[data-test=candidate-count-compare]').text()).toBe('正片数量一致');
+    expect(candRow.get('[data-test=candidate-count-compare]').text()).toBe('与登记数量一致');
+    expect(wrapper.text()).toContain('登记容量可能含附件');
+    expect(wrapper.text()).toContain('与图库可见数量可能不同');
+    expect(wrapper.text()).toContain('未比较媒体内容');
     const coverImg=candRow.get('img.candidate-cover');
     expect(coverImg.attributes('src')).toBe('/thumbnails/sample-cover.webp?v=0123456789abcdef01234567');
     await coverImg.trigger('error');
