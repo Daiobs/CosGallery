@@ -430,6 +430,18 @@ function findMatchingFilenames(
   };
 }
 
+// Defer broad filename scans until more selective terms have narrowed the post set.
+// Only the candidate intersection changes order. Scoring and member hits use the original indices.
+function* candidateTerms(database: DatabaseSync, tokens: string[]) {
+  const broad = [];
+  for (const [index, token] of tokens.entries()) {
+    const term = { index, ...findMatchingFilenames(database, token) };
+    if (term.truncated) broad.push(term);
+    else yield term;
+  }
+  yield* broad;
+}
+
 interface TokenImageMatchResult {
   matchedPostIds: Set<number>;
   hasExifMatch: boolean;
@@ -439,6 +451,7 @@ interface TokenImageMatchResult {
 function findImageMatchedPostIdsForToken(
   database: DatabaseSync,
   token: string,
+  filenameMatch: ReturnType<typeof findMatchingFilenames>,
   options: {
     singleTokenQuery?: string;
     restrictToPostIds?: Set<number> | null;
@@ -448,8 +461,8 @@ function findImageMatchedPostIdsForToken(
 
   // The dictionary is already lowercased. Use the same literal search as scoring:
   // LIKE stops at embedded NULs that can survive EXIF import.
-  // Use CROSS JOIN from json_each -> image_search_exif -> post_items so SQLite
-  // never flips the join order into a full scan of posts/post_items x json_each.
+  // In a restricted search, check the compact EXIF index before fetching the image
+  // for visibility. The unrestricted search starts at the matching dictionary IDs.
   const matchingExifDictRows = database
     .prepare(
       `
@@ -474,8 +487,8 @@ function findImageMatchedPostIdsForToken(
           WHERE EXISTS (
             SELECT 1
             FROM post_items AS pi
+            CROSS JOIN image_search_exif AS e ON e.image_id = pi.image_id
             CROSS JOIN images AS i ON i.id = pi.image_id
-            CROSS JOIN image_search_exif AS e ON e.image_id = i.id
             WHERE pi.post_id = CAST(p.value AS INTEGER)
               AND i.is_deleted = 0 AND i.is_trashed = 0
               AND e.exif_dict_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
@@ -509,7 +522,7 @@ function findImageMatchedPostIdsForToken(
   }
 
   // 2. Bounded dictionary/FTS5 filename lookup with broad-token covering-index fallback.
-  const { filenames, truncated } = findMatchingFilenames(database, token);
+  const { filenames, truncated } = filenameMatch;
   const scope = options.restrictToPostIds;
   const limited = truncated && scope && scope.size <= SCOPED_IMAGE_POST_LIMIT;
   const single = options.singleTokenQuery;
@@ -671,24 +684,26 @@ function computeBestImageRankStreamingSql(
         }
       }
 
-      const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+      // Aggregate one indexed post range at a time. A global GROUP BY would sort
+      // every eligible member into a temporary B-tree, even for a few large sets.
+      const required = whereParts.length > 0 ? `AND ${whereParts.join(' AND ')}` : '';
       const sql = `
-        SELECT
-          pi.post_id AS postId,
-          MAX(${rankExprSql}) AS bestRank
+        SELECT CAST(p.value AS INTEGER) AS postId, (
+          SELECT MAX(${rankExprSql})
+          FROM post_items AS pi
+          CROSS JOIN images AS i ON i.id = pi.image_id AND i.is_deleted = 0 AND i.is_trashed = 0
+          ${exifJoinSql}
+          WHERE pi.post_id = CAST(p.value AS INTEGER) ${required}
+        ) AS bestRank
         FROM json_each(?) AS p
-        CROSS JOIN post_items AS pi ON pi.post_id = CAST(p.value AS INTEGER)
-        CROSS JOIN images AS i ON i.id = pi.image_id AND i.is_deleted = 0 AND i.is_trashed = 0
-        ${exifJoinSql}
-        ${whereSql}
-        GROUP BY pi.post_id
       `;
       const stmt = database.prepare(sql);
-      for (const row of stmt.iterate(...baseRankParams, JSON.stringify(bucketPostIds), ...whereParams) as Iterable<{
+      for (const row of stmt.iterate(...baseRankParams, ...whereParams, JSON.stringify(bucketPostIds)) as Iterable<{
         postId: number;
-        bestRank: number;
+        bestRank: number | null;
       }>) {
-        bestImageRankByPost.set(row.postId, row.bestRank);
+        // MAX over an empty set means no single visible member satisfied every required term.
+        if (row.bestRank !== null) bestImageRankByPost.set(row.postId, row.bestRank);
       }
     }
 
@@ -936,7 +951,8 @@ export function searchVisiblePostMatches(
   const isSingleExactTokenQuery =
     normalizedTokens.length === 1 && normalizedQuery === normalizedTokens[0] && !normalizedQuery.includes('\0');
 
-  for (let i = 0; i < normalizedTokens.length; i += 1) {
+  for (const term of candidateTerms(database, normalizedTokens)) {
+    const i = term.index;
     const token = normalizedTokens[i]!;
     const identityTerm = tokenIdentityTerms[i]!;
     const likePattern = toContainsLike(token);
@@ -1006,7 +1022,7 @@ export function searchVisiblePostMatches(
     }
 
     // 1d. Image filename + EXIF matches via dictionary & FTS5 (bounded for broad tokens).
-    const imageMatchResult = findImageMatchedPostIdsForToken(database, token, {
+    const imageMatchResult = findImageMatchedPostIdsForToken(database, token, term, {
       singleTokenQuery: isSingleExactTokenQuery ? normalizedQuery : undefined,
       restrictToPostIds: candidatePostIds
     });
