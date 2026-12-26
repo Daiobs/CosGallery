@@ -38,6 +38,9 @@
             </option>
           </select>
         </div>
+        <p v-if="needsReview" class="m-0 text-amber-700 dark:text-amber-300" role="status" data-test="cart-review-warning">
+          部分勾选项未能核对，请重新读取相关站点或打开对应博主核对后再加入批次。
+        </p>
         <p v-if="sourceBreakdown.length >= 2" class="m-0 text-muted" data-test="cart-peer-policy">
           同批跨站重合时，默认按提交顺序防重。实际加入数以回执为准。
         </p>
@@ -109,7 +112,7 @@
         <button
           type="button"
           class="btn-primary px-3 py-1.5 text-xs font-semibold"
-          :disabled="busy || cartItems.length === 0 || projection.exceedsLimit || exceedsEntryLimit || unsupportedSourcesInCart.length > 0 || unnumberedItemsInCart.length > 0"
+          :disabled="busy || needsReview || cartItems.length === 0 || projection.exceedsLimit || exceedsEntryLimit || unsupportedSourcesInCart.length > 0 || unnumberedItemsInCart.length > 0"
           data-test="cart-submit-btn"
           @click="$emit('submit')"
         >
@@ -152,6 +155,7 @@ defineEmits<{
   (e: 'switch-to-new-batch'): void;
 }>();
 
+const needsReview = computed(() => props.cartItems.some(item => item.needsReview));
 const selectedCreatorCount = computed(() => {
   const ids = new Set<number>();
   for (const item of props.cartItems) {

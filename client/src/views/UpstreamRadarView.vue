@@ -334,7 +334,7 @@
       :feed-error="pendingFeedError"
       :stale="pendingFeedStale"
       :loading="pendingFeedLoading || loading"
-      :busy="viewActionsBlocked || Boolean(pendingFeedError)"
+      :busy="viewActionsBlocked"
       :has-configured-domain="hasConfiguredDomain"
       :has-subscriptions="overview.length > 0"
       :cart-entry-ids="cartEntryIdSet"
@@ -979,14 +979,14 @@ function removeEntryIdsFromCart(entryIds: readonly number[]) {
   }
 }
 
-function pruneCartAgainstPendingFeed(
+function reconcileCartWithPendingFeed(
   feedResult: UpstreamPendingFeedResult | null,
   latestOverview: readonly UpstreamRadarOverviewItem[],
   requestFilterSrc: string | undefined
 ) {
-  if (!feedResult || cartSelection.value.size === 0) return;
+  if (cartSelection.value.size === 0) return;
   const eligibleIds = new Set<number>();
-  for (const group of feedResult.creators) {
+  for (const group of feedResult?.creators ?? []) {
     for (const entry of group.entries) {
       if (!entry.stagingStatus && !isEntryUnpackOccupied(entry) && !isEntryUnnumbered(entry)) {
         eligibleIds.add(entry.entryId);
@@ -1013,6 +1013,13 @@ function pruneCartAgainstPendingFeed(
     if (ovItem && !isOwnedItem(ovItem)) {
       continue;
     }
+    // Keep unverified selections across failures. Only the matching source
+    // or a successful read of the same subscription can revalidate them.
+    if (!feedResult) {
+      item.needsReview = true;
+      continue;
+    }
+    if (item.needsReview) delete item.needsReview;
     if (!eligibleIds.has(entryId)) {
       next.delete(entryId);
       changed = true;
@@ -1263,7 +1270,7 @@ async function loadStagingBatchesQuiet() {
 async function fetchPendingFeedOutcome(
   filterSrc: string | undefined,
   refresh: boolean
-): Promise<{ ok: true; data: UpstreamPendingFeedResult | null } | { ok: false; error: string }> {
+): Promise<{ ok: true; data: UpstreamPendingFeedResult } | { ok: false; error: string }> {
   try {
     const res = await fetchUpstreamPendingFeed({
       ...(filterSrc ? { source: filterSrc } : {}),
@@ -1273,12 +1280,11 @@ async function fetchPendingFeedOutcome(
     if (res && Array.isArray(res.creators)) {
       return { ok: true, data: res };
     }
-    if (refresh) return { ok: false, error: '本地待补列表格式无效，请重试加载。' };
-    return { ok: true, data: null };
+    return { ok: false, error: '本地待补列表格式无效，请重试加载。' };
   } catch (cause) {
     return {
       ok: false,
-      error: cause instanceof Error ? cause.message : '加载待补新更总览失败'
+      error: cause instanceof Error && cause.message ? cause.message : '加载待补新更总览失败'
     };
   }
 }
@@ -1299,8 +1305,8 @@ async function loadAll(refresh = false) {
   confirmingRemoveSubId.value = null;
   confirmingBatchRemoveRoster.value = false;
   confirmingIgnoreAllMissing.value = false;
+  const filterSrc = activeSourceFilterParam.value;
   try {
-    const filterSrc = activeSourceFilterParam.value;
     const targetFilterKey = filterSrc ?? 'all';
     const [feedOutcome, srcRes, ovRes] = await Promise.all([
       fetchPendingFeedOutcome(filterSrc, refresh),
@@ -1329,7 +1335,7 @@ async function loadAll(refresh = false) {
 
     if (feedOutcome.ok) {
       pendingFeed.value = feedOutcome.data;
-      loadedPendingFeedSource.value = feedOutcome.data ? targetFilterKey : null;
+      loadedPendingFeedSource.value = targetFilterKey;
       pendingFeedError.value = '';
     } else {
       pendingFeedError.value = feedOutcome.error;
@@ -1349,7 +1355,7 @@ async function loadAll(refresh = false) {
     }
 
     // Prune cart ONLY after latest ovRes.items arrives and strictly under THIS request's `filterSrc`
-    pruneCartAgainstPendingFeed(feedOutcome.ok ? feedOutcome.data : null, ovRes.items, filterSrc);
+    reconcileCartWithPendingFeed(feedOutcome.ok ? feedOutcome.data : null, ovRes.items, filterSrc);
 
     const candidates = filteredOverview.value.length > 0 ? filteredOverview.value : ovRes.items;
     if (candidates.length > 0) {
@@ -1372,6 +1378,7 @@ async function loadAll(refresh = false) {
   } catch (cause) {
     if (!current()) return;
     const msg = cause instanceof Error ? cause.message : '加载追更雷达数据失败';
+    reconcileCartWithPendingFeed(null, overview.value, filterSrc);
     sourceLoadFailed.value = true;
     sourceLoadError.value = msg;
     error.value = msg;
@@ -1476,6 +1483,8 @@ async function selectCreator(
             : item.creatorId === nextRec.creatorId && item.source === nextRec.source;
         if (belongsToCurrentSub && !validIds.has(entryId)) {
           staleIds.push(entryId);
+        } else if (belongsToCurrentSub && item.needsReview) {
+          delete item.needsReview;
         }
       }
       if (staleIds.length > 0) {
@@ -1871,7 +1880,7 @@ async function enqueueSelectedToStaging(
 
 async function enqueueCartToStaging(options: { allowPeerDuplicate?: boolean } = {}) {
   const items = cartItems.value;
-  if (items.length === 0) return;
+  if (viewActionsBlocked.value || !items.length || items.some(item => item.needsReview)) return;
   const uniqueSources = new Set(items.map((item) => item.source));
   // Pass `null` when mixed-source so enqueueSelectedToStaging NEVER injects reconciliation.value?.source!
   const singleSource = uniqueSources.size === 1 ? [...uniqueSources][0]! : null;

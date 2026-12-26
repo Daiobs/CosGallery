@@ -2442,7 +2442,7 @@ describe('UpstreamRadarView', () => {
   function mockOverLimitFeed() {
     localStorage.removeItem('cosgallery:radar-view-mode');
     const creators = Array.from({ length: 51 }, (_, i) => ({
-      subscriptionId: i + 1, creatorId: i + 1, creatorName: `Synth-${i + 1}`, source: 'ecytt', localWorkCount: 1,
+      subscriptionId: i + 2, creatorId: i + 2, creatorName: `Synth-${i + 2}`, source: 'ecytt', localWorkCount: 1,
       entries: [{ entryId: 1000 + i, sourceOrder: 1, cleanTitle: '样例新作', declaredImages: 10 }]
     }));
     apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({ creators, totalCreators: 51, totalEntries: 51 });
@@ -2455,6 +2455,7 @@ describe('UpstreamRadarView', () => {
       const find = (id: string) => wrapper.find(`[data-test="${id}"]`);
       expect(find('feed-select-first-batch').exists()).toBe(true);
       await find('feed-entry-check-1000').setValue(true);
+      await find('feed-entry-check-1001').setValue(true);
       apiMocks.fetchUpstreamPendingFeed.mockRejectedValueOnce(new Error('feed offline'));
       notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
       await flushPromises();
@@ -2462,11 +2463,45 @@ describe('UpstreamRadarView', () => {
       expect(find('feed-entry-check-1001').exists()).toBe(false);
       expect(find('feed-error-state').text()).toContain('feed offline');
       expect(find('cart-submit-btn').attributes('disabled')).toBeDefined();
+      await find('radar-view-mode-creators').trigger('click');
+      await flushPromises();
+      expect(find('cart-submit-btn').attributes('disabled')).toBeDefined();
+      expect(find('cart-clear-btn').attributes('disabled')).toBeUndefined();
+      expect(find('cart-review-warning').text()).toContain('重新读取');
+      await find('cart-submit-btn').trigger('click');
+      await find('radar-view-mode-feed').trigger('click');
       await find('feed-retry-btn').trigger('click');
       await flushPromises();
       expect((find('feed-entry-check-1000').element as HTMLInputElement).checked).toBe(true);
+      expect((find('feed-entry-check-1001').element as HTMLInputElement).checked).toBe(true);
       expect(find('cart-submit-btn').attributes('disabled')).toBeUndefined();
       expect(apiMocks.createOrAppendUpstreamStagingBatch).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it.each(['offline', 'malformed'])('does not approve failed cart entries on a successful read of a different source (%s)', async failure => {
+    mockOverLimitFeed();
+    const first = (await apiMocks.fetchUpstreamSources.getMockImplementation()!()).sources[0];
+    apiMocks.fetchUpstreamSources.mockResolvedValue({ sources: [first, { ...first, source: 'synth-beta' }] });
+    const { wrapper } = await mountRadar();
+    try {
+      const get = (id: string) => wrapper.get(`[data-test="${id}"]`);
+      await get('feed-entry-check-1001').setValue(true);
+      if (failure === 'offline') apiMocks.fetchUpstreamPendingFeed.mockRejectedValueOnce(new Error('offline'));
+      else apiMocks.fetchUpstreamPendingFeed.mockResolvedValueOnce({});
+      notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
+      await flushPromises();
+      expect(get('feed-error-state').text()).toContain(failure === 'offline' ? 'offline' : '格式无效');
+      apiMocks.fetchUpstreamPendingFeed.mockResolvedValueOnce({ creators: [], totalEntries: 0 });
+      await get('radar-source-filter-synth-beta').trigger('click');
+      await flushPromises();
+      expect(get('cart-submit-btn').attributes('disabled')).toBeDefined();
+      await get('radar-source-filter-all').trigger('click');
+      await flushPromises();
+      expect(get('cart-submit-btn').attributes('disabled')).toBeUndefined();
+      expect((get('feed-entry-check-1001').element as HTMLInputElement).checked).toBe(true);
     } finally {
       wrapper.unmount();
     }

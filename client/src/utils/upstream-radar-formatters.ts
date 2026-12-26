@@ -241,6 +241,7 @@ export function formatManualEntryOption(entry: ReconciledUpstreamEntry): string 
 }
 
 export interface RadarCartItem {
+  needsReview?: boolean;
   entryId: number;
   creatorId: number;
   creatorName: string;
