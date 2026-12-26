@@ -697,7 +697,7 @@ const confirmingIgnoreAllMissing = ref(false);
 const cartSelection = ref<Map<number, RadarCartItem>>(new Map());
 const lastPeerSkipEntries = ref<SkippedPeerInFlightEntry[]>([]);
 const pendingPeerDuplicateRetry = ref<
-  | { kind: 'entries'; entryIds: number[]; explicitSource: string | null | undefined; batchId?: string }
+  | { kind: 'entries'; entryIds: number[]; explicitSource: string | null | undefined; batchId?: string; excludeUpstreamPlaceholders?: boolean }
   | { kind: 'whole_creator'; creatorId: number; source: string; subscriptionId: number; creatorName: string; batchId?: string }
   | null
 >(null);
@@ -1857,7 +1857,7 @@ function beginEnqueue() {
 async function enqueueSelectedToStaging(
   entryIds: number[],
   explicitSource?: string | null,
-  options: { allowPeerDuplicate?: boolean; batchId?: string } = {}
+  options: { allowPeerDuplicate?: boolean; batchId?: string; excludeUpstreamPlaceholders?: boolean } = {}
 ) {
   if (enqueuing.value || entryIds.length === 0 || sourceMismatch.value || (explicitSource === undefined && detailStale.value)) return;
   // Critical mixed-source cart fix: explicitSource === null means multi-source cart -> OMIT `source`!
@@ -1871,6 +1871,7 @@ async function enqueueSelectedToStaging(
       ...(effectiveBatchId ? { batchId: effectiveBatchId } : {}),
       entryIds,
       ...(resolvedSource ? { source: resolvedSource } : {}),
+      ...(options.excludeUpstreamPlaceholders ? { excludeUpstreamPlaceholders: true } : {}),
       ...(options.allowPeerDuplicate ? { allowPeerDuplicate: true } : {})
     });
     // Keep entries skipped due to same-filename collision OR cross-site peer-in-flight selected in cart.
@@ -1902,7 +1903,7 @@ async function enqueueSelectedToStaging(
         ? `，跨站防重跳过 ${res.skippedPeerInFlightCount} 条`
         : '') +
       (res.skippedIneligibleCount && res.skippedIneligibleCount > 0
-        ? `，跳过已忽略/已核销 ${res.skippedIneligibleCount} 条`
+        ? `，跳过${options.excludeUpstreamPlaceholders ? '上游暂缺占位或' : ''}已忽略/已核销 ${res.skippedIneligibleCount} 条`
         : '') +
       (res.skippedUnnumberedCount && res.skippedUnnumberedCount > 0
         ? `，跳过无编号条目 ${res.skippedUnnumberedCount} 条（请手动解包）`
@@ -2020,6 +2021,7 @@ async function enqueueWholeCreatorToStaging(
             kind: 'entries' as const,
             entryIds: skippedPeers.map((item) => item.entryId),
             explicitSource: targetSource,
+            excludeUpstreamPlaceholders: true,
             batchId: res.batch.id
           }
         : null;
@@ -2071,6 +2073,7 @@ async function retryPendingPeerDuplicateOverride() {
   if (retry.kind === 'entries') {
     await enqueueSelectedToStaging(retry.entryIds, retry.explicitSource, {
       allowPeerDuplicate: true,
+      excludeUpstreamPlaceholders: retry.excludeUpstreamPlaceholders,
       batchId: retry.batchId
     });
   } else {

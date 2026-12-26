@@ -18,6 +18,7 @@ import { getUpstreamAdapter } from './upstream-adapters.js';
 import { buildMirrorPostUrl } from './upstream-network.js';
 import {
   invalidateUpstreamRadarCache,
+  isUpstreamMissingPlaceholder,
   UpstreamRadarService,
   type UpstreamPeerEntryMatch
 } from './upstream-radar-service.js';
@@ -31,6 +32,7 @@ import {
   refreshUpstreamStagingBatchStatusInTx,
   type OccupiedUnpackJobStatus
 } from './upstream-staging-occupancy.js';
+import { stripRuntimeTitleNoise } from './upstream-title-normalizer.js';
 
 export { hasSaveIntentMetadata, hasUnresolvedSaveIntent, refreshUpstreamStagingBatchStatusInTx };
 
@@ -490,7 +492,8 @@ export const createBatchSchema = z
     cloudRootPath: z.string().trim().min(1).max(400).optional(),
     topologyMode: z.enum(['batch_flat_source', 'batch_nested_source', 'flat_per_source']).optional(),
     maxCreators: z.number().int().min(1).max(500).optional(),
-    allowPeerDuplicate: z.boolean().optional()
+    allowPeerDuplicate: z.boolean().optional(),
+    excludeUpstreamPlaceholders: z.boolean().optional()
   })
   .strict()
   .refine((v) => (Array.isArray(v.entryIds) && v.entryIds.length > 0) || (Array.isArray(v.subscriptionIds) && v.subscriptionIds.length > 0), {
@@ -2096,6 +2099,11 @@ export class UpstreamStagingService {
         source_order: number | null;
         entry_key: string;
         clean_title: string;
+        raw_title: string;
+        media_summary: string | null;
+        declared_images: number | null;
+        declared_videos: number | null;
+        declared_bytes: number | null;
         metadata_json: string | null;
       };
 
@@ -2105,7 +2113,8 @@ export class UpstreamStagingService {
         const rows = this.db
           .prepare(
             `SELECT e.id AS entry_id, e.subscription_id, s.creator_id, c.canonical_name AS creator_name,
-                    s.source, s.source_collection_id, e.source_order, e.entry_key, e.clean_title, e.metadata_json
+                    s.source, s.source_collection_id, e.source_order, e.entry_key, e.clean_title, e.metadata_json,
+                    e.raw_title, e.media_summary, e.declared_images, e.declared_videos, e.declared_bytes
              FROM upstream_catalog_entries e
              JOIN upstream_subscriptions s ON s.id = e.subscription_id
              JOIN archive_catalog_creators c ON c.id = s.creator_id
@@ -2142,6 +2151,7 @@ export class UpstreamStagingService {
       const nonIgnoredCandidates: CandidateEntry[] = [];
       let txSkippedIneligibleCount = skippedIneligibleCount;
       let txSkippedUnnumberedCount = skippedUnnumberedCount;
+      let skippedPlaceholder = false;
       for (const row of candidateEntries) {
         let hasIgnoredAt = false;
         if (row.metadata_json) {
@@ -2156,6 +2166,24 @@ export class UpstreamStagingService {
           txSkippedIneligibleCount += 1;
           continue;
         }
+        // Only a manual entry selection opts into placeholders. Retrying a partially
+        // successful subscription uses IDs but retains the automatic selection rules.
+        // Recheck the snapshot under the write lock, including radar's title-suffix evidence.
+        if (!input.entryIds?.length || input.excludeUpstreamPlaceholders) {
+          const fallback = stripRuntimeTitleNoise(row.clean_title).fallbackMedia;
+          if (isUpstreamMissingPlaceholder({
+            cleanTitle: row.clean_title,
+            rawTitle: row.raw_title,
+            mediaSummary: row.media_summary ?? fallback?.mediaSummary,
+            declaredImages: row.declared_images ?? fallback?.declaredImages,
+            declaredVideos: row.declared_videos ?? fallback?.declaredVideos,
+            declaredBytes: row.declared_bytes ?? fallback?.declaredBytes
+          })) {
+            skippedPlaceholder = true;
+            txSkippedIneligibleCount += 1;
+            continue;
+          }
+        }
         const orderVal = row.source_order == null ? null : Number(row.source_order);
         if (!hasValidStageableSourceOrder(orderVal)) {
           txSkippedUnnumberedCount += 1;
@@ -2164,6 +2192,9 @@ export class UpstreamStagingService {
         nonIgnoredCandidates.push(row);
       }
       if (nonIgnoredCandidates.length === 0) {
+        if (skippedPlaceholder) {
+          throw new UpstreamStagingError('上游暂缺占位未加入。如需加入，请刷新详情并核对后手动勾选。', 'NO_ELIGIBLE_ENTRIES', 400);
+        }
         if (txSkippedUnnumberedCount > 0 && txSkippedIneligibleCount === 0) {
           throw new UpstreamStagingError(
             '所选无编号条目暂不支持自动转存匹配，没有可加入暂存批次的带编号净缺失条目；请下载后通过安全解包台手动绑定解包。',

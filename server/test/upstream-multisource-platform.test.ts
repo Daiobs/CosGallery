@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { schemaSql } from '../src/db/schema.js';
 import type { ArchiveCatalogService } from '../src/services/archive-catalog-service.js';
@@ -827,6 +827,59 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
     });
     expect(overrideBatch.createdCount).toBe(1);
     expect(overrideBatch.skippedPeerInFlightCount).toBe(0);
+  });
+
+  it.each(['placeholder', 'late change', 'whole retry', 'mixed', 'unchanged', 'media suffix', 'zero counts'])('preserves automatic scope for a partial subscription retry with %s', async state => {
+    const db = databaseManager.connection;
+    seedSource('ecytt', 'upstream-wp.example');
+    seedSource('costuan', 'upstream-peer.example');
+    const { creatorId } = seedOwnedCreator('SynthRetry', 'retry-1');
+    const peers = [{ order: 2, cleanTitle: '樱花夜景' }];
+    if (state === 'mixed') peers.push({ order: 4, cleanTitle: '晴空花园' });
+    const peer = seedSubscriptionAndEntries('costuan', creatorId, 7201, peers);
+    const sub = seedSubscriptionAndEntries('ecytt', creatorId, 7202, [...peers, { order: 3, cleanTitle: '独享晚霞' }]);
+    const post = (body: object) =>
+      requestTestApp(app, 'POST', '/api/admin/upstream-radar/staging/batches', { 'x-foldergram-intent': '1' }, body);
+    expect((await post({ entryIds: peer.entryIds })).status).toBe(201);
+    const initial = await post({ source: 'ecytt', subscriptionIds: [sub.subscriptionId] });
+    expect(initial).toMatchObject({ status: 201, body: { createdCount: 1, skippedPeerInFlightCount: peers.length } });
+    const batchId = initial.body.batch.id;
+    const queued = () => db.prepare('SELECT source_order FROM upstream_staging_tasks WHERE batch_id = ? ORDER BY source_order').all(batchId);
+    expect(queued()).toEqual([{ source_order: 3 }]);
+    const updateTitle = () => db.prepare(
+      `UPDATE upstream_catalog_entries SET raw_title = 'NO.002 上游暂缺', clean_title = ?,
+       media_summary = NULL, declared_images = ?, declared_bytes = NULL, declared_videos = NULL WHERE id = ?`
+    ).run(state === 'media suffix' || state === 'zero counts' ? '上游暂缺 [30P 120MB]' : '上游暂缺',
+      state === 'zero counts' ? 0 : null, sub.entryIds[0]!);
+    if (state === 'late change' || state === 'whole retry') {
+      const radar = new UpstreamRadarService(db);
+      const reconcile = radar.getSubscriptionsReconciliationBatch.bind(radar);
+      const spy = vi.spyOn(UpstreamRadarService.prototype, 'getSubscriptionsReconciliationBatch').mockImplementationOnce((...args) => {
+        const result = reconcile(...args);
+        updateTitle();
+        return result;
+      });
+      onTestFinished(() => spy.mockRestore());
+    } else if (state !== 'unchanged') updateTitle();
+    if (state === 'zero counts') {
+      const rec = new UpstreamRadarService(db).getSubscriptionsReconciliationBatch([sub.subscriptionId], { includePeerMatches: true });
+      // The media suffix is real declaration evidence even with a zero image count.
+      expect(rec.get(sub.subscriptionId)?.buckets.netMissing.find(e => e.entryId === sub.entryIds[0])?.isUpstreamPlaceholder).toBe(false);
+    }
+    const entryIds = initial.body.skippedPeerInFlightEntries.map((item: { entryId: number }) => item.entryId);
+    const scope = state === 'whole retry'
+      ? { subscriptionIds: [sub.subscriptionId] }
+      : { entryIds, excludeUpstreamPlaceholders: true };
+    const retry = await post({ batchId, source: 'ecytt', allowPeerDuplicate: true, ...scope });
+    if (state === 'mixed' || state === 'unchanged' || state === 'media suffix' || state === 'zero counts') {
+      expect(retry).toMatchObject({ status: 201, body: { createdCount: 1, skippedIneligibleCount: state === 'mixed' ? 1 : 0 } });
+      expect(queued()).toEqual(state === 'mixed' ? [{ source_order: 3 }, { source_order: 4 }] : [{ source_order: 2 }, { source_order: 3 }]);
+    } else {
+      expect(queued()).toEqual([{ source_order: 3 }]);
+      expect(retry).toMatchObject({ status: 400, body: { code: 'NO_ELIGIBLE_ENTRIES', message: expect.stringContaining('上游暂缺占位') } });
+      expect((await post({ batchId, source: 'ecytt', entryIds })).status).toBe(201);
+      expect(queued()).toEqual([{ source_order: 2 }, { source_order: 3 }]);
+    }
   });
 
   it('protects unmodified Bridge v0.2.0 with default ecytt-only claim while enabling multi-source claim and adapter buildCollectionUrl', async () => {
