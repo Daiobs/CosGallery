@@ -985,6 +985,8 @@ const creatorActionsMenuRef = ref<HTMLElement | null>(null);
 const netMissingMoreMenuRef = ref<HTMLElement | null>(null);
 
 const confirmSelectedIds = reactive<Record<number, boolean>>({});
+// The panel can mount before its first successful detail read.
+let pendingExclusions = props.initialConfirmExclusions;
 // Guardrail: ALWAYS empty / unchecked by default for manual review candidates
 const manualSelectedIds = reactive<Record<number, boolean>>({});
 const stagingSelectedIds = reactive<Record<number, boolean>>({});
@@ -1240,17 +1242,17 @@ watch(
     showNetMissingMoreMenu.value = false;
     openEntryMenuId.value = null;
     // A background reread must not reselect a row the user excluded on another page.
-    const saved = previous === undefined ? props.initialConfirmExclusions : undefined;
-    const prior = previous ?? saved;
+    const prior = previous ?? pendingExclusions;
     if (!rec || !prior || rec.creatorId !== prior.creatorId ||
         rec.source !== prior.source || rec.subscriptionId !== prior.subscriptionId) {
       for (const k of Object.keys(confirmSelectedIds)) delete confirmSelectedIds[Number(k)];
-    } else if (saved) {
-      for (const id of saved.entryIds) confirmSelectedIds[id] = false;
+    } else if (pendingExclusions) {
+      for (const id of pendingExclusions.entryIds) confirmSelectedIds[id] = false;
     }
     for (const k of Object.keys(manualSelectedIds)) delete manualSelectedIds[Number(k)];
     for (const k of Object.keys(stagingSelectedIds)) delete stagingSelectedIds[Number(k)];
     if (!rec) return;
+    pendingExclusions = undefined;
     for (const item of rec.buckets.likelyOwnedUnaccepted) {
       if (item.canOneClickConfirm && item.recommendedLocalWorkId !== null) {
         confirmSelectedIds[item.entryId] ??= true;
@@ -1340,12 +1342,12 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  // A failed site read removes the panel. Carry over only explicit opt-outs, never approvals.
+  // A failed site read or view change removes the panel. Never carry over approvals.
   const rec = props.reconciliation;
   const entryIds = Object.keys(confirmSelectedIds).map(Number).filter(id => confirmSelectedIds[id] === false);
   emit('remember-confirm-exclusions', rec && entryIds.length
     ? { creatorId: rec.creatorId, source: rec.source, subscriptionId: rec.subscriptionId, entryIds }
-    : undefined);
+    : pendingExclusions);
   if (typeof document !== 'undefined') {
     document.removeEventListener('click', handleDocumentClick);
     document.removeEventListener('keydown', handleDocumentKeydown);

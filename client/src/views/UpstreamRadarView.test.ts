@@ -2279,6 +2279,28 @@ describe('UpstreamRadarView', () => {
     }
   });
 
+  it('waits for the first detail after a feed refresh before restoring confirmation opt-outs', async () => {
+    const { wrapper } = await mountRadar();
+    try {
+      const checkbox = '[data-test="confirm-select-1"]';
+      await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
+      await wrapper.get(checkbox).setValue(false);
+      await wrapper.get('[data-test="radar-view-mode-feed"]').trigger('click');
+      await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+      await wrapper.get('[data-test="feed-refresh-btn"]').trigger('click');
+      await flushPromises();
+      await wrapper.get('[data-test="radar-view-mode-creators"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.fetchCreatorReconciliation).toHaveBeenCalledTimes(2);
+      await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
+      expect(wrapper.get<HTMLInputElement>(checkbox).element.checked).toBe(false);
+      expect(wrapper.get('[data-test="confirm-all-legacy-btn"]').attributes('disabled')).toBeDefined();
+      expect(apiMocks.confirmLegacyLocalCoverage).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it('resets manual approvals on every reread and scopes exclusions to one creator, site and subscription', async () => {
     const rec = await apiMocks.fetchCreatorReconciliation.getMockImplementation()!(11, 'ecytt');
     const item = rec.buckets.likelyOwnedUnaccepted[0];
