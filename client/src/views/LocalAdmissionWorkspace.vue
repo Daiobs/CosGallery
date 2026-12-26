@@ -15,6 +15,7 @@
 
     <section v-if="!collection||editingScope" class="panel" aria-label="选择博主与目录">
       <div class="heading"><h2>{{ editingScope?'调整本批导入范围':'选择这次要入库的图集' }}</h2><button :disabled="busy||loading||loadingFolderCount>0" @click="refreshScope">重新读取等待区</button></div>
+      <p v-if="workspaceOutdated&&workspace&&!loading&&!busy&&!editingScope&&!workspaceReadError" class="hint" role="status" data-test="workspace-outdated">入库状态有更新。请先核对当前路径和选择，再点“重新读取等待区”。</p>
       <p v-if="editingScope" class="hint">保留原博主和目录选择。整理后新增的目录需手动勾选；下一步生成新预览，原草稿仍在历史记录中。</p>
       <div
         v-if="!editingScope && unpackedReady?.onOtherVolume && unpackedReady.pendingJobCount > 0"
@@ -100,7 +101,7 @@
             <span v-if="workspace&&!loading&&!workspaceReadError" class="hint"> · 已读取 {{ workspace.items.length }} 个博主目录</span>
             <span class="waiting-settings-toggle-hint">修改路径与规则</span>
           </summary>
-          <form @submit.prevent="saveSettings"><label>已解压等待区<input v-model="waitingRoot" :disabled="busy||!!waitingRootSaveDisabledReason" required data-test="admission-waiting-root-input" /></label><button :disabled="busy||!!waitingRootSaveDisabledReason" data-test="admission-save-waiting-root">保存等待区</button></form>
+          <form @submit.prevent="saveSettings"><label>已解压等待区<input v-model="waitingRoot" :disabled="busy||loading||!!waitingRootSaveDisabledReason" required data-test="admission-waiting-root-input" /></label><button :disabled="busy||loading||!!waitingRootSaveDisabledReason" data-test="admission-save-waiting-root">保存等待区</button></form>
           <p v-if="waitingRootSaveDisabledReason" class="warning" role="status" data-test="admission-waiting-save-disabled">{{ waitingRootSaveDisabledReason }}</p>
           <dl v-if="workspace?.galleryRoot"><dt>正式图库</dt><dd>{{ workspace.galleryRoot }}</dd></dl>
           <p class="hint">本页只接纳已解压的分套目录；未解压压缩包请先在「转存与解包」安全解包。保留原目录名与内部结构，复杂合集先整理边界，不自动拆分或合并。</p>
@@ -403,7 +404,8 @@ const showDuplicateBatchConfirm=ref(false);
 const pendingFromUnpackSwitch=ref(false);
 const waitingRootManualOpen=ref(false);
 const workspaceUnpackedStale=ref(false);
-let seenPipelineDirtyVersion=getAdmissionPipelineDirtyVersion('local');
+const seenPipelineDirtyVersion=ref<number|undefined>(getAdmissionPipelineDirtyVersion('local'));
+const workspaceOutdated=computed(()=>seenPipelineDirtyVersion.value!==getAdmissionPipelineDirtyVersion('local'));
 const anyModalOpen=computed(()=>showHistory.value||Boolean(reviewPanel.value)||showConfirm.value||showResume.value||duplicateBatchConfirmVisible.value||pendingFromUnpackSwitch.value);
 // Native <details> also fires toggle on programmatic opens. Loading and
 // configuration errors should not become a user's permanent preference.
@@ -413,7 +415,7 @@ function onWaitingRootDetailsToggle(event:Event){
   const open=(event.target as HTMLDetailsElement).open;
   if(!open||!waitingRootNeedsSetup.value)waitingRootManualOpen.value=open;
 }
-const unpackedReady=computed(()=>workspaceReadError.value?null:workspace.value?.unpackedReadySummary??null);
+const unpackedReady=computed(()=>workspaceReadError.value||workspaceOutdated.value?null:workspace.value?.unpackedReadySummary??null);
 const unpackedBlockedGroups=computed(()=>(unpackedReady.value?.groups??[]).filter(group=>group.crossVolumeBlocked&&group.directories.length>0));
 const unpackedReadyPlan=computed(()=>{
   const summary=unpackedReady.value;
@@ -441,7 +443,7 @@ const unpackedReadyPlan=computed(()=>{
   return {scopes,dirCount,skippedCrossVolume,skippedDuplicateCreator,truncatedCreators,truncatedDirs};
 });
 const step3UnpackedReadyCount=computed(()=>{
-  const summary=!workspaceUnpackedStale.value?workspace.value?.unpackedReadySummary:null;
+  const summary=workspaceUnpackedStale.value?null:unpackedReady.value;
   if(summary&&!summary.onOtherVolume){
     return summary.dirCount;
   }
@@ -755,7 +757,7 @@ function recyclesAds(batchId:string){return pending.value?pending.value.batches.
 function acceptsExistingVersion(batchId:string){return pending.value?.batches.find(entry=>entry.batchId===batchId)?.acceptExistingVersion??true;}
 function setPending(value:AdmissionCollectionExecuteInput|null){pending.value=value;if(!collection.value)return;try{if(value)localStorage.setItem(storageKey(collection.value.id),JSON.stringify(value));else localStorage.removeItem(storageKey(collection.value.id));}catch{notice.value='浏览器无法保存重试凭据，请保留此页直至确认回执；服务端批次仍会保存。';}}
 function restorePending(){if(!collection.value)return;try{const value:unknown=JSON.parse(localStorage.getItem(storageKey(collection.value.id))||'null');if(!value||typeof value!=='object'||!('requestKey'in value)||typeof value.requestKey!=='string'||!('confirmed'in value)||value.confirmed!==true||!('batches'in value)||!Array.isArray(value.batches))return;for(const entry of value.batches){if(!entry||typeof entry!=='object'||typeof entry.batchId!=='string'||!contexts[entry.batchId]||typeof entry.acceptExistingVersion!=='boolean'||!Array.isArray(entry.actions))return;for(const action of entry.actions)if(!action||typeof action!=='object'||typeof action.key!=='string'||!contexts[entry.batchId].actions[action.key]||!['new','existing','same-as','skip','defer'].includes(action.action))return;}const restored=value as AdmissionCollectionExecuteInput;pending.value=restored;for(const entry of restored.batches)for(const action of entry.actions){const context=contexts[entry.batchId];context.actions[action.key]=action;const old=context.works[action.key];delete context.works[action.key];if(action.action==='existing'){const match=old?.workId===action.workId?old:context.items.find(item=>item.key===action.key)?.candidates.find(work=>work.workId===action.workId);if(match)context.works[action.key]=match;}}}catch{/* Local retry data does not authorize server writes. */}}
-async function loadWorkspace(volumeId?:number){const current=generation,request=++workspaceRequest;seenPipelineDirtyVersion=getAdmissionPipelineDirtyVersion('local');loading.value=true;error.value='';workspaceReadError.value='';creatorFilter.value='all';try{const result=volumeId!==undefined?await api.fetchAdmissionWorkspace(volumeId):await api.fetchAdmissionWorkspace();if(current!==generation||request!==workspaceRequest||disposed)return;workspace.value=result;workspaceUnpackedStale.value=false;waitingRoot.value=result.waitingRoot;if(result.volumes&&result.volumes.length>0){selectedVolumeId.value=result.activeVolumeId??result.volumes.find(v=>v.isDefaultIngestTarget)?.id??result.volumes[0]!.id;}else{selectedVolumeId.value=null;}for(const key of Object.keys(choices))delete choices[key];for(const folder of result.items){const match=folder.matches.length===1?folder.matches[0]:null;choices[folder.name]={selected:false,creator:match?{id:match.creatorId,name:match.creatorName,aliases:[],...(match.owningVolumeId!=null?{owningVolumeId:match.owningVolumeId,owningVolumeName:match.owningVolumeName??null,owningVolumeCanDirectWebIngest:match.owningVolumeCanDirectWebIngest??null,owningVolumeDisabledReason:match.owningVolumeDisabledReason??null}:{})}:null,available:[],directories:[],sourceEvidenceId:null,loading:false,error:'',request:0,dirSearch:'',dirStatusFilter:'all',scopeExpanded:false};}}catch(cause){if(current===generation&&request===workspaceRequest&&!disposed){workspaceReadError.value=cause instanceof Error?cause.message:'等待区读取失败';error.value=workspaceReadError.value;}}finally{if(current===generation&&request===workspaceRequest)loading.value=false;}}
+async function loadWorkspace(volumeId?:number){const current=generation,request=++workspaceRequest;seenPipelineDirtyVersion.value=getAdmissionPipelineDirtyVersion('local');loading.value=true;error.value='';workspaceReadError.value='';creatorFilter.value='all';try{const result=volumeId!==undefined?await api.fetchAdmissionWorkspace(volumeId):await api.fetchAdmissionWorkspace();if(current!==generation||request!==workspaceRequest||disposed)return;workspace.value=result;workspaceUnpackedStale.value=false;waitingRoot.value=result.waitingRoot;if(result.volumes&&result.volumes.length>0){selectedVolumeId.value=result.activeVolumeId??result.volumes.find(v=>v.isDefaultIngestTarget)?.id??result.volumes[0]!.id;}else{selectedVolumeId.value=null;}for(const key of Object.keys(choices))delete choices[key];for(const folder of result.items){const match=folder.matches.length===1?folder.matches[0]:null;choices[folder.name]={selected:false,creator:match?{id:match.creatorId,name:match.creatorName,aliases:[],...(match.owningVolumeId!=null?{owningVolumeId:match.owningVolumeId,owningVolumeName:match.owningVolumeName??null,owningVolumeCanDirectWebIngest:match.owningVolumeCanDirectWebIngest??null,owningVolumeDisabledReason:match.owningVolumeDisabledReason??null}:{})}:null,available:[],directories:[],sourceEvidenceId:null,loading:false,error:'',request:0,dirSearch:'',dirStatusFilter:'all',scopeExpanded:false};}}catch(cause){if(current===generation&&request===workspaceRequest&&!disposed){workspaceReadError.value=cause instanceof Error?cause.message:'等待区读取失败';error.value=workspaceReadError.value;}}finally{if(current===generation&&request===workspaceRequest)loading.value=false;}}
 async function onTargetVolumeChange(){if(busy.value||selectedVolumeId.value==null)return;const nextVolId=selectedVolumeId.value;if(workspace.value){workspace.value={...workspace.value,activeVolumeId:nextVolId,unpackedReadySummary:undefined,items:[],waitingRoot:''};}for(const key of Object.keys(choices))delete choices[key];waitingRoot.value='';workspaceReadError.value='';error.value='';await loadWorkspace(nextVolId);}
 async function switchToPrimaryForUnpacked(){if(busy.value||loading.value||!unpackedReady.value)return;selectedVolumeId.value=unpackedReady.value.targetVolumeId;await onTargetVolumeChange();}
 async function dismissStaleUnpackedReadyJobs(){
@@ -1246,18 +1248,32 @@ function refreshDraftIfAdRulesMutated(){
 function visible(){if(document.hidden)stopPoll();else{schedulePoll();refreshDraftIfAdRulesMutated();}}
 const unsubscribeAdRulesSync=subscribeAdvertisementRulesMutation(()=>{refreshDraftIfAdRulesMutated();});
 onDeactivated(()=>{showHistory.value=false;reviewPanel.value=null;showDuplicateBatchConfirm.value=false;pendingFromUnpackSwitch.value=false;pageActive=false;wasDeactivated=true;saveDraft();stopPoll();});
+// restoreScope preserves checked directories, but not a typed path or a
+// manual creator choice whose folder hasn't been checked yet.
+function hasUnsavedWaitingInput(){
+  const current=workspace.value;
+  return !!current&&(waitingRoot.value!==current.waitingRoot||current.items.some(folder=>{
+    const choice=choices[folder.name];
+    return choice&&!choice.selected&&choice.creator?.id!==(folder.matches.length===1?folder.matches[0]?.creatorId:undefined);
+  }));
+}
+// A read can finish after reactivation. Only refresh an untouched first step.
+function refreshWaitingOnReturn(){
+  if(!wasDeactivated||!pageActive||!routeCurrent.value||!workspaceOutdated.value||disposed||busy.value||loading.value)return;
+  if(startingNew||collection.value||editingScope.value||anyModalOpen.value||route.query.from==='unpack'||route.query.collection!==undefined)return;
+  if(!workspace.value||workspaceReadError.value||chosenFolders.value.length||hasUnsavedWaitingInput())return;
+  void refreshScope();
+}
+watch([loading,busy],refreshWaitingOnReturn);
 onActivated(()=>{
   pageActive=true;
   if(!wasDeactivated||!routeCurrent.value||busy.value)return;
-  const dirty=getAdmissionPipelineDirtyVersion('local')!==seenPipelineDirtyVersion;
   if(collection.value){
     if(collection.value.state!=='draft')void refreshCollection(true);
     else refreshDraftIfAdRulesMutated();
     return;
   }
-  if(dirty&&route.query.from!=='unpack'&&!loading.value&&!editingScope.value&&chosenFolders.value.length===0){
-    void loadWorkspace(selectedVolumeId.value??undefined);
-  }
+  refreshWaitingOnReturn();
 });
 watch([group,issueFilter,sortMode,pageSize,reviewFilter,reviewSearch,activeBatchId],()=>{if(suppressNextPageReset){suppressNextPageReset=false;return;}page.value=1;});
 watch([()=>filteredReviewEntries.value.length,pageSize],()=>{page.value=Math.min(page.value,Math.max(1,Math.ceil(filteredReviewEntries.value.length/pageSize.value)));});
@@ -1279,12 +1295,13 @@ watch(()=>[route.query.collection,route.query.from] as const,async ([id,from])=>
       await router.replace({query:admissionScopeQuery(route.query,{collection:collection.value.id}),hash:route.hash});
       return;
     }
-    if(!collection.value&&chosenFolders.value.length&&typeof id!=='string'){
+    if(!collection.value&&(chosenFolders.value.length||hasUnsavedWaitingInput())&&typeof id!=='string'){
       // Keep the user's exact creator / source / directory choices on a staging hand-off.
       rememberAdmissionCollection(null);
       await router.replace({query:admissionScopeQuery(route.query),hash:route.hash});
       if(disposed||!routeCurrent.value||collection.value)return;
-      await refreshScope();
+      if(hasUnsavedWaitingInput())seenPipelineDirtyVersion.value=undefined;
+      else await refreshScope();
       return;
     }
     const targetId=typeof id==='string'?id:lastAdmissionCollection();
@@ -1352,7 +1369,7 @@ watch(()=>[route.query.collection,route.query.from] as const,async ([id,from])=>
       }
     }
     else if(collection.value)await startNew();
-    else if(!workspace.value)await loadWorkspace();
+    else if(!workspace.value&&!loading.value)await loadWorkspace();
   }
 },{immediate:true});
 void loadRecent();document.addEventListener('visibilitychange',visible);window.addEventListener('pagehide',saveDraft);
