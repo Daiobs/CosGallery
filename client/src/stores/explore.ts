@@ -3,6 +3,7 @@ import { defineStore } from 'pinia';
 import { fetchFeed, fetchFeedSearch } from '../api/gallery';
 import type { FeedItem, WorkDiscoveryFilters } from '../types/api';
 import { updateCaptionInItems } from '../utils/caption';
+import { resolveReadingProgressRole } from '../utils/work-reading-progress';
 import { useAuthStore } from './auth';
 
 function exploreAuthSnapshot(): string {
@@ -52,8 +53,12 @@ interface ExploreState {
   initialized: boolean;
   randomSeed: number | null;
   feedRequestToken: number;
-  recentSearchQueries: string[];
-  recentSearchesInitialized: boolean;
+  recentHistory: {
+    key: string;
+    queries: string[];
+    readFailed: boolean;
+    sessionOnly: boolean;
+  } | null;
   searchQuery: string;
   searchFilters: WorkDiscoveryFilters | null;
   searchFilterKey: string;
@@ -152,8 +157,7 @@ export const useExploreStore = defineStore('explore', {
     initialized: false,
     randomSeed: null,
     feedRequestToken: 0,
-    recentSearchQueries: [],
-    recentSearchesInitialized: false,
+    recentHistory: null,
     searchQuery: '',
     searchFilters: null,
     searchFilterKey: '',
@@ -169,6 +173,23 @@ export const useExploreStore = defineStore('explore', {
     captionVersion: 0,
     searchCaptionVersion: 0
   }),
+  getters: {
+    recentSearchKey(): string | null {
+      const auth = useAuthStore();
+      if (!auth.ready || !auth.statusConfirmed || !auth.accessGranted) return null;
+      if (auth.enabled) {
+        return `${RECENT_SEARCHES_STORAGE_KEY}:v1:${resolveReadingProgressRole(auth)}`;
+      }
+      // Legacy history has no owner. Only a confirmed unprotected library may use it.
+      return !auth.error && auth.accessMode === 'off' && auth.authenticated && auth.role === 'admin' && auth.isAdmin
+        ? RECENT_SEARCHES_STORAGE_KEY
+        : null;
+    },
+    recentSearchQueries(): string[] {
+      const history = this.recentHistory;
+      return history && history.key === this.recentSearchKey ? history.queries : [];
+    }
+  },
   actions: {
     reset() {
       this.feedRequestToken += 1;
@@ -201,21 +222,39 @@ export const useExploreStore = defineStore('explore', {
     },
 
     initializeRecentSearches() {
-      if (this.recentSearchesInitialized) {
+      const key = this.recentSearchKey;
+      if (!key) {
+        this.recentHistory = null;
         return;
       }
+      if (this.recentHistory?.key === key) return;
 
-      this.recentSearchQueries = parseStoredRecentSearchQueries(
-        window.localStorage.getItem(RECENT_SEARCHES_STORAGE_KEY)
-      );
-      this.recentSearchesInitialized = true;
+      let queries: string[] = [];
+      let readFailed = false;
+      try {
+        queries = parseStoredRecentSearchQueries(window.localStorage.getItem(key));
+      } catch {
+        readFailed = true;
+      }
+      this.recentHistory = { key, queries, readFailed, sessionOnly: false };
     },
 
-    persistRecentSearches() {
-      window.localStorage.setItem(
-        RECENT_SEARCHES_STORAGE_KEY,
-        JSON.stringify(this.recentSearchQueries.slice(0, RECENT_SEARCH_LIMIT))
-      );
+    persistRecentSearches(queries: string[] | null) {
+      const history = this.recentHistory;
+      if (!history || history.key !== this.recentSearchKey) return;
+      history.queries = queries ?? [];
+      // A failed read must never cause a write over unseen entries.
+      if (history.readFailed) {
+        history.sessionOnly = true;
+        return;
+      }
+      try {
+        if (queries === null) window.localStorage.removeItem(history.key);
+        else window.localStorage.setItem(history.key, JSON.stringify(queries));
+        history.sessionOnly = false;
+      } catch {
+        history.sessionOnly = true;
+      }
     },
 
     ensureRandomSeed() {
@@ -248,11 +287,7 @@ export const useExploreStore = defineStore('explore', {
         nextQueries = nextQueries.slice(1);
       }
 
-      this.recentSearchQueries = [formattedQuery, ...nextQueries].slice(
-        0,
-        RECENT_SEARCH_LIMIT
-      );
-      this.persistRecentSearches();
+      this.persistRecentSearches([formattedQuery, ...nextQueries].slice(0, RECENT_SEARCH_LIMIT));
     },
 
     removeRecentSearch(query: string) {
@@ -270,14 +305,12 @@ export const useExploreStore = defineStore('explore', {
         return;
       }
 
-      this.recentSearchQueries = nextQueries;
-      this.persistRecentSearches();
+      this.persistRecentSearches(nextQueries);
     },
 
     clearRecentSearches() {
       this.initializeRecentSearches();
-      this.recentSearchQueries = [];
-      window.localStorage.removeItem(RECENT_SEARCHES_STORAGE_KEY);
+      this.persistRecentSearches(null);
     },
 
     updateImageCaption(id: number, caption: string | null) {

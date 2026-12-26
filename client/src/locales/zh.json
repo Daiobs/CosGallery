@@ -1611,6 +1611,7 @@
     }
   },
   "explore": {
+    "historySessionOnly": "最近搜索的更改未能保存。重新打开页面后，旧记录可能仍在。",
     "back": "返回探索",
     "carouselCountAria": "共 {count} 项媒体",
     "searchPlaceholder": "搜索博主、别名、作品标题或文件名",

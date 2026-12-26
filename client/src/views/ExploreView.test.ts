@@ -5,6 +5,7 @@ import { fetchFeed, fetchFeedSearch, fetchFolders, updateImageCaption } from '..
 import { useImageCaptionEditor } from '../composables/useImageCaptionEditor';
 import { i18n } from '../locales';
 import { useAppStore } from '../stores/app';
+import { useAuthStore } from '../stores/auth';
 import { useCreatorReadingStore } from '../stores/creator-reading';
 import { useExploreStore } from '../stores/explore';
 import { useWorkTagsStore } from '../stores/work-tags';
@@ -284,6 +285,8 @@ describe('explore search popover (Plan A) and canonical folder search', () => {
     vi.useFakeTimers();
     vi.resetAllMocks();
     setActivePinia(createPinia());
+    const auth = useAuthStore();
+    auth.applyStatus(auth.$state);
     window.localStorage.clear();
     i18n.global.locale.value = 'en';
     routerState.route.query = {};
@@ -297,6 +300,78 @@ describe('explore search popover (Plan A) and canonical folder search', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('drops the open popover and its highlighted entry on role changes, including an expired session', async () => {
+    const auth = useAuthStore();
+    vi.spyOn(useWorkTagsStore(), 'ensureLoaded').mockResolvedValue();
+    auth.applyStatus({ ...auth.$state, enabled: true, accessMode: 'public' });
+    const store = useExploreStore();
+    store.recordRecentSearch('admin term');
+    const wrapper = mountAttached();
+    try {
+      const input = wrapper.get('input[type=search]');
+      await input.trigger('focus');
+      await input.trigger('keydown', { key: 'ArrowDown' });
+      expect(wrapper.get('[role=option]').text()).toContain('admin term');
+      auth.applyStatus({
+        ...auth.$state, role: 'viewer', capabilities: { ...auth.capabilities, canAccessSettings: false }
+      });
+      await flushPromises();
+      expect(input.attributes('aria-activedescendant')).toBeUndefined();
+      await input.trigger('click');
+      expect(wrapper.find('[role=option]').exists()).toBe(false);
+      store.recordRecentSearch('viewer term');
+      await input.trigger('click');
+      expect(wrapper.findAll('[role=option]').map(item => item.text())).toEqual(['viewer term']);
+      auth.handleUnauthorized();
+      await flushPromises();
+      await input.trigger('click');
+      expect(wrapper.find('[role=option]').exists()).toBe(false);
+      auth.applyStatus({
+        ...auth.$state, authenticated: true, role: 'admin',
+        capabilities: { ...auth.capabilities, canAccessSettings: true }
+      });
+      await flushPromises();
+      await input.trigger('click');
+      expect(wrapper.findAll('[role=option]').map(item => item.text())).toEqual(['admin term']);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('continues to search when storage writes fail and warns when a clear cannot be persisted', async () => {
+    window.localStorage.setItem('foldergram-recent-search-queries', '["saved"]');
+    const wrapper = mountAttached();
+    const denied = () => { throw new DOMException('Storage unavailable'); };
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(denied);
+    const remove = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(denied);
+    try {
+      const input = wrapper.get('input[type=search]');
+      await input.trigger('focus');
+      expect(wrapper.find('[data-test=recent-searches-session-only]').exists()).toBe(false);
+      await wrapper.get('[data-test=clear-recent-searches]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[role=option]').exists()).toBe(false);
+      expect(wrapper.get('[data-test=recent-searches-session-only]').attributes('role')).toBe('status');
+      await input.setValue('new term');
+      await input.trigger('keydown', { key: 'Enter' });
+      await vi.advanceTimersByTimeAsync(180);
+      await flushPromises();
+      expect(wrapper.get('[data-test=results]').text()).toBe('99');
+      expect(useExploreStore().recentSearchQueries).toEqual(['new term']);
+      expect(window.localStorage.getItem('foldergram-recent-search-queries')).toBe('["saved"]');
+      expect(wrapper.findAll('[data-test=recent-searches-session-only]')).toHaveLength(1);
+      write.mockRestore();
+      useExploreStore().recordRecentSearch('next term');
+      await flushPromises();
+      expect(wrapper.find('[data-test=recent-searches-session-only]').exists()).toBe(false);
+      expect(window.localStorage.getItem('foldergram-recent-search-queries')).toBe('["next term","new term"]');
+    } finally {
+      write.mockRestore();
+      remove.mockRestore();
+      wrapper.unmount();
+    }
   });
 
   it('keeps the explore masonry wall mounted on focus without header layout jump, and closes popover on outside pointerdown or Escape', async () => {

@@ -1611,6 +1611,7 @@
     }
   },
   "explore": {
+    "historySessionOnly": "No se pudieron guardar los cambios en las búsquedas recientes. Las anteriores pueden reaparecer al volver a abrir la página.",
     "back": "Volver a Explorar",
     "carouselCountAria": "{count} elementos",
     "searchPlaceholder": "Buscar creadores, alias, títulos de obras o archivos",

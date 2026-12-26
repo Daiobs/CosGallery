@@ -1611,6 +1611,7 @@
     }
   },
   "explore": {
+    "historySessionOnly": "Changes to recent searches could not be saved. Earlier searches may reappear when you reopen the page.",
     "back": "Back to explore",
     "carouselCountAria": "{count} items",
     "searchPlaceholder": "Search creators, aliases, work titles, or files",

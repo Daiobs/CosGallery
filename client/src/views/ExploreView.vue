@@ -204,6 +204,15 @@
         </div>
       </header>
 
+      <p
+        v-if="exploreStore.recentHistory?.sessionOnly"
+        class="m-0 text-sm text-muted"
+        role="status"
+        data-test="recent-searches-session-only"
+      >
+        {{ t('explore.historySessionOnly') }}
+      </p>
+
       <ExploreFilterBar
         v-if="!appStore.isLibraryUnavailable"
         v-model="discoveryFilters"
@@ -971,6 +980,14 @@ watch(
     }
   },
   { flush: 'post' }
+);
+
+watch(
+  () => exploreStore.recentSearchKey,
+  () => {
+    dismissRecentPopover();
+    exploreStore.initializeRecentSearches();
+  }
 );
 
 watch(showRecentSearches, (visible) => {

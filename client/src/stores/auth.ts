@@ -16,6 +16,7 @@ import type { AuthCapabilities, AuthRole, AuthStatus, LikesMode, ViewerAccessMod
 
 interface AuthState {
   ready: boolean;
+  statusConfirmed: boolean;
   loading: boolean;
   unlockDialogOpen: boolean;
   enabled: boolean;
@@ -92,6 +93,7 @@ async function clearAppCaches(): Promise<void> {
 export const useAuthStore = defineStore('auth', {
   state: (): AuthState => ({
     ready: false,
+    statusConfirmed: false,
     loading: false,
     unlockDialogOpen: false,
     enabled: false,
@@ -123,7 +125,7 @@ export const useAuthStore = defineStore('auth', {
     canUnlockAdmin: (state) => state.enabled && !state.capabilities.canAccessSettings
   },
   actions: {
-    applyStatus(status: AuthStatus) {
+    applyStatus(status: AuthStatus, confirmed = true) {
       if (this.role !== status.role || this.authenticated !== status.authenticated
         || this.capabilities.canAccessSettings !== status.capabilities.canAccessSettings) {
         useCreatorReadingStore().invalidate();
@@ -135,6 +137,7 @@ export const useAuthStore = defineStore('auth', {
       this.likesMode = status.likesMode;
       this.defaultLocale = status.defaultLocale;
       this.capabilities = status.capabilities;
+      this.statusConfirmed = confirmed;
       this.ready = true;
     },
 
@@ -162,7 +165,7 @@ export const useAuthStore = defineStore('auth', {
 
       this.ready = true;
       this.loading = false;
-      this.applyStatus(createAnonymousStatus(this.enabled, this.accessMode, this.defaultLocale));
+      this.applyStatus(createAnonymousStatus(this.enabled, this.accessMode, this.defaultLocale), this.statusConfirmed);
       this.unlockDialogOpen = false;
       this.error = this.accessMode === 'public' ? null : message;
     },
@@ -183,6 +186,8 @@ export const useAuthStore = defineStore('auth', {
         this.applyStatus(status);
         this.error = null;
       } catch (error) {
+        // A completed check can still leave the access mode unknown. Clearing feedback cannot confirm it.
+        this.statusConfirmed = false;
         this.ready = true;
         this.error = error instanceof Error ? error.message : 'Unable to load access protection status.';
         throw error;

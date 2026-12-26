@@ -1,12 +1,12 @@
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fetchFeed, fetchFeedSearch } from '../api/gallery';
+import { fetchAuthStatus, fetchFeed, fetchFeedSearch, logout } from '../api/gallery';
 import type { FeedItem, FolderSummary } from '../types/api';
 import { findMatchedFolderAlias, searchFolders } from '../utils/explore';
 import { useAuthStore } from './auth';
 import { parseStoredRecentSearchQueries, useExploreStore } from './explore';
 
-vi.mock('../api/gallery', () => ({ fetchFeed: vi.fn(), fetchFeedSearch: vi.fn() }));
+vi.mock('../api/gallery', () => ({ fetchAuthStatus: vi.fn(), fetchFeed: vi.fn(), fetchFeedSearch: vi.fn(), logout: vi.fn() }));
 const item = (id: number) => ({ id } as FeedItem);
 const page = (ids: number[], hasMore = true) => ({ items: ids.map(item), page: 1, limit: 30, total: 60, hasMore });
 
@@ -63,7 +63,8 @@ describe('explore request recovery', () => {
 
   it('supersedes an in-flight loadMore on forced loadInitial(true) and drops late feed/search responses after auth switches (§8.2)', async () => {
     const authStore = useAuthStore();
-    authStore.$patch({
+    authStore.applyStatus({
+      ...authStore.$state,
       enabled: true,
       accessMode: 'public',
       authenticated: true,
@@ -101,7 +102,8 @@ describe('explore request recovery', () => {
       () => new Promise((resolve) => { resolveAdminSearch = resolve; })
     );
     const pendingSearch = store.loadSearch('sample');
-    authStore.$patch({
+    authStore.applyStatus({
+      ...authStore.$state,
       authenticated: false,
       role: 'anonymous',
       capabilities: {
@@ -132,8 +134,105 @@ describe('explore request recovery', () => {
 describe('explore recent search history thresholds', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+    const auth = useAuthStore();
+    auth.applyStatus(auth.$state);
     vi.resetAllMocks();
     window.localStorage.clear();
+  });
+
+  it('does not expose unscoped history before initial auth, on failed initialization or on a blocked status', async () => {
+    const auth = useAuthStore();
+    const store = useExploreStore();
+    window.localStorage.setItem('foldergram-recent-search-queries', '["legacy"]');
+    auth.$reset();
+    store.initializeRecentSearches();
+    expect(store.recentSearchQueries).toEqual([]);
+    vi.mocked(fetchAuthStatus).mockRejectedValueOnce(new Error('status unavailable'));
+    await expect(auth.initialize()).rejects.toThrow('status unavailable');
+    expect(auth.ready).toBe(true);
+    store.initializeRecentSearches();
+    expect(store.recentSearchQueries).toEqual([]);
+    auth.clearError();
+    store.initializeRecentSearches();
+    expect(store.recentSearchQueries).toEqual([]);
+    store.recordRecentSearch('not authorized');
+    store.clearRecentSearches();
+    expect(window.localStorage.getItem('foldergram-recent-search-queries')).toBe('["legacy"]');
+    auth.applyStatus({
+      ...auth.$state, authenticated: false, role: 'anonymous',
+      capabilities: { ...auth.capabilities, canAccessSettings: false }
+    });
+    store.initializeRecentSearches();
+    expect(store.recentSearchQueries).toEqual([]);
+    store.recordRecentSearch('do not persist');
+    expect(window.localStorage.getItem('foldergram-recent-search-queries')).toBe('["legacy"]');
+  });
+
+  it('hides cached history after a failed status refresh until a successful retry', async () => {
+    const auth = useAuthStore();
+    const store = useExploreStore();
+    const status = { ...auth.$state, enabled: true, accessMode: 'public' as const };
+    auth.applyStatus(status);
+    store.recordRecentSearch('previous admin term');
+    vi.mocked(fetchAuthStatus).mockRejectedValueOnce(new Error('status unavailable'));
+    await expect(auth.initialize(true)).rejects.toThrow('status unavailable');
+    auth.clearError();
+    expect(store.recentSearchQueries).toEqual([]);
+    auth.handleUnauthorized();
+    expect(store.recentSearchKey).toBeNull();
+    store.clearRecentSearches();
+    vi.mocked(fetchAuthStatus).mockResolvedValueOnce(status);
+    await auth.initialize(true);
+    store.initializeRecentSearches();
+    expect(store.recentSearchQueries).toEqual(['previous admin term']);
+  });
+
+  it('keeps unowned history separate from enabled roles, including logout and a fresh store', async () => {
+    const oldKey = 'foldergram-recent-search-queries';
+    window.localStorage.setItem(oldKey, '["legacy"]');
+    const auth = useAuthStore();
+    auth.applyStatus({ ...auth.$state, enabled: true, accessMode: 'public' });
+    const store = useExploreStore();
+    store.initializeRecentSearches();
+    expect(store.recentSearchQueries).toEqual([]);
+    store.recordRecentSearch('admin search');
+    auth.applyStatus({ ...auth.$state, role: 'viewer', capabilities: { ...auth.capabilities, canAccessSettings: false } });
+    expect(store.recentSearchQueries).toEqual([]);
+    store.recordRecentSearch('viewer search');
+    expect(store.recentSearchQueries).toEqual(['viewer search']);
+    vi.mocked(logout).mockResolvedValueOnce({ ok: true, auth: {
+      enabled: true, authenticated: false, role: 'anonymous', accessMode: 'public',
+      likesMode: 'local', defaultLocale: null, capabilities: { ...auth.capabilities }
+    } });
+    await auth.logout();
+    expect(store.recentSearchQueries).toEqual([]);
+    store.recordRecentSearch('guest search');
+    store.clearRecentSearches();
+    expect(window.localStorage.getItem(oldKey)).toBe('["legacy"]');
+
+    setActivePinia(createPinia());
+    const restoredAuth = useAuthStore();
+    restoredAuth.applyStatus({ ...restoredAuth.$state, enabled: true, accessMode: 'public' });
+    const reopened = useExploreStore();
+    reopened.initializeRecentSearches();
+    expect(reopened.recentSearchQueries).toEqual(['admin search']);
+  });
+
+  it('keeps searches in memory when the browser rejects history reads without replacing unread history', () => {
+    const store = useExploreStore();
+    const storage = window.localStorage;
+    storage.setItem('foldergram-recent-search-queries', '["unread"]');
+    const denied = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new DOMException('Denied'); });
+    try {
+      store.initializeRecentSearches();
+      store.recordRecentSearch('session only');
+      expect(store.recentSearchQueries).toEqual(['session only']);
+      store.removeRecentSearch('session only');
+      expect(store.recentSearchQueries).toEqual([]);
+    } finally {
+      denied.mockRestore();
+    }
+    expect(storage.getItem('foldergram-recent-search-queries')).toBe('["unread"]');
   });
 
   it('records 2-character CJK queries and >=3-character queries while rejecting 1-CJK and 2-ASCII queries', () => {
