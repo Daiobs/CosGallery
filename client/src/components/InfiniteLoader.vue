@@ -32,14 +32,19 @@ const emit = defineEmits<{
 
 const { t } = useI18n();
 const sentinel = ref<HTMLElement | null>(null);
-const isIntersecting = ref(false);
+const preloadMargin = 240;
+let isIntersecting = false;
 let observer: IntersectionObserver | null = null;
 
 const showButton = computed(() => props.buttonFallback && !props.loading && props.hasMore);
 
-function maybeLoadMore() {
-  if (!isIntersecting.value || !props.hasMore || props.loading) {
-    return;
+function maybeLoadMore(recheckPosition = false) {
+  if (!isIntersecting || !props.hasMore || props.loading || !sentinel.value) return;
+
+  // Vue has appended the next page, but the observer can still report the old position.
+  if (recheckPosition) {
+    const { top, bottom } = sentinel.value.getBoundingClientRect();
+    if (top > window.innerHeight + preloadMargin || bottom < -preloadMargin) return;
   }
 
   emit('load-more');
@@ -47,10 +52,10 @@ function maybeLoadMore() {
 
 onMounted(() => {
   observer = new IntersectionObserver((entries) => {
-    isIntersecting.value = entries.some((entry) => entry.isIntersecting);
+    isIntersecting = entries.at(-1)?.isIntersecting ?? false;
     maybeLoadMore();
   }, {
-    rootMargin: '240px 0px'
+    rootMargin: `${preloadMargin}px 0px`
   });
 
   if (sentinel.value) {
@@ -60,9 +65,8 @@ onMounted(() => {
 
 watch(
   () => [props.loading, props.hasMore] as const,
-  () => {
-    maybeLoadMore();
-  }
+  () => maybeLoadMore(true),
+  { flush: 'post' }
 );
 
 onBeforeUnmount(() => {
