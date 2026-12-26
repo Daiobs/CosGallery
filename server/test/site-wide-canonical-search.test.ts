@@ -1140,6 +1140,49 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     }
   });
 
+  it('keeps exact, prefix and inner scores when many current filenames contain the literal', async () => {
+    const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
+    const folder = repositories.folderRepository.upsert({ name: 'Lab', slug: 'lab', folderPath: 'Lab' });
+    const add = (id: number, filenames: string[]) => insertCarouselPost({
+      folderId: folder.id, sourcePath: 'Lab/' + id, filenames
+    });
+    const inner = add(1, ['img-zylith.jpg', 'other.jpg']);
+    const start = add(2, ['img-zylith2.jpg', 'ZYLITH-name.jpg']);
+    const exact = add(3, ['img-zylith3.png', 'zylith']);
+    add(4, ['img-ordinary.jpg', 'zylith-hidden.jpg']);
+    const database = db.connection;
+    database.prepare("UPDATE images SET is_deleted=1 WHERE filename='zylith-hidden.jpg'").run();
+    const search = (query: string) => searchVisiblePostMatches(query, {
+      database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL
+    }).map(row => [row.postId, row.searchRank]);
+    const expected = [[exact, 258], [start, 198], [inner, 158]];
+    expect(search('ZYLITH')).toEqual(expected);
+    database.exec(`
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
+      INSERT INTO search_filename_dict(filename_lc)
+      SELECT 'img-' || i || '-zylith-zylith*-zylith?-zylith[ab]-oldname' FROM n
+    `);
+    const spy = vi.spyOn(database, 'prepare');
+    try {
+      expect(search('zylith')).toEqual(expected);
+      expect(spy.mock.calls.some(([sql]) => sql.includes('GLOB ?'))).toBe(true);
+      spy.mockClear();
+      // Neither old dictionary entries nor a common prefix justify the containment plan.
+      expect(search('img')).toHaveLength(4);
+      expect(search('oldname')).toEqual([]);
+      expect(spy.mock.calls.some(([sql]) => sql.includes('GLOB ?'))).toBe(false);
+      // Even a dense literal with GLOB syntax must not match unrelated prefixes.
+      database.exec("UPDATE images SET filename = filename || '-zylith*-zylith?-zylith[ab]' WHERE filename LIKE 'img-%'");
+      add(5, ['zylitha', 'plain.jpg']);
+      for (const literal of ['zylith*', 'zylith?', 'zylith[ab]']) {
+        expect(search(literal)).toHaveLength(4);
+      }
+      expect(spy.mock.calls.some(([sql]) => sql.includes('GLOB ?'))).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('scores EXIF text past an embedded NUL consistently with filename and metadata-only matches', async () => {
     const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
     const folder = repositories.folderRepository.upsert({ name: 'Lab', slug: 'lab', folderPath: 'Lab' });

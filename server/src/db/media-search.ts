@@ -448,6 +448,23 @@ const SINGLE_FILENAME_SCORE_SQL = `CASE INSTR(LOWER(i.filename), ?)
   WHEN 1 THEN CASE WHEN LOWER(i.filename) = ? THEN 258 ELSE 198 END
   ELSE 158 END`;
 
+function isDenseFilenameToken(database: DatabaseSync, token: string): boolean {
+  if (/[*?\[]/.test(token)) return false; // GLOB must treat the token literally.
+  // A bounded sample chooses the plan only. Old dictionary names and prefix
+  // hits (which would still need scoring) are poor predictors of early exits.
+  const sample = database.prepare(`
+    SELECT AVG(INSTR(LOWER(i.filename), ?) > 1) AS share
+    FROM (
+      SELECT id FROM posts WHERE is_deleted = 0 AND is_trashed = 0
+      ORDER BY sort_timestamp DESC, id DESC LIMIT 256
+    ) AS p
+    CROSS JOIN post_items AS pi ON pi.post_id = p.id AND pi.position = 1
+    CROSS JOIN images AS i ON i.id = pi.image_id
+    WHERE i.is_deleted = 0 AND i.is_trashed = 0
+  `).get(token) as { share: number | null };
+  return (sample.share ?? 0) >= 2 / 3;
+}
+
 interface TokenImageMatchResult {
   matchedPostIds: Set<number>;
   hasExifMatch: boolean;
@@ -573,29 +590,45 @@ function findImageMatchedPostIdsForToken(
     }
   } else if (truncated || filenames.length > 0) {
     // Preserve selective dictionary lookup and avoid a full index scan for small filtered sets.
-    let from: string;
-    const params: string[] = single === undefined ? [] : [single, single];
+    const rank = single === undefined ? '' : `, ${SINGLE_FILENAME_SCORE_SQL} AS rank`;
+    const select = `SELECT DISTINCT pi.post_id AS postId${rank}`;
+    let sql: string;
+    let params: string[] = single === undefined ? [] : [single, single];
     if (!truncated) {
-      from = `FROM json_each(?) AS fn
+      sql = `${select} FROM json_each(?) AS fn
         CROSS JOIN images AS i INDEXED BY idx_images_filename_lc_visible
           ON LOWER(i.filename) = fn.value AND i.is_deleted = 0 AND i.is_trashed = 0
         CROSS JOIN post_items AS pi ON pi.image_id = i.id`;
       params.push(JSON.stringify(filenames));
     } else if (limited) {
-      from = `FROM json_each(?) AS p
+      sql = `${select} FROM json_each(?) AS p
         CROSS JOIN post_items AS pi ON pi.post_id = CAST(p.value AS INTEGER)
         CROSS JOIN images AS i ON i.id = pi.image_id
         WHERE i.is_deleted = 0 AND i.is_trashed = 0 AND INSTR(LOWER(i.filename), ?) > 0`;
       params.push(JSON.stringify([...scope]), token);
+    } else if (single !== undefined && !scope && isDenseFilenameToken(database, token)) {
+      // One visible containment hit per post suffices for the base score. Only
+      // exact/prefix hits can beat it, and those use an indexed prefix range.
+      sql = `
+        SELECT p.id AS postId, 158 AS rank FROM posts AS p WHERE EXISTS (
+          SELECT 1 FROM post_items AS pi
+          CROSS JOIN images AS i ON i.id = pi.image_id
+          WHERE pi.post_id = p.id AND i.is_deleted = 0 AND i.is_trashed = 0
+            AND INSTR(LOWER(i.filename), ?) > 0
+        )
+        UNION ALL
+        ${select} FROM images AS i INDEXED BY idx_images_filename_lc_visible
+        CROSS JOIN post_items AS pi ON pi.image_id = i.id
+        WHERE i.is_deleted = 0 AND i.is_trashed = 0 AND LOWER(i.filename) GLOB ?`;
+      params = [token, single, single, `${token}*`];
     } else {
-      from = `FROM images AS i INDEXED BY idx_images_filename_lc_visible
+      sql = `${select} FROM images AS i INDEXED BY idx_images_filename_lc_visible
         CROSS JOIN post_items AS pi ON pi.image_id = i.id
         WHERE i.is_deleted = 0 AND i.is_trashed = 0 AND INSTR(LOWER(i.filename), ?) > 0`;
       params.push(token);
     }
 
-    const rank = single === undefined ? '' : `, ${SINGLE_FILENAME_SCORE_SQL} AS rank`;
-    const matches = database.prepare(`SELECT DISTINCT pi.post_id AS postId${rank} ${from}`);
+    const matches = database.prepare(sql);
     for (const row of matches.iterate(...params) as Iterable<{ postId: number; rank?: number }>) {
       if ((scope && !scope.has(row.postId)) || matchedPostIds.has(row.postId)) continue;
       if (!singlePassImageRankByPost || row.rank === undefined) {
