@@ -2439,13 +2439,41 @@ describe('UpstreamRadarView', () => {
     wrapper.unmount();
   });
 
-  it('previews the creator cap for expanded matches before selection without truncating the cart', async () => {
+  function mockOverLimitFeed() {
     localStorage.removeItem('cosgallery:radar-view-mode');
     const creators = Array.from({ length: 51 }, (_, i) => ({
       subscriptionId: i + 1, creatorId: i + 1, creatorName: `Synth-${i + 1}`, source: 'ecytt', localWorkCount: 1,
       entries: [{ entryId: 1000 + i, sourceOrder: 1, cleanTitle: '样例新作', declaredImages: 10 }]
     }));
     apiMocks.fetchUpstreamPendingFeed.mockResolvedValue({ creators, totalCreators: 51, totalEntries: 51 });
+  }
+
+  it('blocks stale feed actions on a partial reread failure and retains selections through retry', async () => {
+    mockOverLimitFeed();
+    const { wrapper } = await mountRadar();
+    try {
+      const find = (id: string) => wrapper.find(`[data-test="${id}"]`);
+      expect(find('feed-select-first-batch').exists()).toBe(true);
+      await find('feed-entry-check-1000').setValue(true);
+      apiMocks.fetchUpstreamPendingFeed.mockRejectedValueOnce(new Error('feed offline'));
+      notifyAdmissionPipelineUpdated({ sourceTab: 'staging' });
+      await flushPromises();
+      expect(find('feed-select-all-visible-btn').exists()).toBe(false);
+      expect(find('feed-entry-check-1001').exists()).toBe(false);
+      expect(find('feed-error-state').text()).toContain('feed offline');
+      expect(find('cart-submit-btn').attributes('disabled')).toBeDefined();
+      await find('feed-retry-btn').trigger('click');
+      await flushPromises();
+      expect((find('feed-entry-check-1000').element as HTMLInputElement).checked).toBe(true);
+      expect(find('cart-submit-btn').attributes('disabled')).toBeUndefined();
+      expect(apiMocks.createOrAppendUpstreamStagingBatch).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('previews the creator cap for expanded matches before selection without truncating the cart', async () => {
+    mockOverLimitFeed();
     const { wrapper } = await mountRadar();
     expect(wrapper.get('[data-test="feed-selection-limit"]').text()).toContain('51 位博主');
     expect(wrapper.get('[data-test="feed-selection-limit"]').text()).toContain('上限 50 位');

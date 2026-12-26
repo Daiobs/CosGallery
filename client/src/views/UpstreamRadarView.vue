@@ -334,7 +334,7 @@
       :feed-error="pendingFeedError"
       :stale="pendingFeedStale"
       :loading="pendingFeedLoading || loading"
-      :busy="viewActionsBlocked"
+      :busy="viewActionsBlocked || Boolean(pendingFeedError)"
       :has-configured-domain="hasConfiguredDomain"
       :has-subscriptions="overview.length > 0"
       :cart-entry-ids="cartEntryIdSet"
@@ -1333,10 +1333,8 @@ async function loadAll(refresh = false) {
       pendingFeedError.value = '';
     } else {
       pendingFeedError.value = feedOutcome.error;
-      if (loadedPendingFeedSource.value !== targetFilterKey) {
-        pendingFeed.value = null;
-        loadedPendingFeedSource.value = null;
-      }
+      pendingFeed.value = null;
+      loadedPendingFeedSource.value = null;
     }
 
     if (activeCreatorGroup.value === 'owned' && ownedOverviewItems.value.length === 0 && rosterOnlyOverviewItems.value.length > 0) {
