@@ -329,7 +329,7 @@
               :value="targetStagingBatchId"
               class="rounded border border-border bg-bg px-2 py-0.5 text-xs"
               aria-label="选择目标转存批次"
-              :disabled="!sourceSupportsAutomatedStaging"
+              :disabled="busy || !sourceSupportsAutomatedStaging"
               data-test="target-staging-batch-select"
               @change="$emit('update:targetStagingBatchId', ($event.target as HTMLSelectElement).value)"
             >

@@ -155,6 +155,7 @@
               class="rounded-md px-3 py-1 font-medium transition-colors"
               :class="viewMode === 'feed' ? 'bg-accent text-white shadow-xs' : 'text-muted hover:text-foreground'"
               data-test="radar-view-mode-feed"
+              :disabled="enqueuing"
               @click="setViewMode('feed')"
             >
               待补列表<template v-if="pendingFeed && !pendingFeedStale">（{{ pendingFeed.totalEntries }} 条）</template>
@@ -166,6 +167,7 @@
               class="rounded-md px-3 py-1 font-medium transition-colors"
               :class="viewMode === 'creators' ? 'bg-accent text-white shadow-xs' : 'text-muted hover:text-foreground'"
               data-test="radar-view-mode-creators"
+              :disabled="enqueuing"
               @click="setViewMode('creators')"
             >
               按博主<template v-if="hasLoadedOnce && !sourceMismatch">（{{ ownedUniqueCreatorCount }} 位）</template>
@@ -184,7 +186,7 @@
               type="button"
               class="rounded-md px-2.5 py-1 font-medium transition-colors disabled:opacity-60"
               :class="selectedSourceFilter === 'all' ? 'bg-surface font-semibold text-foreground shadow-xs' : 'text-muted hover:text-foreground'"
-              :disabled="syncing || confirming"
+              :disabled="syncing || confirming || enqueuing"
               data-test="radar-source-filter-all"
               @click="setSourceFilter('all')"
             >
@@ -196,7 +198,7 @@
               type="button"
               class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors disabled:opacity-60"
               :class="selectedSourceFilter === src.source ? 'bg-surface font-semibold text-foreground shadow-xs' : 'text-muted hover:text-foreground'"
-              :disabled="syncing || confirming"
+              :disabled="syncing || confirming || enqueuing"
               :data-test="`radar-source-filter-${src.source}`"
               @click="setSourceFilter(src.source)"
             >
@@ -261,7 +263,7 @@
         <span v-if="lastEnqueuedBatchId && copyFeedback?.id === lastEnqueuedBatchId" class="basis-full">{{ copyFeedback.message }}</span>
       </div>
       <div
-        v-if="lastPeerSkipEntries.length > 0 && pendingPeerDuplicateRetry && !error"
+        v-if="lastPeerSkipEntries.length > 0 && !error"
         class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100"
         role="status"
         data-test="peer-skip-notice"
@@ -275,9 +277,10 @@
           </div>
         </div>
         <button
+          v-if="pendingPeerDuplicateRetry"
           type="button"
           class="btn-ghost shrink-0 border-amber-500/40 px-2.5 py-0.5 text-xs font-semibold text-amber-900 hover:bg-amber-500/15 dark:text-amber-100"
-          :disabled="busy"
+          :disabled="peerRetryBlocked"
           data-test="force-peer-duplicate-btn"
           @click="retryPendingPeerDuplicateOverride"
         >
@@ -293,7 +296,7 @@
         <div class="space-y-0.5">
           <span>{{ error || sourceLoadError || '读取本地站点数据失败，请重试。' }}</span>
           <div
-            v-if="pendingPeerDuplicateRetry && lastPeerSkipEntries.length > 0"
+            v-if="lastPeerSkipEntries.length > 0"
             class="text-[0.72rem] opacity-90"
             data-test="peer-skip-error-details"
           >
@@ -305,7 +308,7 @@
             v-if="showSourceFailure"
             type="button"
             class="btn-ghost shrink-0 border-red-500/40 px-2.5 py-0.5 text-xs font-semibold text-red-800 hover:bg-red-500/15 dark:text-red-200"
-            :disabled="loading"
+            :disabled="loading || enqueuing"
             data-test="radar-error-retry-btn"
             @click="loadAll(true)"
           >
@@ -315,7 +318,7 @@
             v-if="pendingPeerDuplicateRetry"
             type="button"
             class="btn-ghost shrink-0 border-red-500/40 px-2.5 py-0.5 text-xs font-semibold text-red-800 hover:bg-red-500/15 dark:text-red-200"
-            :disabled="viewActionsBlocked"
+            :disabled="peerRetryBlocked"
             data-test="force-peer-duplicate-btn"
             @click="retryPendingPeerDuplicateOverride"
           >
@@ -323,6 +326,9 @@
           </button>
         </div>
       </div>
+      <p v-if="lastPeerSkipEntries.length && !pendingPeerDuplicateRetry" class="m-0 text-xs text-muted" role="status">
+        操作目标已更改，请重新提交以核对跨站占用。
+      </p>
     </div>
 
     <!-- View A (Default): Cross-Creator Pending New Releases Feed + Shared Cart -->
@@ -333,14 +339,15 @@
       :feed="pendingFeed"
       :feed-error="pendingFeedError"
       :stale="pendingFeedStale"
-      :loading="pendingFeedLoading || loading"
+      :loading="pendingFeedLoading || loading || enqueuing"
       :busy="viewActionsBlocked"
       :has-configured-domain="hasConfiguredDomain"
       :has-subscriptions="overview.length > 0"
       :cart-entry-ids="cartEntryIdSet"
       :cart-items="cartItems"
       :open-staging-batches="openStagingBatches"
-      v-model:target-staging-batch-id="targetStagingBatchId"
+      :target-staging-batch-id="targetStagingBatchId"
+      @update:target-staging-batch-id="chooseStagingBatch"
       :any-modal-open="anyModalOpen"
       :ambiguous-skip-targets="lastAmbiguousSkipTargets"
       :unsupported-staging-sources="unsupportedStagingSources"
@@ -353,7 +360,7 @@
       @set-cart-entries="handleSetCartEntries"
       @clear-cart="clearCartSelection"
       @submit-cart="enqueueCartToStaging"
-      @switch-to-new-batch="switchCartToNewBatch"
+      @switch-to-new-batch="chooseStagingBatch('')"
     />
 
     <!-- View B: Classic 2-Column Per-Creator Reconciliation Workspace -->
@@ -394,7 +401,7 @@
         <button
           type="button"
           class="btn-primary text-xs"
-          :disabled="loading"
+          :disabled="loading || enqueuing"
           data-test="creators-stale-retry-btn"
           @click="loadAll(true)"
         >
@@ -414,7 +421,7 @@
           :selected-creator-id="selectedCreatorId"
           :has-configured-domain="hasConfiguredDomain"
           :show-source-badges="visibleSources.length >= 2"
-          :loading="loading"
+          :loading="loading || enqueuing"
           :busy="viewActionsBlocked"
           :source-mismatch="sourceMismatch"
           v-model:active-creator-group="activeCreatorGroup"
@@ -445,7 +452,8 @@
           :busy="detailActionsBlocked"
           :source-mismatch="sourceMismatch"
           :open-staging-batches="openStagingBatches"
-          v-model:target-staging-batch-id="targetStagingBatchId"
+          :target-staging-batch-id="targetStagingBatchId"
+          @update:target-staging-batch-id="chooseStagingBatch"
           :confirming-remove-sub-id="confirmingRemoveSubId"
           v-model:confirming-ignore-all-missing="confirmingIgnoreAllMissing"
           :cart-entry-ids="cartEntryIdSet"
@@ -478,14 +486,15 @@
         v-if="!sourceMismatch && hasLoadedOnce && cartHasOtherCreators"
         :cart-items="cartItems"
         :open-staging-batches="openStagingBatches"
-        v-model:target-staging-batch-id="targetStagingBatchId"
+        :target-staging-batch-id="targetStagingBatchId"
+        @update:target-staging-batch-id="chooseStagingBatch"
         :busy="viewActionsBlocked"
         :any-modal-open="anyModalOpen"
         :ambiguous-skip-targets="lastAmbiguousSkipTargets"
         :unsupported-staging-sources="unsupportedStagingSources"
         @clear="clearCartSelection"
         @submit="enqueueCartToStaging"
-        @switch-to-new-batch="switchCartToNewBatch"
+        @switch-to-new-batch="chooseStagingBatch('')"
       />
     </template>
 
@@ -685,6 +694,12 @@ const pendingPeerDuplicateRetry = ref<
   | { kind: 'whole_creator'; creatorId: number; source: string; subscriptionId: number; creatorName: string; batchId?: string }
   | null
 >(null);
+// Do not revive an override after navigating away and back. A reload of the
+// same subscription after enqueue must still preserve its confirmed receipt.
+let stagingContextVersion = 0;
+watch([viewMode, selectedSubscriptionId, selectedDetailSource], () => {
+  stagingContextVersion += 1;
+}, { flush: 'sync' });
 
 // Sidebar filters
 const activeCreatorGroup = ref<CreatorGroupMode>('owned');
@@ -718,6 +733,8 @@ const backlogProgressText = ref('');
 const backlogPreview = ref<UpstreamBacklogPreviewResult | null>(null);
 
 const loading = ref(false);
+// A nested loadAll can finish before the batch list and peer receipt settle.
+const enqueuing = ref(false);
 const syncing = ref(false);
 const scanningIndex = ref(false);
 const confirming = ref(false);
@@ -811,9 +828,13 @@ const unsupportedStagingSources = computed<ReadonlySet<string>>(
   () => new Set(sources.value.filter((s) => s.supportsAutomatedStaging === false).map((s) => s.source))
 );
 const busy = computed(
-  () => loading.value || syncing.value || scanningIndex.value || confirming.value || backlogLoading.value || backlogWorking.value
+  () => loading.value || enqueuing.value || syncing.value || scanningIndex.value || confirming.value || backlogLoading.value || backlogWorking.value
 );
 const viewActionsBlocked = computed(() => busy.value || sourceMismatch.value);
+const peerRetryBlocked = computed(() => {
+  const retry = pendingPeerDuplicateRetry.value;
+  return viewActionsBlocked.value || (retry?.kind === 'entries' && retry.entryIds.some(id => cartSelection.value.get(id)?.needsReview));
+});
 const detailActionsBlocked = computed(() => busy.value || detailStale.value);
 
 const ownedOverviewItems = computed(() => overview.value.filter((item) => isOwnedItem(item)));
@@ -959,9 +980,11 @@ function handleSetCartEntries(payload: { items: RadarCartItem[]; checked: boolea
 
 const lastAmbiguousSkipTargets = ref<SkippedAmbiguousStagingTarget[]>([]);
 
-function switchCartToNewBatch() {
-  targetStagingBatchId.value = '';
-  clearPendingPeerDuplicateState();
+function chooseStagingBatch(batchId: string) {
+  if (enqueuing.value || batchId === targetStagingBatchId.value) return;
+  // Only an explicit change cancels the override. Keep the receipt visible.
+  targetStagingBatchId.value = batchId;
+  pendingPeerDuplicateRetry.value = null;
 }
 
 function clearCartSelection() {
@@ -1803,19 +1826,28 @@ function isPeerDuplicateError(cause: unknown): boolean {
   return false;
 }
 
+function beginEnqueue() {
+  enqueuing.value = true;
+  error.value = '';
+  notice.value = '';
+  clearPendingPeerDuplicateState();
+  const context = stagingContextVersion;
+  return (entries: SkippedPeerInFlightEntry[], retry: NonNullable<typeof pendingPeerDuplicateRetry.value>) => {
+    lastPeerSkipEntries.value = entries;
+    pendingPeerDuplicateRetry.value = context === stagingContextVersion ? retry : null;
+  };
+}
+
 async function enqueueSelectedToStaging(
   entryIds: number[],
   explicitSource?: string | null,
   options: { allowPeerDuplicate?: boolean; batchId?: string } = {}
 ) {
-  if (entryIds.length === 0 || sourceMismatch.value || (explicitSource === undefined && detailStale.value)) return;
+  if (enqueuing.value || entryIds.length === 0 || sourceMismatch.value || (explicitSource === undefined && detailStale.value)) return;
   // Critical mixed-source cart fix: explicitSource === null means multi-source cart -> OMIT `source`!
   const resolvedSource = explicitSource === null ? undefined : (explicitSource ?? reconciliation.value?.source);
   const effectiveBatchId = options.batchId !== undefined ? options.batchId : targetStagingBatchId.value;
-  loading.value = true;
-  error.value = '';
-  notice.value = '';
-  clearPendingPeerDuplicateState();
+  const recordPeerSkip = beginEnqueue();
   try {
     const res = await createOrAppendUpstreamStagingBatch({
       ...(effectiveBatchId ? { batchId: effectiveBatchId } : {}),
@@ -1833,7 +1865,6 @@ async function enqueueSelectedToStaging(
     ]);
     removeEntryIdsFromCart(entryIds.filter((id) => !retainedIds.has(id)));
     selectConfirmedBatch(res.batch);
-    const postLoadPeerSkipEntries = skippedPeers;
     const postLoadPeerRetry =
       !options.allowPeerDuplicate && skippedPeers.length > 0
         ? {
@@ -1861,24 +1892,20 @@ async function enqueueSelectedToStaging(
       '）。';
     if (res.createdCount > 0) lastEnqueuedBatchId.value = res.batch.id;
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
-    if (postLoadPeerRetry) {
-      lastPeerSkipEntries.value = postLoadPeerSkipEntries;
-      pendingPeerDuplicateRetry.value = postLoadPeerRetry;
-    }
+    if (postLoadPeerRetry) recordPeerSkip(skippedPeers, postLoadPeerRetry);
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '加入转存批次失败';
     if (!options.allowPeerDuplicate && isPeerDuplicateError(cause)) {
-      lastPeerSkipEntries.value = extractPeerSkipEntriesFromError(cause);
-      pendingPeerDuplicateRetry.value = {
+      recordPeerSkip(extractPeerSkipEntriesFromError(cause), {
         kind: 'entries',
         entryIds: [...entryIds],
         explicitSource,
         batchId: effectiveBatchId || undefined
-      };
+      });
     }
   } finally {
-    loading.value = false;
+    enqueuing.value = false;
   }
 }
 
@@ -1902,7 +1929,7 @@ async function enqueueWholeCreatorToStaging(
     target?: { creatorId: number; source: string; subscriptionId: number; creatorName: string };
   } = {}
 ) {
-  if (sourceMismatch.value) return;
+  if (enqueuing.value || sourceMismatch.value) return;
   if (!options.target && detailStale.value) return;
   const resolvedTarget =
     options.target ??
@@ -1918,10 +1945,7 @@ async function enqueueWholeCreatorToStaging(
   const { creatorId: targetCreatorId, source: targetSource, creatorName: targetCreatorName, subscriptionId: targetSubscriptionId } =
     resolvedTarget;
   const effectiveBatchId = options.batchId !== undefined ? options.batchId : targetStagingBatchId.value;
-  loading.value = true;
-  error.value = '';
-  notice.value = '';
-  clearPendingPeerDuplicateState();
+  const recordPeerSkip = beginEnqueue();
   try {
     const res = await createOrAppendUpstreamStagingBatch({
       ...(effectiveBatchId ? { batchId: effectiveBatchId } : {}),
@@ -1948,7 +1972,6 @@ async function enqueueWholeCreatorToStaging(
       .map((item) => item.entryId);
     removeEntryIdsFromCart(creatorEntryIds);
     selectConfirmedBatch(res.batch);
-    const postLoadPeerSkipEntries = skippedPeers;
     const postLoadPeerRetry =
       !options.allowPeerDuplicate && skippedPeers.length > 0
         ? {
@@ -1972,32 +1995,28 @@ async function enqueueWholeCreatorToStaging(
       '）。';
     if (res.createdCount > 0) lastEnqueuedBatchId.value = res.batch.id;
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
-    if (postLoadPeerRetry) {
-      lastPeerSkipEntries.value = postLoadPeerSkipEntries;
-      pendingPeerDuplicateRetry.value = postLoadPeerRetry;
-    }
+    if (postLoadPeerRetry) recordPeerSkip(skippedPeers, postLoadPeerRetry);
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '整位博主加入转存批次失败';
     if (!options.allowPeerDuplicate && isPeerDuplicateError(cause)) {
-      lastPeerSkipEntries.value = extractPeerSkipEntriesFromError(cause);
-      pendingPeerDuplicateRetry.value = {
+      recordPeerSkip(extractPeerSkipEntriesFromError(cause), {
         kind: 'whole_creator',
         creatorId: targetCreatorId,
         source: targetSource,
         subscriptionId: targetSubscriptionId,
         creatorName: targetCreatorName,
         batchId: effectiveBatchId || undefined
-      };
+      });
     }
   } finally {
-    loading.value = false;
+    enqueuing.value = false;
   }
 }
 
 async function retryPendingPeerDuplicateOverride() {
   const retry = pendingPeerDuplicateRetry.value;
-  if (!retry) return;
+  if (!retry || peerRetryBlocked.value) return;
   clearPendingPeerDuplicateState();
   if (retry.kind === 'entries') {
     await enqueueSelectedToStaging(retry.entryIds, retry.explicitSource, {
