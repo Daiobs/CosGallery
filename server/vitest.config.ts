@@ -14,6 +14,7 @@ const defaultMaxWorkers =
 const isCi = process.env.CI === 'true' || process.env.CI === '1';
 
 export default defineConfig({
+  envDir: false,
   root: __dirname,
   test: {
     include: ['test/**/*.test.ts'],

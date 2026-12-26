@@ -1,3 +1,5 @@
+// Vitest's test.env applies to workers. Isolate the coordinator before migration imports env.ts.
+import './setup-worker-env.js';
 import { DatabaseSync } from 'node:sqlite';
 
 import {

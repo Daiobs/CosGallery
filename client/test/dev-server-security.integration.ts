@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { afterEach, expect, it } from 'vitest';
-import { createServer, type ViteDevServer } from 'vite';
+import { createServer, loadConfigFromFile, type ViteDevServer } from 'vite';
 import vue from '@vitejs/plugin-vue';
 import { developmentFileAllow, developmentFileDeny, privateDevelopmentFiles, resolveDevelopmentHost } from '../dev-server-security';
 
@@ -24,6 +24,13 @@ afterEach(async () => {
     if (!root.startsWith(path.join(os.tmpdir(), 'cosgallery-vite-boundary-'))) throw new Error('Unexpected fixture root');
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+it('does not load operator env files or bind to a development host in unit tests', async () => {
+  const root = path.resolve(import.meta.dirname, '..');
+  const loaded = await loadConfigFromFile({ command: 'serve', mode: 'test' }, path.join(root, 'vite.config.ts'), root);
+  expect(loaded?.config.envDir).toBe(false);
+  expect(loaded?.config.server?.host).toBe('127.0.0.1');
 });
 
 it('uses loopback unless an operator explicitly selects a listen IP', () => {

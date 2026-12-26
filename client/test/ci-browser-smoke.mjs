@@ -25,6 +25,8 @@ try {
   });
   assert.notEqual(selectedPort, 4141);
   server = await createServer({ server: { host: '127.0.0.1', port: selectedPort, strictPort: true, open: false, hmr: false }, logLevel: 'error' });
+  assert.equal(server.config.envDir, false, 'browser smoke must not load operator env files');
+  assert.equal(server.config.server.host, '127.0.0.1');
   await server.listen();
   port = server.httpServer.address().port;
   assert.notEqual(port, 4141);

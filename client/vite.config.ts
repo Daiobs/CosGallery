@@ -83,14 +83,15 @@ export function recoveryFileProtection(backupRoot: string): Plugin {
 
 export default defineConfig(async ({ command, mode }) => {
   const buildInfo = createBuildInfo();
-  const env = loadEnv(mode, repositoryRoot, '');
+  // Both programmatic loadEnv and Vite's own envDir must ignore operator files in tests.
+  const isVitest = process.env.VITEST === 'true';
+  const envDir: string | false = isVitest ? false : repositoryRoot;
+  const env = loadEnv(mode, envDir, '');
   const backupRoot = path.resolve(repositoryRoot, env.BACKUP_ROOT ?? 'data_backup');
   const devServerPort = Number.parseInt(env.DEV_SERVER_PORT ?? '4140', 10);
   const devClientPort = Number.parseInt(env.DEV_CLIENT_PORT ?? '4141', 10);
-  const devHost = resolveDevelopmentHost(env.DEV_CLIENT_HOST);
-  const isVitest = process.env.VITEST === 'true';
-  // ci-browser-smoke sets VITEST=true only to skip dev port probing while running
-  // Vite in development mode for real browser rendering (which needs virtual:uno.css).
+  const devHost = isVitest ? '127.0.0.1' : resolveDevelopmentHost(env.DEV_CLIENT_HOST);
+  // The isolated browser smoke also uses VITEST=true but needs virtual:uno.css.
   const isVitestUnitRun = isVitest && mode === 'test';
   const resolvedDevClientPort = command === 'serve' && !isVitest ? await resolveDevClientPort(devClientPort, devHost) : devClientPort;
   const nodeEnvironmentTestGlobs = [
@@ -100,7 +101,7 @@ export default defineConfig(async ({ command, mode }) => {
   ];
 
   return {
-    envDir: repositoryRoot,
+    envDir,
     define: {
       __APP_VERSION__: JSON.stringify(appPackage.version),
       __BUILD_INFO__: JSON.stringify(buildInfo),

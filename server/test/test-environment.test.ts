@@ -39,6 +39,21 @@ it('installs isolated defaults before application setup reads configuration', ()
   expect(initialEnvironmentFile).toBe(path.join(root, 'test.env'));
 });
 
+it('isolates the Vitest coordinator before its first migration import', async () => {
+  fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-test-environment-'));
+  const file = path.join(fixtureRoot, 'caller.env');
+  await fs.writeFile(file, 'SCAN_DISCOVERY_CONCURRENCY=0\n');
+  vi.stubEnv('NODE_ENV', 'production');
+  vi.stubEnv('APP_ENV_FILE', file);
+  vi.stubEnv('SCAN_DISCOVERY_CONCURRENCY', undefined);
+  vi.resetModules();
+  await import('./global-setup.js');
+  const { appConfig, environmentFile } = await import('../src/config/env.js');
+  expect(appConfig.nodeEnv).toBe('test');
+  expect(environmentFile).toBe(path.join(os.tmpdir(), `foldergram-vitest-${process.pid}`, 'test.env'));
+  expect(process.env.SCAN_DISCOVERY_CONCURRENCY).toBeUndefined();
+});
+
 it.each(['test', 'production'] as const)('keeps actual %s configuration inside the fixture despite inherited paths', async nodeEnv => {
   fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cosgallery-test-environment-'));
   const root = path.join(fixtureRoot, 'isolated');
