@@ -14,7 +14,7 @@
           >
             {{ syncing ? '检查中…' : '检查上游' }}
           </button>
-          <div ref="maintenanceMenuContainerRef" class="relative">
+          <div ref="maintenanceMenuContainerRef" class="relative" @keydown="onMenuKeydown">
             <button
               type="button"
               class="btn-ghost px-2.5 py-1.5 text-xs"
@@ -22,19 +22,21 @@
               aria-haspopup="menu"
               :aria-expanded="showMaintenanceMenu"
               data-test="radar-maintenance-menu-btn"
-              @click="showMaintenanceMenu = !showMaintenanceMenu"
+              @click="toggleMaintenanceMenu"
             >
               更多维护 ▾
             </button>
             <div
               v-if="showMaintenanceMenu"
               role="menu"
+              aria-label="更多维护"
               data-test="radar-maintenance-menu"
               class="absolute right-0 z-30 mt-1.5 w-60 max-w-[80vw] rounded-lg border border-border bg-surface p-1.5 text-xs shadow-lg"
             >
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
                 :disabled="busy"
                 data-test="feed-refresh-btn"
@@ -46,6 +48,7 @@
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
                 :disabled="viewActionsBlocked || !hasConfiguredDomain || overview.length === 0"
                 data-test="force-full-sync-btn"
@@ -56,6 +59,7 @@
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
                 :disabled="busy"
                 data-test="toggle-config-btn"
@@ -66,6 +70,7 @@
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
                 :disabled="viewActionsBlocked || !hasConfiguredDomain"
                 data-test="open-cold-start-btn"
@@ -76,6 +81,7 @@
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover disabled:opacity-45"
                 :disabled="viewActionsBlocked || ownedOverviewItems.length === 0"
                 data-test="open-global-backlog-btn"
@@ -92,6 +98,7 @@
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full rounded-md px-2.5 py-2 text-left hover:bg-surface-hover"
                 data-test="radar-help-btn"
                 @click="showMaintenanceMenu = false; showHelpModal = true"
@@ -546,7 +553,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onMounted, ref, watch } from 'vue';
+import { useUpstreamActionMenu } from '../composables/useUpstreamActionMenu';
 import { RouterLink } from 'vue-router';
 
 import { RequestError } from '../api/http';
@@ -688,8 +696,10 @@ const targetStagingBatchId = ref('');
 const lastEnqueuedBatchId = ref<string | null>(null);
 
 // Progressive disclosure modals & menus
-const showMaintenanceMenu = ref(false);
-const maintenanceMenuContainerRef = ref<HTMLElement | null>(null);
+const {
+  open: showMaintenanceMenu, container: maintenanceMenuContainerRef, toggle: toggleMaintenanceMenu,
+  onKeydown: onMenuKeydown, onOutsideClick: handleDocumentClick
+} = useUpstreamActionMenu();
 const showHelpModal = ref(false);
 const showConfig = ref(false);
 const showColdStart = ref(false);
@@ -1487,20 +1497,6 @@ function retrySelectCurrentCreator() {
     ...(selectedDetailSource.value ? { source: selectedDetailSource.value } : {}),
     ...(selectedSubscriptionId.value !== null ? { subscriptionId: selectedSubscriptionId.value } : {})
   });
-}
-
-function handleDocumentClick(event: MouseEvent) {
-  if (!showMaintenanceMenu.value) return;
-  const target = event.target;
-  if (!(target instanceof Node) || !maintenanceMenuContainerRef.value?.contains(target)) {
-    showMaintenanceMenu.value = false;
-  }
-}
-
-function handleDocumentKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && showMaintenanceMenu.value) {
-    showMaintenanceMenu.value = false;
-  }
 }
 
 function clearFeedbackMessages(options: { preserveSourceError?: boolean } = {}) {
@@ -2553,10 +2549,6 @@ async function removeCurrentSubscription() {
 }
 
 onMounted(() => {
-  if (typeof document !== 'undefined') {
-    document.addEventListener('click', handleDocumentClick);
-    document.addEventListener('keydown', handleDocumentKeydown);
-  }
   void Promise.all([loadAll(), loadStagingBatchesQuiet()]);
 });
 
@@ -2564,17 +2556,6 @@ onActivated(() => {
   const nextDirty = getAdmissionPipelineDirtyVersion('radar');
   if (nextDirty !== seenPipelineDirtyVersion && !busy.value) {
     void Promise.all([loadAll(), loadStagingBatchesQuiet()]);
-  }
-});
-
-onDeactivated(() => {
-  showMaintenanceMenu.value = false;
-});
-
-onBeforeUnmount(() => {
-  if (typeof document !== 'undefined') {
-    document.removeEventListener('click', handleDocumentClick);
-    document.removeEventListener('keydown', handleDocumentKeydown);
   }
 });
 </script>

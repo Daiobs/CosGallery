@@ -19,20 +19,21 @@
           >
             {{ loading ? '刷新中...' : '刷新状态' }}
           </button>
-          <div ref="moreMenuContainerRef" class="relative">
+          <div ref="moreMenuContainerRef" class="relative" @keydown="onMenuKeydown">
             <button
               type="button"
               class="btn-ghost text-xs"
               :aria-expanded="showMoreMenu"
               aria-haspopup="menu"
               data-test="staging-more-menu-btn"
-              @click="showMoreMenu = !showMoreMenu"
+              @click="toggleMoreMenu"
             >
               更多设置 ▾
             </button>
             <div
               v-if="showMoreMenu"
               role="menu"
+              aria-label="更多设置"
               data-test="staging-more-menu"
               class="absolute right-0 z-30 mt-1.5 w-52 rounded-lg border border-border bg-surface p-1.5 text-xs shadow-lg"
             >
@@ -40,6 +41,7 @@
                 v-if="!needsSetup"
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover"
                 :disabled="working"
                 data-test="open-staging-env-btn"
@@ -50,6 +52,7 @@
               <RouterLink
                 :to="{ name: 'settings', hash: '#archive-bridge-token' }"
                 role="menuitem"
+                tabindex="-1"
                 class="block rounded-md px-2.5 py-2 no-underline hover:bg-surface-hover"
                 data-test="goto-bridge-token-settings-link"
                 @click="showMoreMenu = false"
@@ -59,6 +62,7 @@
               <button
                 type="button"
                 role="menuitem"
+                tabindex="-1"
                 class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left hover:bg-surface-hover"
                 data-test="open-delivery-cache-btn"
                 @click="openDeliveryCacheModal"
@@ -256,6 +260,7 @@
 
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
+import { useUpstreamActionMenu } from '../composables/useUpstreamActionMenu';
 import { RouterLink, useRouter } from 'vue-router';
 
 import {
@@ -336,8 +341,10 @@ const error = ref('');
 
 const showEnvModal = ref(false);
 const showDeliveryCacheModal = ref(false);
-const showMoreMenu = ref(false);
-const moreMenuContainerRef = ref<HTMLElement | null>(null);
+const {
+  open: showMoreMenu, container: moreMenuContainerRef, toggle: toggleMoreMenu,
+  onKeydown: onMenuKeydown, onOutsideClick: handleDocumentClick
+} = useUpstreamActionMenu();
 
 const batches = ref<UpstreamStagingBatchView[]>([]);
 const deliveries = ref<UpstreamDeliveryCacheView[]>([]);
@@ -400,20 +407,6 @@ function openDeliveryCacheModal() {
     notice.value = '';
   }
   showDeliveryCacheModal.value = true;
-}
-
-function handleDocumentClick(event: MouseEvent) {
-  if (!showMoreMenu.value) return;
-  const target = event.target;
-  if (!(target instanceof Node) || !moreMenuContainerRef.value?.contains(target)) {
-    showMoreMenu.value = false;
-  }
-}
-
-function handleDocumentKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && showMoreMenu.value) {
-    showMoreMenu.value = false;
-  }
 }
 
 const cleanupPage = ref<CleanupFailurePage>();
@@ -1420,8 +1413,6 @@ onMounted(() => {
   if (typeof document !== 'undefined') {
     window.addEventListener('focus', checkPluginReceipts);
     document.addEventListener('visibilitychange', checkPluginReceipts);
-    document.addEventListener('click', handleDocumentClick);
-    document.addEventListener('keydown', handleDocumentKeydown);
   }
   void refreshAll();
 });
@@ -1438,7 +1429,6 @@ onActivated(() => {
 
 onDeactivated(() => {
   invalidateCleanupRead();
-  showMoreMenu.value = false;
 });
 
 onBeforeUnmount(() => {
@@ -1447,8 +1437,6 @@ onBeforeUnmount(() => {
   if (typeof document !== 'undefined') {
     window.removeEventListener('focus', checkPluginReceipts);
     document.removeEventListener('visibilitychange', checkPluginReceipts);
-    document.removeEventListener('click', handleDocumentClick);
-    document.removeEventListener('keydown', handleDocumentKeydown);
   }
   if (batchUnpackProgress.value?.active) {
     batchUnpackProgress.value = {

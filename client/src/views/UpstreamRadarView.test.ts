@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import UpstreamRadarView from './UpstreamRadarView.vue';
 import { UPSTREAM_RADAR_UPDATED_EVENT, getAdmissionPipelineDirtyVersion } from '../utils/admission-pipeline-events';
 
-async function mountRadar() {
+async function mountRadar(attachTo?: HTMLElement) {
   const StagingStub = defineComponent({ template: '<div data-test="staging-route-stub">Staging</div>' });
   const Shell = defineComponent({
     components: { RouterView },
@@ -28,7 +28,7 @@ async function mountRadar() {
   });
   await router.push('/creator-admission/radar');
   await router.isReady();
-  const wrapper = mount(RouterView, { global: { plugins: [router] } });
+  const wrapper = mount(RouterView, { attachTo, global: { plugins: [router] } });
   await flushPromises();
   return { wrapper, router };
 }
@@ -1872,6 +1872,47 @@ describe('UpstreamRadarView', () => {
     });
     expect((wrapper.get('[data-test="staging-check-2"]').element as HTMLInputElement).checked).toBe(false);
     wrapper.unmount();
+  });
+
+  it('navigates enabled maintenance actions and returns focus from the menu and source dialog', async () => {
+    apiMocks.fetchUpstreamOverview.mockResolvedValue({ items: [] });
+    const { wrapper } = await mountRadar(document.body);
+    const trigger = wrapper.get<HTMLButtonElement>('[data-test=radar-maintenance-menu-btn]');
+    const press = async (key: string) => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      await flushPromises();
+    };
+    try {
+      trigger.element.focus();
+      await press('ArrowUp');
+      expect(document.activeElement).toBe(wrapper.get('[data-test=radar-help-btn]').element);
+      await press('ArrowDown');
+      expect(document.activeElement).toBe(wrapper.get('[data-test=feed-refresh-btn]').element);
+      expect(wrapper.get('[data-test=force-full-sync-btn]').attributes('disabled')).toBeDefined();
+      await press('ArrowDown');
+      const settings = wrapper.get<HTMLButtonElement>('[data-test=toggle-config-btn]');
+      expect(document.activeElement).toBe(settings.element);
+      settings.element.click();
+      await flushPromises();
+      expect(trigger.attributes('aria-expanded')).toBe('false');
+      expect(document.activeElement).toBe(wrapper.get('[data-test=source-config-panel]').element);
+      await press('Escape');
+      expect(document.activeElement).toBe(trigger.element);
+
+      await trigger.trigger('click');
+      await flushPromises();
+      expect(document.activeElement).toBe(wrapper.get('[data-test=feed-refresh-btn]').element);
+      await press('End');
+      expect(document.activeElement).toBe(wrapper.get('[data-test=radar-help-btn]').element);
+      await press('Home');
+      expect(document.activeElement).toBe(wrapper.get('[data-test=feed-refresh-btn]').element);
+      await press('Escape');
+      expect(document.activeElement).toBe(trigger.element);
+      expect(apiMocks.triggerUpstreamSync).not.toHaveBeenCalled();
+      expect(apiMocks.updateUpstreamSource).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it('Round 1 P2-3: dismisses maintenance and detail-panel dropdown menus on Escape/outside click and enforces mutual exclusion across detail menus', async () => {

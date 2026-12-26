@@ -58,7 +58,7 @@ function scanBatch(size: number) {
   };
 }
 
-async function mountStagingView(keepAlive = false) {
+async function mountStagingView(keepAlive = false, attachTo?: HTMLElement) {
   const StubView = defineComponent({ template: '<div data-test="other-view">Other</div>' });
   const ShellView = defineComponent({
     components: { RouterView },
@@ -87,6 +87,7 @@ async function mountStagingView(keepAlive = false) {
   await router.push('/creator-admission/staging');
   await router.isReady();
   const wrapper = mount(RouterView, {
+    attachTo,
     global: { plugins: [router] }
   });
   await flushPromises();
@@ -1236,6 +1237,38 @@ describe('UpstreamStagingView', () => {
     expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('已停止后续解包：已处理 1 / 3 个（成功 1 · 失败 0）');
     expect(wrapper.get('[data-test="unpack-queue-summary"]').text()).toContain('待解 2 · 已解包待入库 1');
     wrapper.unmount();
+  });
+
+  it('moves between settings, link and cache by keyboard without starting a scan or saving changes', async () => {
+    const { wrapper } = await mountStagingView(false, document.body);
+    const scans = apiMocks.scanUpstreamUnpackInbox.mock.calls.length;
+    const get = (id: string) => wrapper.get<HTMLElement>(`[data-test="${id}"]`);
+    const trigger = get('staging-more-menu-btn');
+    try {
+      trigger.element.focus();
+      await trigger.trigger('keydown', { key: 'ArrowDown' });
+      await flushPromises();
+      expect(document.activeElement).toBe(get('open-staging-env-btn').element);
+      await get('open-staging-env-btn').trigger('keydown', { key: 'ArrowDown' });
+      expect(document.activeElement).toBe(get('goto-bridge-token-settings-link').element);
+      await get('goto-bridge-token-settings-link').trigger('keydown', { key: 'ArrowDown' });
+      expect(document.activeElement).toBe(get('open-delivery-cache-btn').element);
+      await get('open-delivery-cache-btn').trigger('click');
+      await flushPromises();
+      expect(document.activeElement).toBe(get('staging-panel-deliveries').element);
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      await flushPromises();
+      expect(document.activeElement).toBe(trigger.element);
+      await trigger.trigger('click');
+      await flushPromises();
+      await get('open-staging-env-btn').trigger('keydown', { key: 'Tab' });
+      expect(trigger.attributes('aria-expanded')).toBe('false');
+      expect(apiMocks.scanUpstreamUnpackInbox).toHaveBeenCalledTimes(scans);
+      expect(apiMocks.saveUpstreamUnpackSettings).not.toHaveBeenCalled();
+      expect(apiMocks.invalidateUpstreamDelivery).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it('Round 1 P1-1 & P2-3: shows modal errors/notices inside env and delivery-cache modals, clears stale feedback on open, and closes more-menu on Escape/outside click', async () => {
