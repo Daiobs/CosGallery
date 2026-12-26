@@ -191,6 +191,18 @@ describe('router', () => {
     expect(router.options.scrollBehavior!(router.resolve('/library?rating=R18'), router.resolve('/library'), { left: 0, top: 800 })).toBe(false);
     expect(router.options.scrollBehavior!(router.resolve('/archive-catalog?manageCreator=1&manageTab=profile'), router.resolve('/archive-catalog'), null)).toBe(false);
   });
+  it('marks only saved returns from local admission, without reviving that focus on reload or a new visit', () => {
+    const back = router.resolve('/archive-catalog?rosterPage=2');
+    const admission = router.resolve('/creator-admission/local/42?batch=test');
+    const saved = { left: 0, top: 1750 };
+    expect(router.options.scrollBehavior!(back, admission, saved)).toEqual(saved);
+    expect(back.meta.rosterReturn).toEqual({ path: '/creator-admission/local/42', top: 1750 });
+    const next = router.resolve(back.fullPath);
+    router.options.scrollBehavior!(next, router.resolve('/'), saved);
+    expect(next.meta.rosterReturn).toBeUndefined();
+    router.options.scrollBehavior!(next, admission, null);
+    expect(next.meta.rosterReturn).toBeUndefined();
+  });
   it('generates numeric library routes and replaces old canonical URLs without a loop', async () => {
     expect(router.options.scrollBehavior!(router.resolve('/library/166?loaded=2'), router.resolve('/library/166'), null)).toBe(false);
     expect(router.resolve({ name: 'canonical-creator', params: { creatorId: '166' } }).fullPath).toBe('/library/166');

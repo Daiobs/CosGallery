@@ -253,6 +253,22 @@ function created(id:number){void selectPanel(String(id),'overview',true);}
 async function changed(){await load();emit('changed');}
 // The panel also emits changed on successful deletion, which owns the single refresh.
 async function deleted(){await selectPanel('','overview',true);notice.value='已删除博主及预览范围内的资料；未删除本地文件。';}
+// On Back from “去入库”, the router tries to scroll before the async cards exist.
+// Reuse that history entry only for its first read and only if the link still exists.
+watch(payload, () => {
+  if (loadGeneration !== 1 || route?.path !== '/archive-catalog' || route.query.workspace === 'resources'
+      || panelSelection.value || document.activeElement !== document.body) return;
+  const position = route.meta.rosterReturn as { path: string; top: number } | undefined;
+  // Forward to a fresh catalog can have a saved position too, without this departure link.
+  if (!position || router.options.history.state.forward !== position.path) return;
+  const href = router.resolve(position.path).href;
+  const link = Array.from(listTop.value?.querySelectorAll<HTMLAnchorElement>('a.admit') ?? [])
+    .find(anchor => anchor.getAttribute('href') === href);
+  if (!link) return;
+  window.scrollTo(0, position.top);
+  link.focus();
+}, { flush: 'post', once: true });
+
 defineExpose({refresh:()=>load()});
 onMounted(()=>{void load(false);});
 onBeforeUnmount(()=>{disposed=true;clearQueryTimer();invalidateLoad();removeGuard?.();});

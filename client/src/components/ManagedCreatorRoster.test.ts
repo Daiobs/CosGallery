@@ -91,6 +91,39 @@ describe('managed roster UI',()=>{
     expect(api.fetchManagedCreatorEditingState).not.toHaveBeenCalled();
     expect(api.saveManagedCreatorDirectories).not.toHaveBeenCalled();
   });
+  it.each(['back', 'typing', 'missing', 'new-entry', 'reload', 'forward'])('respects the saved admission link and current intent after an async roster read (%s)', async mode => {
+    const history = createMemoryHistory();
+    const router = createRouter({ history, routes: [
+      { path: '/archive-catalog', component: ManagedCreatorRoster },
+      { path: '/creator-admission/local/:creatorId', component: { template: '<div />' } }
+    ] });
+    await router.push({ path: '/archive-catalog', query: { rosterPage: '2' }, state: {
+      forward: mode === 'new-entry' || mode === 'forward' ? null : '/creator-admission/local/42', scroll: { top: 1750, left: 0 }
+    } });
+    if (mode !== 'new-entry' && mode !== 'reload') {
+      router.currentRoute.value.meta.rosterReturn = { path: '/creator-admission/local/42', top: 1750 };
+    }
+    const result = deferred<ArchiveCatalogCreatorsPayload>();
+    vi.mocked(fetchArchiveCatalog).mockReturnValueOnce(result.promise);
+    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const w = mount(ManagedCreatorRoster, { attachTo: document.body, global: { plugins: [router] } });
+    const input = w.get('.roster-filters input').element as HTMLInputElement;
+    if (mode === 'typing') input.focus();
+    expect(scroll).not.toHaveBeenCalled();
+    result.resolve({ ...payload, page: 2, items: [{ ...creator, id: mode === 'missing' ? 52 : 42 }] });
+    await flushPromises();
+    if (mode === 'back') {
+      expect.soft(scroll).toHaveBeenCalledWith(0, 1750);
+      expect.soft(document.activeElement).toBe(w.get('a.admit').element);
+    } else {
+      expect(scroll).not.toHaveBeenCalled();
+      expect(document.activeElement).not.toBe(w.get('a.admit').element);
+      if (mode === 'typing') expect(document.activeElement).toBe(input);
+    }
+    await w.vm.refresh();
+    await flushPromises();
+    expect(scroll).toHaveBeenCalledTimes(mode === 'back' ? 1 : 0);
+  });
   it('hides rows and counts on a failed page read and retries the requested page once', async () => {
     const w = mountRoster();
     await flushPromises();

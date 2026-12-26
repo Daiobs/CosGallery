@@ -323,6 +323,10 @@ export const router = createRouter({
     }
 
     if (savedPosition) {
+      // Route meta lives for this navigation only. A reload can retain stale history.forward.
+      if (to.name === 'archive-catalog' && from.name === 'local-admission') {
+        to.meta.rosterReturn = { path: from.path, top: savedPosition.top };
+      }
       return savedPosition;
     }
 
