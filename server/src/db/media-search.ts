@@ -1061,6 +1061,7 @@ export function searchVisiblePostMatches(
   const candidateIdList = [...candidatePostIds];
 
   // Phase 2: Exact ranking & exact same-row multi-token verification ONLY on candidate posts.
+  // Keep rowid lookups for the candidate IDs. SQLite can otherwise walk the entire visible-time index.
   const postRows = database
     .prepare(
       `
@@ -1074,7 +1075,7 @@ export function searchVisiblePostMatches(
         LOWER(folders.name) AS folderNameLc,
         LOWER(folders.slug) AS folderSlugLc,
         LOWER(folders.folder_path) AS folderPathLc
-      FROM posts
+      FROM posts NOT INDEXED
       INNER JOIN folders ON folders.id = posts.folder_id
       WHERE posts.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
         AND ${visiblePostWhereSql}
