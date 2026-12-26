@@ -419,6 +419,7 @@ export interface UpstreamRadarOverviewItem {
   lastModifiedGmt: string | null;
   lastUpdateNote: string | null;
   lastSyncedAt: string | null;
+  lastUnparsedLineCount?: number;
   circuitBreakerTripped: boolean;
   circuitBreakerReason: string | null;
   counts: CreatorReconciliationCounts;
