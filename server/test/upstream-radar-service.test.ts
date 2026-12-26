@@ -2587,6 +2587,49 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
     return { service, subscriptionId: sub! };
   }
 
+  it('keeps the upstream volume label separate from a reused local title and preserves subscription order', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const { service, subscriptionId } = seedPendingRadar(db);
+      db.exec(`UPDATE upstream_catalog_entries SET clean_title='Existing', raw_title='Existing', source_order_label='VOL.01';
+               INSERT INTO folders(id,slug,name,folder_path,role) VALUES(1,'synth','Synth','Synth','normal');
+               INSERT INTO posts(id,folder_id,source_path,sort_timestamp) VALUES(1,1,'Synth/Existing',1);
+               INSERT INTO images(id,folder_id,filename,extension,relative_path,absolute_path,file_size,width,height,
+                 mime_type,checksum_or_fingerprint,mtime_ms,first_seen_at,sort_timestamp,thumbnail_path,preview_path)
+                 VALUES(1,1,'1.jpg','.jpg','Synth/Existing/1.jpg','/fixture/Synth/Existing/1.jpg',10,10,10,
+                   'image/jpeg','fp',1,'now',1,'t','p');
+               INSERT INTO post_items(post_id,image_id,position) VALUES(1,1,1);
+               UPDATE archive_catalog_local_creator_folders SET gallery_folder_id=1;
+               UPDATE archive_catalog_local_works SET post_id=1;
+               INSERT INTO archive_catalog_creators(id,canonical_name,normalized_name,seed_source,seed_source_creator_id)
+                 VALUES(2,'Other','other','fixture','two');
+               INSERT INTO upstream_sources(source,adapter_kind,display_name,enabled,mirror_domains_json,active_domain,
+                 category_slugs_json,excluded_category_ids_json,created_at,updated_at)
+                 VALUES('costuan','wordpress-zibll','Site B',1,'["other.example"]','other.example','[]','[]','now','now');
+               INSERT INTO upstream_subscriptions(id,source,creator_id,source_collection_id,wp_post_id,
+                 collection_title,is_active,created_at,updated_at)
+                 VALUES(22,'ecytt',2,'post:9102',9102,'Other',1,'now','now'),
+                       (33,'costuan',1,'post:9103',9103,'Synth',1,'now','now');
+               INSERT INTO upstream_catalog_entries(subscription_id,source,entry_key,source_order,source_order_label,
+                 raw_title,clean_title,content_hash)
+                 VALUES(33,'costuan','ord:2',2,'VOL.02','Existing','Existing','two')`);
+      const ids = [subscriptionId, 22, 33];
+      const results = service.getSubscriptionsReconciliationBatch(ids);
+      expect([...results.keys()]).toEqual(ids);
+      expect(results.get(subscriptionId)?.buckets.likelyOwnedUnaccepted[0]).toMatchObject({
+        subKind: 'local_exact_match',
+        canOneClickConfirm: true
+      });
+      expect(results.get(33)?.counts.likelyOwnedConfirmable).toBe(0);
+      expect(results.get(33)?.buckets.likelyOwnedUnaccepted.some((e) => e.subKind === 'local_exact_match')).toBe(false);
+      const overview = service.getOverview();
+      expect(overview.map((row) => row.subscriptionId)).toEqual([subscriptionId, 33, 22]);
+      for (const row of overview) expect(row.counts).toEqual(results.get(row.subscriptionId)?.counts);
+    } finally {
+      db.close();
+    }
+  });
+
   it('keeps pending entries for an owned subscription even when the only Work is in trash', () => {
     const db = new DatabaseSync(':memory:');
     try {

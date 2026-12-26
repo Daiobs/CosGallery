@@ -821,6 +821,32 @@ function extractEmbeddedOrderTail(raw: string): string | null {
   return tail.length >= 2 ? tail : null;
 }
 
+// One reconciliation only. Subscriptions can share local titles, but inferred
+// aliases and upstream VOL labels can change a profile for the very same text.
+function prepareRadarTitles(creatorNames: string[], aliases: string[]) {
+  const parse = createWorkTitleParser(creatorNames);
+  const matcher = createCreatorNameMatcher([...creatorNames, ...aliases]);
+  const titles = new Map<string, ReturnType<typeof parse>>();
+  const profiles = new Map<string, NormalizedTitleProfile>();
+  return {
+    parseTitle(raw: string) {
+      const cached = titles.get(raw);
+      if (cached) return cached;
+      const title = parse(raw);
+      titles.set(raw, title);
+      return title;
+    },
+    profile(raw: string, sourceOrderLabel?: string | null) {
+      if (sourceOrderLabel != null) return buildNormalizedTitleProfile(raw, matcher, { sourceOrderLabel });
+      const cached = profiles.get(raw);
+      if (cached) return cached;
+      const profile = buildNormalizedTitleProfile(raw, matcher);
+      profiles.set(raw, profile);
+      return profile;
+    }
+  };
+}
+
 interface CanonicalDeclarationSnapshot {
   entryKey: string;
   sourceOrder: number | null;
@@ -3422,7 +3448,9 @@ export class UpstreamRadarService {
           localWorkIdsByCreatorId.set(l.creator_id, creatorWorkSet);
         }
         creatorWorkSet.add(l.work_id);
-        if (l.gallery_folder_id !== null) folderIdSet.add(l.gallery_folder_id);
+        // Only unbound copies need path resolution. Step 12 still checks every
+        // competing owner and copy in each of those folders.
+        if (l.post_id === null && l.gallery_folder_id !== null) folderIdSet.add(l.gallery_folder_id);
         let arr = localsByWorkId.get(l.work_id);
         if (!arr) {
           arr = [];
@@ -3703,6 +3731,7 @@ export class UpstreamRadarService {
       strippedKeys: Set<string>;
       candidateKeys: Set<string>;
       profiles: NormalizedTitleProfile[];
+      volumes: number[];
       dates: DateSignature[];
       tier5Tokens?: Tier5TokenProfile[];
       localMedia: EffectiveMediaCounts;
@@ -3807,7 +3836,7 @@ export class UpstreamRadarService {
       w: IndexedAuthoritativeWork,
       options?: { strictAsymmetricNonFirst?: boolean }
     ): boolean => {
-      const workVols = w.profiles.map((p) => p.volNumber).filter((v): v is number => v !== null);
+      const workVols = w.volumes;
       if (entryProfile.volNumber === null) {
         if (options?.strictAsymmetricNonFirst && workVols.some((v) => v > 1)) {
           return true;
@@ -3900,8 +3929,13 @@ export class UpstreamRadarService {
       };
     };
 
-    // Pass 1: Pure in-memory title matching & bucketing across all subscriptions
-    for (const sub of effectiveSubs) {
+    // Pass 1: group the pure matching work so only one creator's parsed titles
+    // are retained. Preserve the original order for peer grouping and output.
+    const byCreator = effectiveSubs.map((sub, position) => ({ sub, position }));
+    byCreator.sort((a, b) => a.sub.creator_id - b.sub.creator_id);
+    let tools: ReturnType<typeof prepareRadarTitles> | undefined;
+    let previousKey: string | undefined;
+    for (const { sub, position } of byCreator) {
       const adapter = getUpstreamAdapter(sub.source);
       const cfg = configBySource.get(sub.source);
       const collectionUrl = adapter && cfg ? adapter.buildCollectionUrl(cfg.activeDomain, sub.source_collection_id) : null;
@@ -3910,7 +3944,7 @@ export class UpstreamRadarService {
       const entries = entriesBySubId.get(sub.id) ?? [];
       const outlierCap = Math.max(2000, entries.length * 5);
       if (entries.length === 0) {
-        intermediates.push({
+        intermediates[position] = {
           sub,
           collectionUrl,
           localWorkCount,
@@ -3929,7 +3963,7 @@ export class UpstreamRadarService {
           hwmIgnoredCount: 0,
           pendingExactDecisions: [],
           ...(includeDetails ? { detailDecisions: [] } : {})
-        });
+        };
         continue;
       }
 
@@ -3977,7 +4011,7 @@ export class UpstreamRadarService {
             detailDecisions?.push({ kind: 'net_missing', entry, fallbackMedia });
           }
         }
-        intermediates.push({
+        intermediates[position] = {
           sub,
           collectionUrl,
           localWorkCount,
@@ -3996,19 +4030,21 @@ export class UpstreamRadarService {
           hwmIgnoredCount,
           pendingExactDecisions: [],
           detailDecisions
-        });
+        };
         continue;
       }
 
       const creatorNames = [sub.creator_name, ...(aliasesByCreatorId.get(sub.creator_id) ?? [])];
-      const parseTitle = createWorkTitleParser(creatorNames);
       const dynamicAliasPrefixes = detectFrequentSubscriptionAliasPrefixes(
         entries.map((e) => e.clean_title),
         creatorNames
       );
-      const creatorMatcher = createCreatorNameMatcher(
-        dynamicAliasPrefixes.length > 0 ? [...creatorNames, ...dynamicAliasPrefixes] : creatorNames
-      );
+      const titleKey = JSON.stringify([sub.creator_id, creatorNames, dynamicAliasPrefixes]);
+      if (!tools || previousKey !== titleKey) {
+        tools = prepareRadarTitles(creatorNames, dynamicAliasPrefixes);
+        previousKey = titleKey;
+      }
+      const { parseTitle, profile } = tools;
       const creatorSourceWorks = sourceWorksByCreatorId.get(sub.creator_id) ?? [];
 
       const sameSourceWorkByKey = new Map<string, SourceWorkRow>();
@@ -4069,7 +4105,7 @@ export class UpstreamRadarService {
             const es = strippedKeyOf(ep.exactKey);
             if (es.length >= 2) candidateKeys.add(es);
           }
-          profiles.push(buildNormalizedTitleProfile(raw, creatorMatcher));
+          profiles.push(profile(raw));
         };
         indexTitle(w.display_title);
         for (const l of locals) {
@@ -4107,6 +4143,7 @@ export class UpstreamRadarService {
           strippedKeys,
           candidateKeys,
           profiles,
+          volumes: profiles.map((p) => p.volNumber).filter((v) => v !== null),
           dates: profiles.map((p) => p.date),
           localMedia,
           locals,
@@ -4665,9 +4702,7 @@ export class UpstreamRadarService {
           }
         }
 
-        const entryProfile = buildNormalizedTitleProfile(entry.clean_title, creatorMatcher, {
-          sourceOrderLabel: entry.source_order_label
-        });
+        const entryProfile = profile(entry.clean_title, entry.source_order_label);
         const exactMatches = parsedTitle.exactKey ? (worksByExactKey.get(parsedTitle.exactKey) ?? []) : [];
         const rawExactLocalWorks = exactMatches.filter((w) => w.locals.length > 0);
         // Apply intrinsic work discriminators (VOL.<n>, date, part/version) BEFORE Tier 0 so a new
@@ -5118,7 +5153,7 @@ export class UpstreamRadarService {
         ? detailDecisionsByIdx.filter((d): d is PendingDetailDecision => d !== null)
         : pendingOnly;
 
-      intermediates.push({
+      intermediates[position] = {
         sub,
         collectionUrl,
         localWorkCount,
@@ -5137,7 +5172,7 @@ export class UpstreamRadarService {
         hwmIgnoredCount,
         pendingExactDecisions,
         detailDecisions
-      });
+      };
     }
 
     // 13. Single batched PK-seek + CROSS JOIN hasMedia check over ONLY the post IDs that require verification.
