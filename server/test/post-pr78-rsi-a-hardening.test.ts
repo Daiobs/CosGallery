@@ -1580,8 +1580,12 @@ describe.sequential('Post-PR78 RSI-A: subscription guards, dual-source staging/u
       workdirProof: null,
       publishIntent: null
     });
-    expect(staging.getBatch(batch.batch.id)!.counts.retryableFailed).toBe(1);
-    const cancelled = staging.cancelTasks({ taskIds: [taskId] });
+    const current = staging.getBatch(batch.batch.id)!;
+    expect(current.counts.retryableFailed).toBe(1);
+    const cancelled = staging.cancelTasks({
+      taskIds: [taskId],
+      expectedTasks: { [taskId]: { status: 'failed', attemptCount: 0, intentAt: null, updatedAt: current.attentionTasks![0]!.updatedAt } }
+    });
     expect(cancelled.cancelledCount).toBe(1);
   });
 });

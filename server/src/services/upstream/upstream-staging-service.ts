@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, type Hash } from 'node:crypto';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
@@ -271,6 +271,7 @@ export interface CreateOrAppendStagingBatchResult {
 
 export interface UpstreamStagingBatchView {
   id: string;
+  cancelVersion: string;
   cloudRootPath: string;
   topologyMode: UpstreamTopologyMode;
   localUnpackInboxRoot: string;
@@ -572,19 +573,67 @@ export const retryStagingTasksSchema = z
     message: '必须提供 taskIds 或 batchId。'
   });
 
-export const cancelStagingTasksSchema = z
-  .object({
-    taskIds: z.array(z.number().int().positive()).min(1).max(200)
-  })
-  .strict();
+const expectedTasksSchema = z.record(z.string().regex(/^[1-9]\d*$/), z.object({
+  status: z.enum(['pending', 'claimed', 'failed', 'staged', 'downloaded']),
+  attemptCount: z.number().int().nonnegative(),
+  intentAt: z.string().max(80).nullable(),
+  updatedAt: z.string().min(1).max(80),
+  failureStage: z.enum(['after_transfer', 'publish_review']).optional()
+}).strict());
+
+// Parse old requests so protected-state errors still apply and missing snapshots
+// get a refreshable 409. Every write checks the selection inside its transaction.
+const stagingSelection = {
+  taskIds: z.array(z.number().int().positive()).min(1).max(200),
+  expectedTasks: expectedTasksSchema.optional()
+};
+const cancelBatchSchema = z.object({ expectedVersion: z.string().max(128).optional() }).strict();
+export const cancelStagingTasksSchema = z.object(stagingSelection).strict();
 
 export const resolveUnresolvedIntentTasksSchema = z
   .object({
-    taskIds: z.array(z.number().int().positive()).min(1).max(200),
+    ...stagingSelection,
     resolution: z.enum(['mark_staged', 'confirm_not_saved_requeue', 'confirm_cancel']),
     note: z.string().trim().max(300).optional()
   })
   .strict();
+
+type StagingSelectionRow = {
+  id: number;
+  status: UpstreamStagingTaskStatus;
+  attempt_count: number;
+  intent_token: string | null;
+  intent_at: string | null;
+  staged_at: string | null;
+  updated_at: string;
+};
+
+function rejectChangedSelection(): never {
+  throw new UpstreamStagingError(
+    '暂存任务或转存意图已变化，或页面缺少核对信息。本次未修改任务，请刷新页面后重新核对并确认。',
+    'STAGING_SELECTION_CHANGED',
+    409
+  );
+}
+
+function assertCurrentSelection(rows: StagingSelectionRow[], expected: z.infer<typeof expectedTasksSchema> | undefined) {
+  if (!expected || Object.keys(expected).length !== rows.length) rejectChangedSelection();
+  for (const row of rows) {
+    const seen = expected[row.id];
+    const failureStage = row.status === 'failed' && row.staged_at?.trim() ? 'after_transfer' : undefined;
+    if (!seen || seen.status !== row.status || seen.attemptCount !== row.attempt_count ||
+        seen.intentAt !== row.intent_at || seen.updatedAt !== row.updated_at || seen.failureStage !== failureStage) {
+      rejectChangedSelection();
+    }
+  }
+}
+
+// Both reads are ordered by task id. Include tasks beyond the 50 displayed rows,
+// and only the presence of unresolved evidence, never its private token.
+function addBatchCancelState(hash: Hash, row: StagingSelectionRow, unresolved: boolean, needsReview: boolean) {
+  // A failed unpack can return to downloaded without another transfer attempt.
+  hash.update(JSON.stringify([row.id, row.status, row.attempt_count, row.intent_at, row.staged_at, row.updated_at, unresolved, needsReview]));
+}
 
 export const invalidateDeliverySchema = z
   .object({
@@ -1627,28 +1676,24 @@ export class UpstreamStagingService {
     const taskRows = this.db
       .prepare(
         `SELECT t.id, t.batch_id, t.creator_id, c.canonical_name AS creator_name, t.source,
-                t.cloud_target_relative_dir, t.status,
+                t.cloud_target_relative_dir, t.status, t.attempt_count, t.updated_at,
                 t.claimed_at, t.intent_token, t.intent_at, t.staged_at
          FROM upstream_staging_tasks t
          JOIN archive_catalog_creators c ON c.id = t.creator_id
          WHERE t.batch_id IN (${ph})
          ORDER BY t.id ASC`
       )
-      .all(...batchIds) as Array<{
-      id: number;
+      .all(...batchIds) as Array<StagingSelectionRow & {
       batch_id: string;
       creator_id: number;
       creator_name: string;
       source: string;
       cloud_target_relative_dir: string;
-      status: UpstreamStagingTaskStatus;
       claimed_at: string | null;
-      intent_token: string | null;
-      intent_at: string | null;
-      staged_at: string | null;
     }>;
 
     const countsByBatch = new Map<string, UpstreamStagingBatchCounts>();
+    const cancelVersions = new Map(batchIds.map(id => [id, createHash('sha256')]));
     const failureStages = new Map<number, UpstreamStagingAttentionTask['failureStage']>();
     const creatorsByBatch = new Map<
       string,
@@ -1710,6 +1755,7 @@ export class UpstreamStagingService {
         }
       }
 
+      addBatchCancelState(cancelVersions.get(row.batch_id)!, row, unresolved, failureStages.get(row.id) === 'publish_review');
       let cmap = creatorsByBatch.get(row.batch_id);
       if (!cmap) {
         cmap = new Map();
@@ -1846,6 +1892,7 @@ export class UpstreamStagingService {
       const isActiveBatch = b.status !== 'completed' && b.status !== 'cancelled';
       return {
         id: b.id,
+        cancelVersion: cancelVersions.get(b.id)!.digest('hex'),
         cloudRootPath: b.cloud_root_path,
         topologyMode: b.topology_mode,
         localUnpackInboxRoot: b.local_unpack_inbox_root,
@@ -2563,7 +2610,8 @@ export class UpstreamStagingService {
     };
   }
 
-  cancelBatch(batchId: string): CancelStagingBatchResult {
+  cancelBatch(batchId: string, rawInput: unknown = {}): CancelStagingBatchResult {
+    const { expectedVersion } = cancelBatchSchema.parse(rawInput);
     const now = new Date().toISOString();
     const txSummary = runInWriteTransaction(this.db, 'upstream_staging_cancel_batch', () => {
       const batch = this.db
@@ -2581,20 +2629,22 @@ export class UpstreamStagingService {
 
       const rows = this.db
         .prepare(
-          `SELECT id, status, claimed_by, claimed_at, intent_token, intent_at, staged_at
+          `SELECT id, status, attempt_count, intent_token, intent_at, staged_at, updated_at
            FROM upstream_staging_tasks
            WHERE batch_id = ?
            ORDER BY id ASC`
         )
-        .all(batchId) as Array<{
-        id: number;
-        status: UpstreamStagingTaskStatus;
-        claimed_by: string | null;
-        claimed_at: string | null;
-        intent_token: string | null;
-        intent_at: string | null;
-        staged_at: string | null;
-      }>;
+        .all(batchId) as StagingSelectionRow[];
+
+      const version = createHash('sha256');
+      const needsReviewIds = new Set<number>();
+      for (const row of rows) {
+        const unresolved = hasUnresolvedSaveIntent(row);
+        const needsReview = row.status === 'failed' && !unresolved && hasUnresolvedPublishNeedsReviewForStagingTask(this.db, row.id);
+        if (needsReview) needsReviewIds.add(row.id);
+        addBatchCancelState(version, row, unresolved, needsReview);
+      }
+      if (expectedVersion !== version.digest('hex')) rejectChangedSelection();
 
       const cancelledTaskIds: number[] = [];
       const skippedClaimedTaskIds: number[] = [];
@@ -2648,7 +2698,7 @@ export class UpstreamStagingService {
         }
         // E02 + M-05: Never cancel tasks linked to an unresolved UNPACK_PUBLISH_NEEDS_REVIEW unpack job
         // or wipe their claimed_by/intent_token/staged_at transfer audit evidence.
-        if (row.status === 'failed' && hasUnresolvedPublishNeedsReviewForStagingTask(this.db, taskId)) {
+        if (needsReviewIds.has(taskId)) {
           skippedNeedsReviewTaskIds.push(taskId);
           continue;
         }
@@ -2964,21 +3014,12 @@ export class UpstreamStagingService {
       const ph = uniqueTaskIds.map(() => '?').join(',');
       const rows = this.db
         .prepare(
-          `SELECT id, batch_id, status, claimed_by, claimed_at, intent_token, intent_at, staged_at
+          `SELECT id, batch_id, status, attempt_count, intent_token, intent_at, staged_at, updated_at
            FROM upstream_staging_tasks WHERE id IN (${ph})`
         )
-        .all(...uniqueTaskIds) as Array<{
-        id: number;
-        batch_id: string;
-        status: UpstreamStagingTaskStatus;
-        claimed_by: string | null;
-        claimed_at: string | null;
-        intent_token: string | null;
-        intent_at: string | null;
-        staged_at: string | null;
-      }>;
+        .all(...uniqueTaskIds) as Array<StagingSelectionRow & { batch_id: string }>;
 
-      if (rows.length === 0) {
+      if (rows.length !== uniqueTaskIds.length) {
         throw new UpstreamStagingError('指定的暂存任务不存在。', 'TASK_NOT_FOUND', 404);
       }
 
@@ -3012,6 +3053,7 @@ export class UpstreamStagingService {
           );
         }
       }
+      assertCurrentSelection(rows, input.expectedTasks);
 
       const cancelNotStagedStmt = this.db.prepare(
         `UPDATE upstream_staging_tasks
@@ -3068,23 +3110,12 @@ export class UpstreamStagingService {
       const ph = uniqueTaskIds.map(() => '?').join(',');
       const rows = this.db
         .prepare(
-          `SELECT id, batch_id, entry_id, status, claimed_by, claimed_at, intent_token, intent_at, staged_at, last_error
+          `SELECT id, batch_id, entry_id, status, attempt_count, intent_token, intent_at, staged_at, updated_at
            FROM upstream_staging_tasks
            WHERE id IN (${ph})
            ORDER BY id ASC`
         )
-        .all(...uniqueTaskIds) as Array<{
-        id: number;
-        batch_id: string;
-        entry_id: number;
-        status: UpstreamStagingTaskStatus;
-        claimed_by: string | null;
-        claimed_at: string | null;
-        intent_token: string | null;
-        intent_at: string | null;
-        staged_at: string | null;
-        last_error: string | null;
-      }>;
+        .all(...uniqueTaskIds) as Array<StagingSelectionRow & { batch_id: string; entry_id: number }>;
 
       if (rows.length !== uniqueTaskIds.length) {
         throw new UpstreamStagingError('部分指定的暂存任务不存在，无法执行未决意图核对处置。', 'TASK_NOT_FOUND', 404);
@@ -3106,6 +3137,7 @@ export class UpstreamStagingService {
           );
         }
       }
+      assertCurrentSelection(rows, input.expectedTasks);
 
       const conflictCheckStmt = this.db.prepare(
         `SELECT id FROM upstream_staging_tasks

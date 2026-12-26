@@ -6,6 +6,15 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { requestTestApp } from './http-test-utils.js';
+import type { UpstreamStagingBatchView } from '../src/services/upstream/upstream-staging-service.js';
+
+function selectTasks(batch: UpstreamStagingBatchView, ...taskIds: number[]) {
+  const expectedTasks = Object.fromEntries(taskIds.map(id => {
+    const { status, attemptCount, intentAt, updatedAt, failureStage } = batch.attentionTasks!.find(task => task.taskId === id)!;
+    return [id, { status, attemptCount, intentAt: intentAt ?? null, updatedAt, failureStage }];
+  }));
+  return { taskIds, expectedTasks };
+}
 
 describe.sequential('M1: upstream staging service, bridge protocol, deletion guard & radar integration', () => {
   let root = '';
@@ -441,7 +450,7 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
       .prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ? ORDER BY id ASC')
       .all(b1.batch.id) as Array<{ id: number }>;
     databaseManager.connection.prepare("UPDATE upstream_staging_tasks SET status = 'unpacked' WHERE id = ?").run(tRows[0]!.id);
-    const cancelledWithUnpacked = staging.cancelBatch(b1.batch.id);
+    const cancelledWithUnpacked = staging.cancelBatch(b1.batch.id, { expectedVersion: staging.getBatch(b1.batch.id)!.cancelVersion });
     expect(cancelledWithUnpacked.cancelledTaskCount).toBe(1);
     expect(cancelledWithUnpacked.batch.status).toBe('downloaded');
     expect(cancelledWithUnpacked.batch.counts.unpacked).toBe(1);
@@ -453,7 +462,7 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
       .prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ? ORDER BY id ASC')
       .all(b2.batch.id) as Array<{ id: number }>;
     databaseManager.connection.prepare("UPDATE upstream_staging_tasks SET status = 'ingested' WHERE id = ?").run(b2Tasks[0]!.id);
-    const cancelledWithIngested = staging.cancelBatch(b2.batch.id);
+    const cancelledWithIngested = staging.cancelBatch(b2.batch.id, { expectedVersion: staging.getBatch(b2.batch.id)!.cancelVersion });
     expect(cancelledWithIngested.cancelledTaskCount).toBe(1);
     expect(cancelledWithIngested.batch.status).toBe('completed');
 
@@ -564,7 +573,7 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
     // 3 tasks were directly marked 'ingested' without fulfillment (so 3 unscheduled); tFailed + tPending are excluded while active
     expect(summaryBefore.pipeline!.unscheduledOwnedNetMissing).toBe(3);
 
-    const cancelRes = staging.cancelTasks({ taskIds: [tFailed!.id, tPending!.id] });
+    const cancelRes = staging.cancelTasks(selectTasks(batchView, tFailed!.id, tPending!.id));
     expect(cancelRes.cancelledCount).toBe(2);
     expect(cancelRes.batchIds).toEqual([created.batch.id]);
 
@@ -608,6 +617,136 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
         .all(subBatch.batch.id) as Array<{ entry_id: number }>
     ).map((r) => r.entry_id);
     expect(subTaskEntryIds).not.toContain(placeholderEntryId);
+  });
+
+  it('W16-B: an old pending page cannot remove a newly staged task or cancel the batch', async () => {
+    const db = databaseManager.connection;
+    const staging = new UpstreamStagingService(db);
+    const { entryIds } = seedCreatorWithEntries('SynthLateTransfer', 3210, [211, 212]);
+    const { batch } = staging.createOrAppendBatch({ entryIds });
+    const workerId = 'worker-late-transfer';
+    const { taskId } = staging.claimForBridge({ batchId: batch.id, workerId, limit: 1 })!.items[0]!;
+    const seen = batch.attentionTasks!.find(task => task.taskId === taskId)!;
+    expect(seen.status).toBe('pending');
+    staging.recordSaveIntent(batch.id, { workerId, taskIds: [taskId] });
+    staging.batchUpdateTaskStatus({ workerId, updates: [{ taskId, status: 'staged' }] });
+    const headers = { 'x-foldergram-intent': '1' };
+    const cancel = (body: unknown) => requestTestApp(app, 'POST', '/api/admin/upstream-radar/staging/tasks/cancel', headers, body);
+    const cancelBatch = (body: unknown) => requestTestApp(app, 'POST',
+      `/api/admin/upstream-radar/staging/batches/${batch.id}/cancel`, headers, body);
+
+    const pendingId = batch.attentionTasks!.find(task => task.taskId !== taskId)!.taskId;
+    const stale = { status: 409, body: { code: 'STAGING_SELECTION_CHANGED', message: expect.stringContaining('重新核对') } };
+    expect(await cancel({ taskIds: [taskId] })).toMatchObject(stale);
+    expect(await cancel(selectTasks(batch, taskId))).toMatchObject(stale);
+    expect(await cancel(selectTasks(batch, pendingId, taskId))).toMatchObject(stale);
+    expect(await cancel({ ...selectTasks(batch, pendingId), taskIds: [pendingId, 999999] })).toMatchObject({ status: 404 });
+    expect(await cancelBatch({})).toMatchObject(stale);
+    expect(await cancelBatch({ expectedVersion: batch.cancelVersion })).toMatchObject(stale);
+    expect(staging.getBatch(batch.id)!.counts).toMatchObject({ pending: 1, staged: 1, cancelled: 0 });
+    const current = staging.listBatches()[0]!;
+    expect(await cancelBatch({ expectedVersion: current.cancelVersion })).toMatchObject({
+      status: 200, body: { cancelledCount: 2 }
+    });
+    expect(db.prepare('SELECT staged_at FROM upstream_staging_tasks WHERE id = ?').get(taskId))
+      .toMatchObject({ staged_at: expect.any(String) });
+  });
+
+  it.each(['batch', 'task'])('W16-B: a failed unpack returning to downloaded invalidates the previous %s confirmation', async scope => {
+    const db = databaseManager.connection;
+    const staging = new UpstreamStagingService(db);
+    const { entryIds } = seedCreatorWithEntries('SynthUnpackRetry', 3213, [215]);
+    const { batch } = staging.createOrAppendBatch({ entryIds });
+    const taskId = batch.attentionTasks![0]!.taskId;
+    const update = db.prepare('UPDATE upstream_staging_tasks SET status = ?, updated_at = ?, last_error = ? WHERE id = ?');
+    const oldTime = '2026-12-26T10:00:00.000Z';
+    const currentTime = '2026-12-26T10:02:00.000Z';
+    update.run('downloaded', oldTime, null, taskId);
+    const seen = staging.getBatch(batch.id)!;
+    update.run('unpacking', '2026-12-26T10:01:00.000Z', null, taskId);
+    update.run('downloaded', currentTime, 'UNPACK_FAILED', taskId);
+    const current = staging.getBatch(batch.id)!;
+    expect(current.counts).toEqual(seen.counts);
+    const headers = { 'x-foldergram-intent': '1' };
+    const cancelTask = (updatedAt?: string) => requestTestApp(
+      app, 'POST', '/api/admin/upstream-radar/staging/tasks/cancel', headers, {
+        taskIds: [taskId],
+        expectedTasks: { [taskId]: { status: 'downloaded', attemptCount: 0, intentAt: null, updatedAt } }
+      }
+    );
+    const cancel = (expectedVersion: string, updatedAt: string) => scope === 'task'
+      ? cancelTask(updatedAt)
+      : requestTestApp(app, 'POST', `/api/admin/upstream-radar/staging/batches/${batch.id}/cancel`, headers, { expectedVersion });
+    if (scope === 'task') expect((await cancelTask()).status).toBe(400);
+    expect(await cancel(seen.cancelVersion, oldTime)).toMatchObject({
+      status: 409, body: { code: 'STAGING_SELECTION_CHANGED' }
+    });
+    expect(db.prepare('SELECT status, last_error FROM upstream_staging_tasks WHERE id = ?').get(taskId))
+      .toEqual({ status: 'downloaded', last_error: 'UNPACK_FAILED' });
+    expect(await cancel(current.cancelVersion, currentTime)).toMatchObject({ status: 200, body: { cancelledCount: 1 } });
+  });
+
+  it('W16-B: checks hidden batch members and distinguishes clean from post-transfer failures', () => {
+    const db = databaseManager.connection;
+    const staging = new UpstreamStagingService(db);
+    const { entryIds } = seedCreatorWithEntries('SynthHiddenState', 3212, Array.from({ length: 51 }, (_, i) => i + 1));
+    const { batch } = staging.createOrAppendBatch({ entryIds });
+    expect(batch.attentionTasks).toHaveLength(50);
+    const { taskId } = batch.attentionTasks![0]!;
+    db.prepare('UPDATE upstream_staging_tasks SET attempt_count = attempt_count + 1 WHERE id = (SELECT MAX(id) FROM upstream_staging_tasks)').run();
+    const changed = staging.getBatch(batch.id)!;
+    expect(changed.attentionTasks).toEqual(batch.attentionTasks);
+    expect(() => staging.cancelBatch(batch.id, { expectedVersion: batch.cancelVersion })).toThrowError(
+      expect.objectContaining({ code: 'STAGING_SELECTION_CHANGED' })
+    );
+    db.prepare("UPDATE upstream_staging_tasks SET status = 'failed' WHERE id = ?").run(taskId);
+    const clean = staging.getBatch(batch.id)!;
+    db.prepare('UPDATE upstream_staging_tasks SET staged_at = ? WHERE id = ?').run(new Date().toISOString(), taskId);
+    expect(() => staging.cancelTasks(selectTasks(clean, taskId))).toThrowError(
+      expect.objectContaining({ code: 'STAGING_SELECTION_CHANGED' })
+    );
+    const current = staging.getBatch(batch.id)!;
+    expect(current.counts.postTransferFailed).toBe(1);
+    expect(staging.cancelTasks(selectTasks(current, taskId)).cancelledCount).toBe(1);
+  });
+
+  it('W16-B: an old manual decision for intent A cannot resolve a new intent B on the same task', async () => {
+    const db = databaseManager.connection;
+    const staging = new UpstreamStagingService(db);
+    const { entryIds } = seedCreatorWithEntries('SynthIntentGeneration', 3211, [213, 214]);
+    const { batch } = staging.createOrAppendBatch({ entryIds });
+    const workerId = 'worker-same-id';
+    const claim = () => staging.claimForBridge({ batchId: batch.id, workerId, limit: 2 })!;
+    const taskIds = claim().items.map(task => task.taskId);
+    staging.recordSaveIntent(batch.id, { workerId, taskIds });
+    const [peerId, taskId] = taskIds as [number, number];
+    const seen = staging.getBatch(batch.id)!;
+    staging.resolveUnresolvedIntentTasks({ ...selectTasks(seen, taskId), resolution: 'confirm_not_saved_requeue' });
+    expect(claim().items).toMatchObject([{ taskId, attemptCount: 2 }]);
+    staging.recordSaveIntent(batch.id, { workerId, taskIds: [taskId] });
+    const resolve = (body: unknown) => requestTestApp(app, 'POST', '/api/admin/upstream-radar/staging/tasks/resolve-intent',
+      { 'x-foldergram-intent': '1' }, body);
+    const current = staging.getBatch(batch.id)!;
+    const stale = { status: 409, body: { code: 'STAGING_SELECTION_CHANGED' } };
+    expect(await resolve({ taskIds, resolution: 'confirm_cancel' })).toMatchObject(stale);
+    for (const resolution of ['mark_staged', 'confirm_not_saved_requeue', 'confirm_cancel']) {
+      expect(await resolve({ ...selectTasks(seen, taskId), resolution })).toMatchObject(stale);
+      expect(await resolve({ ...selectTasks(seen, ...taskIds), resolution })).toMatchObject(stale);
+    }
+    expect(await resolve({ ...selectTasks(current, peerId), taskIds, resolution: 'mark_staged' })).toMatchObject(stale);
+    // Different attempts can share a timestamp. A fresh registration can also replace an intent on the same attempt.
+    const wrongAttempt = selectTasks(current, taskId);
+    wrongAttempt.expectedTasks[taskId]!.attemptCount = 1;
+    expect(await resolve({ ...wrongAttempt, resolution: 'mark_staged' })).toMatchObject(stale);
+    const wrongTime = selectTasks(current, taskId);
+    wrongTime.expectedTasks[taskId]!.intentAt = '2000-01-01T00:00:00.000Z';
+    expect(await resolve({ ...wrongTime, resolution: 'mark_staged' })).toMatchObject(stale);
+    const wrongUpdate = selectTasks(current, taskId);
+    wrongUpdate.expectedTasks[taskId]!.updatedAt = '2000-01-01T00:00:00.000Z';
+    expect(await resolve({ ...wrongUpdate, resolution: 'mark_staged' })).toMatchObject(stale);
+    expect(staging.getBatch(batch.id)).toEqual(current);
+    expect(await resolve({ ...selectTasks(current, ...taskIds), resolution: 'mark_staged' }))
+      .toMatchObject({ status: 200, body: { resolvedCount: 2 } });
   });
 
   it('Round 3 P1-1 & §4.4 P0: protects claimed group lease & unresolved save intent against single-task cancel, supports transferNotAttempted and audited confirm_cancel', async () => {
@@ -704,7 +843,7 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
     );
     // Audited manual resolution confirm_cancel succeeds and preserves audit evidence (intent_token, claimed_by)
     const resolvedCancel = staging.resolveUnresolvedIntentTasks({
-      taskIds: [taskB.taskId],
+      ...selectTasks(staging.getBatch(created.batch.id)!, taskB.taskId),
       resolution: 'confirm_cancel',
       note: '网盘核对未生成文件 202'
     });
@@ -718,9 +857,9 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
     expect(taskBAfter.last_error).toContain('网盘核对未生成文件 202');
 
     // 5b. Clean transferNotAttempted failure taskC & pendingTask CAN be cancelled individually
-    const cancelCleanFailed = staging.cancelTasks({ taskIds: [taskC.taskId] });
+    const cancelCleanFailed = staging.cancelTasks(selectTasks(staging.getBatch(created.batch.id)!, taskC.taskId));
     expect(cancelCleanFailed.cancelledCount).toBe(1);
-    const cancelPending = staging.cancelTasks({ taskIds: [pendingTask.id] });
+    const cancelPending = staging.cancelTasks(selectTasks(created.batch, pendingTask.id));
     expect(cancelPending.cancelledCount).toBe(1);
     expect(staging.getBatch(created.batch.id)?.status).toBe('staged');
   });
@@ -831,7 +970,7 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
 
     // Mark failed again, remove via cancelTasks, then re-queuing into a new batch succeeds!
     db.prepare("UPDATE upstream_staging_tasks SET status = 'failed', updated_at = ? WHERE id = ?").run(now, failTask.id);
-    expect(staging.cancelTasks({ taskIds: [failTask.id] }).cancelledCount).toBe(1);
+    expect(staging.cancelTasks(selectTasks(staging.getBatch(failBatch.batch.id)!, failTask.id)).cancelledCount).toBe(1);
     const requeued = staging.createOrAppendBatch({ entryIds: [eForFailTest] });
     expect(requeued.createdCount).toBe(1);
   });
@@ -1099,7 +1238,7 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
     const beforeFailedWithIntent = readTask(tFailedWithIntent.id);
 
     // 1. Cancel mixed batch: cancels ONLY tPending, tFailedClean, tStaged; preserves claimed, unresolved intent & unpacked!
-    const cancelRes = staging.cancelBatch(created.batch.id);
+    const cancelRes = staging.cancelBatch(created.batch.id, { expectedVersion: staging.getBatch(created.batch.id)!.cancelVersion });
     expect(cancelRes.cancelledTaskCount).toBe(3);
     expect(cancelRes.cancelledCount).toBe(3);
     expect(cancelRes.cancelledTaskIds.sort((a, b) => a - b)).toEqual(
@@ -1132,7 +1271,7 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
     expect(readTask(tStaged.id).staged_at).toBeTruthy();
 
     // 2. Duplicate cancel click is idempotent and still preserves every protected task
-    const cancelAgain = staging.cancelBatch(created.batch.id);
+    const cancelAgain = staging.cancelBatch(created.batch.id, { expectedVersion: cancelRes.batch.cancelVersion });
     expect(cancelAgain.cancelledTaskCount).toBe(0);
     expect(cancelAgain.cancelledCount).toBe(0);
     expect(cancelAgain.skippedInFlightCount).toBe(3);
@@ -1170,7 +1309,7 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
        WHERE id = ?`
     ).run(new Date().toISOString(), new Date().toISOString(), b2IntentFail.id);
 
-    const cancelB2 = staging.cancelBatch(b2.batch.id);
+    const cancelB2 = staging.cancelBatch(b2.batch.id, { expectedVersion: staging.getBatch(b2.batch.id)!.cancelVersion });
     expect(cancelB2.cancelledTaskCount).toBe(1);
     expect(cancelB2.cancelledTaskIds).toEqual([b2Pending.id]);
     expect(cancelB2.skippedUnresolvedIntentCount).toBe(1);
@@ -1435,7 +1574,7 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
       'POST',
       `/api/admin/upstream-radar/staging/batches/${encodeURIComponent(b1.batch.id)}/cancel`,
       adminHeaders,
-      {}
+      { expectedVersion: staging.getBatch(b1.batch.id)!.cancelVersion }
     );
     expect(cancelHttp.status).toBe(200);
     expect(cancelHttp.body).toMatchObject({
@@ -1541,7 +1680,14 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
     ).toBe('pending');
 
     // Cancelling already-staged task preserves FULL audit trail (claimed_by, claimed_at, intent_token, intent_at, staged_at)
-    expect(staging.cancelTasks({ taskIds: [rtStagedAudit!.taskId] }).cancelledCount).toBe(1);
+    const stagedTask = db.prepare('SELECT updated_at FROM upstream_staging_tasks WHERE id = ?')
+      .get(rtStagedAudit!.taskId) as { updated_at: string };
+    expect(staging.cancelTasks({
+      taskIds: [rtStagedAudit!.taskId],
+      expectedTasks: {
+        [rtStagedAudit!.taskId]: { status: 'staged', attemptCount: 1, intentAt: intent1.body.intentAt, updatedAt: stagedTask.updated_at }
+      }
+    }).cancelledCount).toBe(1);
     const stagedCancelledRow = db
       .prepare('SELECT status, claimed_by, claimed_at, intent_token, intent_at, staged_at FROM upstream_staging_tasks WHERE id = ?')
       .get(rtStagedAudit!.taskId) as {
@@ -1585,12 +1731,13 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
     expect(missingResolve.body.code).toBe('TASK_NOT_FOUND');
 
     // 3a. mark_staged via HTTP: preserves intent & claimer audit, sets staged_at, clears last_error, immediately scanInbox-ready!
+    const beforeResolution = staging.getBatch(b1.batch.id)!;
     const markStagedRes = await requestTestApp(
       app,
       'POST',
       '/api/admin/upstream-radar/staging/tasks/resolve-intent',
       adminHeaders,
-      { taskIds: [rtMarkStaged!.taskId], resolution: 'mark_staged', note: '已核对百度网盘有 902' }
+      { ...selectTasks(beforeResolution, rtMarkStaged!.taskId), resolution: 'mark_staged', note: '已核对百度网盘有 902' }
     );
     expect(markStagedRes.status).toBe(200);
     expect(markStagedRes.body).toMatchObject({
@@ -1637,7 +1784,7 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
       'POST',
       '/api/admin/upstream-radar/staging/tasks/resolve-intent',
       adminHeaders,
-      { taskIds: [rtRequeue!.taskId], resolution: 'confirm_not_saved_requeue' }
+      { ...selectTasks(beforeResolution, rtRequeue!.taskId), resolution: 'confirm_not_saved_requeue' }
     );
     expect(requeueRes.status).toBe(200);
     expect(requeueRes.body).toMatchObject({ resolution: 'confirm_not_saved_requeue', resolvedCount: 1 });
@@ -1669,7 +1816,7 @@ describe.sequential('M1: upstream staging service, bridge protocol, deletion gua
       'POST',
       '/api/admin/upstream-radar/staging/tasks/resolve-intent',
       adminHeaders,
-      { taskIds: [rtConfirmCancel!.taskId], resolution: 'confirm_cancel', note: '人工核对网盘缺失' }
+      { ...selectTasks(beforeResolution, rtConfirmCancel!.taskId), resolution: 'confirm_cancel', note: '人工核对网盘缺失' }
     );
     expect(cancelResolveRes.status).toBe(200);
     expect(cancelResolveRes.body).toMatchObject({ resolution: 'confirm_cancel', resolvedCount: 1 });

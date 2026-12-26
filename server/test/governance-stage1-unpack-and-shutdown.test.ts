@@ -1644,7 +1644,7 @@ describe('Governance Stage 1 Track 1: G01/G03/G04/G05, Manual Retry-Cleanup Gate
         // and test M-05 cancelTasks + cancelBatch right now!
         const staging = new UpstreamStagingService(db);
         expect(() => staging.cancelTasks({ taskIds: [taskId] })).toThrow(/UNPACK_PUBLISH_NEEDS_REVIEW/);
-        const batchCancel = staging.cancelBatch(batchId);
+        const batchCancel = staging.cancelBatch(batchId, { expectedVersion: staging.getBatch(batchId)!.cancelVersion });
         expect(batchCancel.cancelledTaskCount).toBe(0);
         expect(batchCancel.skippedNeedsReviewTaskIds).toEqual([taskId]);
         expect(batchCancel.batch.status).not.toBe('cancelled');

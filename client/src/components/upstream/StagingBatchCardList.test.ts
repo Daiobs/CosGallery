@@ -217,16 +217,21 @@ describe('StagingBatchCardList (§4.4 lease & save-intent protection)', () => {
     await wrapper.get('[data-test="resolve-intent-staged-102"]').trigger('click');
     await wrapper.get('[data-test="resolve-intent-requeue-102"]').trigger('click');
     await wrapper.get('[data-test="resolve-intent-cancel-103"]').trigger('click');
-    expect(wrapper.emitted('resolve-intent-task')).toEqual([
-      [{ taskId: 102, resolution: 'mark_staged' }],
-      [{ taskId: 102, resolution: 'confirm_not_saved_requeue' }],
-      [{ taskId: 103, resolution: 'confirm_cancel' }]
+    const [clean, failed, claimed] = batch.attentionTasks!;
+    await wrapper.get('[data-test="resolve-intent-batch-staged-2026-12-12-b01"]').trigger('click');
+    expect(wrapper.emitted('resolve-intent-tasks')).toEqual([
+      [{ tasks: [failed], resolution: 'mark_staged' }],
+      [{ tasks: [failed], resolution: 'confirm_not_saved_requeue' }],
+      [{ tasks: [claimed], resolution: 'confirm_cancel' }],
+      [{ tasks: [failed, claimed], resolution: 'mark_staged' }]
     ]);
+    await wrapper.get('[data-test="cancel-task-101"]').trigger('click');
+    expect(wrapper.emitted('cancel-task')).toEqual([[clean]]);
 
     await retryBtn.trigger('click');
     await cancelBtn.trigger('click');
     expect(wrapper.emitted('retry-batch')).toEqual([['2026-12-12-b01']]);
-    expect(wrapper.emitted('cancel-batch')).toEqual([['2026-12-12-b01']]);
+    expect(wrapper.emitted('cancel-batch')).toEqual([[batch]]);
     wrapper.unmount();
   });
 
@@ -415,7 +420,7 @@ describe('StagingBatchCardList (§4.4 lease & save-intent protection)', () => {
     expect(busyWrapper.emitted('retry-batch')).toBeUndefined();
     expect(busyWrapper.emitted('release-stuck-batch')).toBeUndefined();
     expect(busyWrapper.emitted('cancel-batch')).toBeUndefined();
-    expect(busyWrapper.emitted('resolve-intent-task')).toBeUndefined();
+    expect(busyWrapper.emitted('resolve-intent-tasks')).toBeUndefined();
     busyWrapper.unmount();
   });
 

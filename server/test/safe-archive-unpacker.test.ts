@@ -650,7 +650,7 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
     });
 
     // After recovery: cancelBatch is unblocked!
-    const cancelled = staging.cancelBatch(created.batch.id);
+    const cancelled = staging.cancelBatch(created.batch.id, { expectedVersion: staging.getBatch(created.batch.id)!.cancelVersion });
     expect(cancelled.cancelledTaskCount).toBe(1);
     expect(cancelled.batch.status).toBe('cancelled');
   });
@@ -804,7 +804,8 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
       .all(created.batch.id) as Array<{ id: number; entry_id: number }>;
     const [task291, task292] = tasks as [{ id: number; entry_id: number }, { id: number; entry_id: number }];
 
-    db.prepare("UPDATE upstream_staging_tasks SET status = 'staged' WHERE batch_id = ?").run(created.batch.id);
+    const updatedAt = new Date().toISOString();
+    db.prepare("UPDATE upstream_staging_tasks SET status = 'staged', updated_at = ? WHERE batch_id = ?").run(updatedAt, created.batch.id);
     db.prepare("UPDATE upstream_staging_batches SET status = 'staged' WHERE id = ?").run(created.batch.id);
 
     const batchDir = path.join(unpackInboxRoot, created.batch.id, 'ecytt__SynthCreator__Sub');
@@ -848,7 +849,10 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
 
     // Case 1: Concurrent single-task cancel during file stability check -> rejected 409 STAGING_TASK_NOT_UNPACKABLE
     onSleepHook = () => {
-      staging.cancelTasks({ taskIds: [task291.id] });
+      staging.cancelTasks({
+        taskIds: [task291.id],
+        expectedTasks: { [task291.id]: { status: 'staged', attemptCount: 0, intentAt: null, updatedAt } }
+      });
     };
     await expect(
       unpacker.unpackItem({ mode: 'staging', stagingTaskId: task291.id, archivePath: archive291 })
@@ -864,7 +868,7 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
 
     // Case 2: Concurrent whole-batch cancel during file stability check -> rejected 409 STAGING_BATCH_CLOSED
     onSleepHook = () => {
-      staging.cancelBatch(created.batch.id);
+      staging.cancelBatch(created.batch.id, { expectedVersion: staging.getBatch(created.batch.id)!.cancelVersion });
     };
     await expect(
       unpacker.unpackItem({ mode: 'staging', stagingTaskId: task292.id, archivePath: archive292 })
@@ -961,7 +965,7 @@ describe('M1: SafeArchiveUnpacker, UpstreamPasswordVault, archive-safety & four-
     expect(await fs.readdir(processingRoot)).toEqual([]);
 
     // Staging batch is NOT wedged — cancelBatch succeeds cleanly!
-    const cancelled = staging.cancelBatch(created.batch.id);
+    const cancelled = staging.cancelBatch(created.batch.id, { expectedVersion: staging.getBatch(created.batch.id)!.cancelVersion });
     expect(cancelled.batch.status).toBe('cancelled');
   });
 

@@ -88,7 +88,7 @@
             :disabled="working || cancellableBatchTaskCount(batch) === 0"
             :title="cancelBatchTooltip(batch)"
             :data-test="`cancel-batch-${batch.id}`"
-            @click="!working && cancellableBatchTaskCount(batch) > 0 && $emit('cancel-batch', batch.id)"
+            @click="!working && cancellableBatchTaskCount(batch) > 0 && $emit('cancel-batch', batch)"
           >
             {{ cancelBatchLabel(batch) }}
           </button>
@@ -246,12 +246,12 @@
 
         <!-- Batch Unresolved-Intent Controls when > 1 unresolved tasks exist in this batch -->
         <div
-          v-if="batchUnresolvedIntentTaskIds(batch).length > 1"
+          v-if="batchUnresolvedIntentTasks(batch).length > 1"
           class="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[0.72rem] text-amber-900 dark:text-amber-200"
           :data-test="`batch-unresolved-intent-bulk-${batch.id}`"
         >
           <span>
-            本批共有 {{ Math.max(unresolvedIntentCount(batch), batchUnresolvedIntentTaskIds(batch).length) }} 条待核对转存意图<template v-if="unresolvedIntentCount(batch) > batchUnresolvedIntentTaskIds(batch).length">（当前批量处理前 {{ batchUnresolvedIntentTaskIds(batch).length }} 条）</template>，核实百度网盘后可批量处置：
+            本批共有 {{ Math.max(unresolvedIntentCount(batch), batchUnresolvedIntentTasks(batch).length) }} 条待核对转存意图<template v-if="unresolvedIntentCount(batch) > batchUnresolvedIntentTasks(batch).length">（当前批量处理前 {{ batchUnresolvedIntentTasks(batch).length }} 条）</template>，核实百度网盘后可批量处置：
           </span>
           <div class="flex flex-wrap items-center gap-1">
             <button
@@ -259,16 +259,16 @@
               class="btn-ghost px-2 py-0.5 text-[0.7rem] font-semibold text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
               :disabled="working"
               :data-test="`resolve-intent-batch-staged-${batch.id}`"
-              @click="!working && $emit('resolve-intent-tasks', { taskIds: batchUnresolvedIntentTaskIds(batch), resolution: 'mark_staged' })"
+              @click="!working && $emit('resolve-intent-tasks', { tasks: batchUnresolvedIntentTasks(batch), resolution: 'mark_staged' })"
             >
-              全部标为已转存 ({{ batchUnresolvedIntentTaskIds(batch).length }})
+              全部标为已转存 ({{ batchUnresolvedIntentTasks(batch).length }})
             </button>
             <button
               type="button"
               class="btn-ghost px-2 py-0.5 text-[0.7rem] font-semibold text-amber-800 hover:bg-amber-500/10 dark:text-amber-200"
               :disabled="working"
               :data-test="`resolve-intent-batch-requeue-${batch.id}`"
-              @click="!working && $emit('resolve-intent-tasks', { taskIds: batchUnresolvedIntentTaskIds(batch), resolution: 'confirm_not_saved_requeue' })"
+              @click="!working && $emit('resolve-intent-tasks', { tasks: batchUnresolvedIntentTasks(batch), resolution: 'confirm_not_saved_requeue' })"
             >
               全部重排待转存
             </button>
@@ -277,7 +277,7 @@
               class="btn-ghost px-2 py-0.5 text-[0.7rem] font-semibold text-red-600 hover:bg-red-500/10 dark:text-red-400"
               :disabled="working"
               :data-test="`resolve-intent-batch-cancel-${batch.id}`"
-              @click="!working && $emit('resolve-intent-tasks', { taskIds: batchUnresolvedIntentTaskIds(batch), resolution: 'confirm_cancel' })"
+              @click="!working && $emit('resolve-intent-tasks', { tasks: batchUnresolvedIntentTasks(batch), resolution: 'confirm_cancel' })"
             >
               全部移出本批
             </button>
@@ -336,7 +336,7 @@
               :data-test="`attention-task-intent-meta-${task.taskId}`"
             >
               预期云端文件：<code>{{ task.expectedRemoteFilename }}</code>
-              <template v-if="task.intentAt"> · 意图登记时间：{{ formatDateShort(task.intentAt) }}</template>
+              · {{ intentDetails(task) }}
             </p>
             <p
               v-if="task.lastError"
@@ -357,7 +357,7 @@
               :disabled="working"
               title="确认已在百度网盘看到该压缩包后，标为已暂存并保留原意图证据，随后可直接下载与安全解包"
               :data-test="`resolve-intent-staged-${task.taskId}`"
-              @click="!working && $emit('resolve-intent-task', { taskId: task.taskId, resolution: 'mark_staged' })"
+              @click="!working && $emit('resolve-intent-tasks', { tasks: [task], resolution: 'mark_staged' })"
             >
               核对已转存（标为已转存）
             </button>
@@ -367,7 +367,7 @@
               :disabled="working"
               title="确认百度网盘未落盘后，清除旧意图并重排为待转存"
               :data-test="`resolve-intent-requeue-${task.taskId}`"
-              @click="!working && $emit('resolve-intent-task', { taskId: task.taskId, resolution: 'confirm_not_saved_requeue' })"
+              @click="!working && $emit('resolve-intent-tasks', { tasks: [task], resolution: 'confirm_not_saved_requeue' })"
             >
               确认未转存（重排）
             </button>
@@ -377,7 +377,7 @@
               :disabled="working"
               title="确认百度网盘未落盘后移出本批，保留原意图审计记录并释放条目回到追更雷达"
               :data-test="`resolve-intent-cancel-${task.taskId}`"
-              @click="!working && $emit('resolve-intent-task', { taskId: task.taskId, resolution: 'confirm_cancel' })"
+              @click="!working && $emit('resolve-intent-tasks', { tasks: [task], resolution: 'confirm_cancel' })"
             >
               确认未转存（移出）
             </button>
@@ -398,7 +398,7 @@
                 : '从当前批次移出此条任务'
             "
             :data-test="`cancel-task-${task.taskId}`"
-            @click="!working && task.status !== 'claimed' && $emit('cancel-task', task.taskId)"
+            @click="!working && task.status !== 'claimed' && $emit('cancel-task', task)"
           >
             {{ task.status === 'claimed' ? '插件转存中' : '移出此项' }}
           </button>
@@ -453,7 +453,7 @@
                   :data-test="`attention-task-intent-meta-${task.taskId}`"
                 >
                   预期云端文件：<code>{{ task.expectedRemoteFilename }}</code>
-                  <template v-if="task.intentAt"> · 意图登记时间：{{ formatDateShort(task.intentAt) }}</template>
+                  · {{ intentDetails(task) }}
                 </p>
               </div>
               <div
@@ -467,7 +467,7 @@
                   :disabled="working"
                   title="确认已在百度网盘看到该压缩包后，标为已暂存并保留原意图证据，随后可直接下载与安全解包"
                   :data-test="`resolve-intent-staged-${task.taskId}`"
-                  @click="!working && $emit('resolve-intent-task', { taskId: task.taskId, resolution: 'mark_staged' })"
+                  @click="!working && $emit('resolve-intent-tasks', { tasks: [task], resolution: 'mark_staged' })"
                 >
                   核对已转存（标为已转存）
                 </button>
@@ -477,7 +477,7 @@
                   :disabled="working"
                   title="确认百度网盘未落盘后，清除旧意图并重排为待转存"
                   :data-test="`resolve-intent-requeue-${task.taskId}`"
-                  @click="!working && $emit('resolve-intent-task', { taskId: task.taskId, resolution: 'confirm_not_saved_requeue' })"
+                  @click="!working && $emit('resolve-intent-tasks', { tasks: [task], resolution: 'confirm_not_saved_requeue' })"
                 >
                   确认未转存（重排）
                 </button>
@@ -487,7 +487,7 @@
                   :disabled="working"
                   title="确认百度网盘未落盘后移出本批，保留原意图审计记录并释放条目回到追更雷达"
                   :data-test="`resolve-intent-cancel-${task.taskId}`"
-                  @click="!working && $emit('resolve-intent-task', { taskId: task.taskId, resolution: 'confirm_cancel' })"
+                  @click="!working && $emit('resolve-intent-tasks', { tasks: [task], resolution: 'confirm_cancel' })"
                 >
                   确认未转存（移出）
                 </button>
@@ -508,7 +508,7 @@
                     : '从当前批次移出此条任务'
                 "
                 :data-test="`cancel-task-${task.taskId}`"
-                @click="!working && task.status !== 'claimed' && $emit('cancel-task', task.taskId)"
+                @click="!working && task.status !== 'claimed' && $emit('cancel-task', task)"
               >
                 {{ task.status === 'claimed' ? '插件转存中' : '移出此项' }}
               </button>
@@ -580,7 +580,6 @@ import type {
 import {
   batchStatusLabel,
   transferredCancellationCount,
-  formatDateShort,
   type BatchUnpackProgressState,
   type LiveStagingArchiveItem
 } from '../../utils/upstream-radar-formatters';
@@ -596,10 +595,9 @@ const props = defineProps<{
 defineEmits<{
   (e: 'retry-batch', batchId: string): void;
   (e: 'release-stuck-batch', batchId: string): void;
-  (e: 'cancel-batch', batchId: string): void;
-  (e: 'cancel-task', taskId: number): void;
-  (e: 'resolve-intent-task', payload: { taskId: number; resolution: UnresolvedIntentResolution }): void;
-  (e: 'resolve-intent-tasks', payload: { taskIds: number[]; resolution: UnresolvedIntentResolution }): void;
+  (e: 'cancel-batch', batch: UpstreamStagingBatchView): void;
+  (e: 'cancel-task', task: UpstreamStagingAttentionTask): void;
+  (e: 'resolve-intent-tasks', payload: { tasks: UpstreamStagingAttentionTask[]; resolution: UnresolvedIntentResolution }): void;
   (e: 'scan-inbox'): void;
   (e: 'unpack-all', targets: LiveStagingArchiveItem[]): void;
   (e: 'stop-batch-unpack'): void;
@@ -724,10 +722,14 @@ function batchAttentionTasks(batch: UpstreamStagingBatchView): UpstreamStagingAt
   return batch.attentionTasks ?? [];
 }
 
-function batchUnresolvedIntentTaskIds(batch: UpstreamStagingBatchView): number[] {
-  return batchAttentionTasks(batch)
-    .filter((t) => Boolean(t.hasUnresolvedSaveIntent))
-    .map((t) => t.taskId);
+function batchUnresolvedIntentTasks(batch: UpstreamStagingBatchView): UpstreamStagingAttentionTask[] {
+  return batchAttentionTasks(batch).filter(t => t.hasUnresolvedSaveIntent);
+}
+
+function intentDetails(task: UpstreamStagingAttentionTask): string {
+  const registered = task.intentAt ? new Date(task.intentAt) : null;
+  const time = registered && Number.isFinite(registered.getTime()) ? registered.toLocaleString('zh-CN', { hour12: false }) : '未知';
+  return `领取次数 ${task.attemptCount} · 意图登记时间 ${time}`;
 }
 
 function trueAttentionTotal(batch: UpstreamStagingBatchView): number {
