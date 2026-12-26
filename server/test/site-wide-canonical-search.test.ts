@@ -1083,6 +1083,24 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     expect(page(2)).toMatchObject({ total: 2, items: [{ id: four }] });
   });
 
+  function traceImageRescans(database: typeof db.connection) {
+    const prepare = database.prepare.bind(database);
+    const rescanned: number[] = [];
+    const spy = vi.spyOn(database, 'prepare').mockImplementation(sql => {
+      const statement = prepare(sql);
+      if (sql.includes('AS bestRank')) {
+        const iterate = statement.iterate.bind(statement);
+        vi.spyOn(statement, 'iterate').mockImplementation((...params) => {
+          const ids = params.find(value => typeof value === 'string' && value.startsWith('['));
+          if (typeof ids === 'string') rescanned.push(...JSON.parse(ids));
+          return iterate(...params);
+        });
+      }
+      return statement;
+    });
+    return { rescanned, spy };
+  }
+
   it('ranks single-token hits on the same image without rescanning filename-only posts for unrelated EXIF', async () => {
     const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
     const folder = repositories.folderRepository.upsert({ name: 'Lab', slug: 'lab', folderPath: 'Lab' });
@@ -1106,24 +1124,54 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
       WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
       INSERT INTO search_filename_dict(filename_lc) SELECT 'photon-' || i FROM n
     `);
-    const prepare = database.prepare.bind(database);
-    const rescanned: number[] = [];
-    const spy = vi.spyOn(database, 'prepare').mockImplementation(sql => {
-      const statement = prepare(sql);
-      if (sql.includes('LEFT JOIN image_search_exif') && sql.includes('AS bestRank')) {
-        const iterate = statement.iterate.bind(statement);
-        vi.spyOn(statement, 'iterate').mockImplementation((...params) => {
-          const ids = params.find(value => typeof value === 'string' && value.startsWith('['));
-          if (typeof ids === 'string') rescanned.push(...JSON.parse(ids));
-          return iterate(...params);
-        });
-      }
-      return statement;
-    });
+    const { rescanned, spy } = traceImageRescans(database);
     try {
       expect(search().map(row => [row.postId, row.searchRank])).toEqual(expected);
       expect(rescanned).not.toContain(filenameOnly);
       expect(rescanned.sort()).toEqual([separate, combined, exifOnly].sort());
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('ranks scoped filenames on the first pass and rescans just the eligible EXIF hits', async () => {
+    const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
+    const folder = repositories.folderRepository.upsert({ name: 'Case', slug: 'case', folderPath: 'Case' });
+    const add = (source: string, filenames: string[]) =>
+      insertCarouselPost({ folderId: folder.id, sourcePath: 'Case/' + source, filenames });
+    const first = add('1', ['focus-front.png', 'prefix-focus.png', 'focus']);
+    const mixed = add('2', ['focus-side.png', 'lens.png']);
+    const hidden = add('3', ['focus-unselected.png']);
+    const database = db.connection;
+    database.prepare("UPDATE images SET exif_json=? WHERE filename IN ('lens.png','focus-unselected.png')")
+      .run(JSON.stringify({ cameraMake: 'focus' }));
+    const tiny = new Set([first, mixed]);
+    const wide = new Set([...tiny, ...Array.from({ length: 4000 }, (_, i) => 1000000 + i)]);
+    // SQLite LIKE can stop at an embedded NUL. A dictionary hit alone cannot prove a literal match.
+    for (const restrictToPostIds of [undefined, tiny, wide]) {
+      const results = searchVisiblePostMatches('s\0', {
+        database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL, restrictToPostIds
+      });
+      expect.soft(results).toEqual([]);
+    }
+    const { rescanned, spy } = traceImageRescans(database);
+    try {
+      for (const broad of [false, true]) {
+        if (broad) database.exec(`
+          WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
+          INSERT INTO search_filename_dict(filename_lc) SELECT 'focus-' || i FROM n
+        `);
+        for (const restrictToPostIds of [tiny, wide]) {
+          rescanned.length = 0;
+          const results = searchVisiblePostMatches('focus', {
+            database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL, restrictToPostIds
+          });
+          expect(results.map(row => [row.postId, row.searchRank])).toEqual([[first, 258], [mixed, 198]]);
+          expect.soft(rescanned).not.toContain(first);
+          expect.soft(rescanned).not.toContain(hidden);
+          expect(rescanned).toContain(mixed);
+        }
+      }
     } finally {
       spy.mockRestore();
     }
