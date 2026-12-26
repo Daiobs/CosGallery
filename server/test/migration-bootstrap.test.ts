@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 import { resolveBinary } from 'dbmate';
+import { TEST_DBMATE_FLAGS } from '../src/db/test-migration-template.js';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type MigrationModule = typeof import('../src/db/migration.js');
@@ -813,6 +814,7 @@ ALTER TABLE images ADD COLUMN migration_note TEXT NULL;
       [
         '--url', `sqlite:${pathToFileURL(databasePath).pathname}`,
         '--migrations-dir', through000014,
+        ...TEST_DBMATE_FLAGS,
         '--no-dump-schema',
         'down'
       ],

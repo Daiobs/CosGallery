@@ -64,7 +64,15 @@
     "viewModeReader": "连续流",
     "readerList": "连续阅读流中的图集媒体",
     "readerControlsLabel": "连续流阅读控制",
-    "readerQuickControls": "展开或收起阅读选项",
+    "readerQuickControls": "阅读定位与显示选项",
+    "readerLocate": "定位",
+    "readerJumpInput": "输入序号（1–{total}）",
+    "readerJump": "跳转",
+    "readerJumpInvalid": "请输入 1 到 {total} 之间的整数",
+    "readerNextVideo": "下个视频 · {position}",
+    "readerFirstVideo": "首个视频 · {position}",
+    "readerJumpBack": "返回",
+    "readerReturnPosition": "返回跳转前的位置（第 {position} 项）",
     "readerWidthLabel": "阅读宽度",
     "readerWidthFit": "适屏",
     "readerWidthWide": "宽幅",
@@ -106,6 +114,7 @@
     "automaticLoading": "到达列表末尾后会自动加载更多内容。"
   },
   "app": {
+    "accessUnavailable": "暂时无法确认访问权限，部分功能可能不可用。",
     "authLoading": {
       "eyebrow": "访问保护",
       "title": "正在检查访问权限",
@@ -1603,6 +1612,7 @@
     }
   },
   "explore": {
+    "historySessionOnly": "最近搜索的更改未能保存。重新打开页面后，旧记录可能仍在。",
     "back": "返回探索",
     "carouselCountAria": "共 {count} 项媒体",
     "searchPlaceholder": "搜索博主、别名、作品标题或文件名",
@@ -1893,6 +1903,7 @@
     "unpinTag": "取消置顶",
     "manageOnWorkPage": "前往作品页管理标签",
     "manageTagsLink": "管理标签",
+    "loadError": "作品标签加载失败。",
     "actionError": "更新作品标签失败。",
     "namespaces": {
       "all": "全部",

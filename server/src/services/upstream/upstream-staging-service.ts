@@ -2437,7 +2437,7 @@ export class UpstreamStagingService {
           ...new Set(skippedPeerInFlightEntries.flatMap((item) => item.peerMatches.map((m) => m.source)))
         ].join(' / ');
         throw new UpstreamStagingError(
-          `所选条目均已在其他上游源（${peerSources}）的活跃暂存批次或本地解包队列中，已自动防重跳过；若确需重复排批，可选择「仍强制加入批次」。`,
+          `本次未新增。跨站防重跳过 ${skippedPeerInFlightEntries.length} 条来源记录，对应条目已在其他上游源（${peerSources}）的活跃暂存批次或本地解包队列中。请核对后再决定是否重复排批。`,
           'PEER_SOURCE_ALREADY_IN_FLIGHT',
           409,
           {

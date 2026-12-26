@@ -808,6 +808,17 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
     expect(partialBatch.createdCount).toBe(1);
     expect(partialBatch.skippedPeerInFlightCount).toBe(1);
 
+    // The same request now hits one peer and one already active entry, not two peers.
+    expect(() => staging.createOrAppendBatch({
+      source: 'synth-beta',
+      entryIds: [betaSeed.entryIds[0]!, betaSeed.entryIds[2]!]
+    })).toThrow(expect.objectContaining({
+      status: 409,
+      code: 'PEER_SOURCE_ALREADY_IN_FLIGHT',
+      message: expect.stringContaining('跨站防重跳过 1 条来源记录'),
+      details: expect.objectContaining({ skippedPeerInFlightCount: 1 })
+    }));
+
     // 5. Explicit allowPeerDuplicate: true overrides the soft guard
     const overrideBatch = staging.createOrAppendBatch({
       batchId: partialBatch.batch.id,

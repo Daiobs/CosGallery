@@ -129,6 +129,68 @@ describe('admission candidate review evidence',()=>{
     wrapper.unmount();
   });
 
+  it('uses the same net and total sizes on the item, waiting comparison and peer row without changing the decision', async () => {
+    const mib = 1024 ** 2;
+    const cover = { relativePath: '001.jpg', branch: null, size: 2048, url: '/preview-001.jpg' };
+    const peer: AdmissionItem = {
+      ...item, key: 'peer', sourceRelativePath: 'Moon alternate',
+      summary: { images: 10, videos: 0, other: 1, bytes: 3 * mib, netBytes: 2 * mib, adOther: 1 },
+      ads: [{ relativePath: 'promo.txt', size: mib }]
+    };
+    const pending: AdmissionItem = {
+      ...item,
+      summary: { images: 10, videos: 0, other: 1, bytes: 3 * mib },
+      ads: [{ relativePath: 'readme.txt', size: 2 * mib }],
+      previewSamples: { cover, rootSamples: [cover], branchSamples: {}, totalSampled: 1 },
+      peerCandidates: [{ sourceRelativePath: peer.sourceRelativePath, reasons: ['同系列'] }]
+    };
+    const wrapper = render(pending);
+    await wrapper.setProps({ peers: [{ item: peer, action: admissionAction(peer, 'defer') }] });
+    const label = '扣除广告及附件候选后 1.00 MiB（总 3.00 MiB）';
+    expect(wrapper.get('[data-test=item-media-summary]').text()).toContain(label);
+    expect(wrapper.find('[data-test=waiting-vs-candidate-strip]').exists()).toBe(false);
+    await wrapper.get('[data-test=waiting-samples-toggle]').trigger('click');
+    expect(wrapper.get('[data-test=waiting-vs-candidate-strip]').text()).toContain(label);
+    const comparison = wrapper.get('[data-test=peer-metrics]').text();
+    expect(comparison).toContain('扣除广告及附件候选后 2.00 MiB（总 3.00 MiB）');
+    expect(comparison).toContain('净媒体数一致（体积不同）');
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined();
+    expect(wrapper.emitted('select-work')).toBeUndefined();
+    wrapper.unmount();
+  });
+
+  it.each([
+    { bytes: 2 * 1024 ** 2, size: 800, total: '2.00 MiB', deduction: '800 B' },
+    { bytes: 2 * 1024 ** 3, size: 2 * 1024 ** 2, total: '2.00 GiB', deduction: '2.00 MiB' }
+  ])('shows the preview deduction when both sizes round to $total, independent of approval', async ({ bytes, size, total, deduction }) => {
+    const pending: AdmissionItem = {
+      ...item, summary: { images: 10, videos: 0, other: 1, bytes, netBytes: bytes - size },
+      ads: [{ relativePath: 'readme.txt', size }]
+    };
+    const wrapper = render(pending);
+    const label = `总 ${total} · 广告及附件候选 ${deduction}`;
+    const metrics = wrapper.get('[data-test=item-media-summary]');
+    expect(metrics.text()).toContain(label);
+    const model = admissionAction(pending, 'new');
+    await wrapper.setProps({ modelValue: model });
+    expect(metrics.text()).toContain(label);
+    await wrapper.get('.item-ad-entry input[type=checkbox]').setValue(false);
+    expect(model.approvedAds).toEqual([]);
+    expect(metrics.text()).toContain(label);
+    expect(metrics.text().split(total)).toHaveLength(2);
+    wrapper.unmount();
+  });
+
+  it('keeps a zero net size distinct from the original total', () => {
+    const wrapper = render({
+      ...item, summary: { images: 1, videos: 0, other: 0, bytes: 8192, adImages: 1, netImages: 0, netBytes: 0 },
+      ads: [{ relativePath: 'promo.jpg', size: 8192, automatic: true }]
+    });
+    expect(wrapper.get('[data-test=item-media-summary]').text()).toContain('扣除广告及附件候选后 0 B（总 8192 B）');
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined();
+    wrapper.unmount();
+  });
+
   it('PR-A A3: renders live peer metrics, emits keep-skip-peers / focus-peer, and emits change on primary/reason edits',async()=>{
     const peerItem:AdmissionItem={...item,key:'peer-2',sourceRelativePath:'002 Sample Duplicate',summary:{images:20,videos:1,other:0,bytes:200_000,netImages:20,adImages:0,netBytes:200_000},candidates:[]};
     const mainItem:AdmissionItem={...item,key:'peer-1',sourceRelativePath:'001 Sample',summary:{images:20,videos:1,other:0,bytes:200_000,netImages:20,adImages:0,netBytes:200_000},candidates:[],reviewIssues:['batch_candidate'],peerCandidates:[{sourceRelativePath:'002 Sample Duplicate',reasons:['核心标题一致']}]};

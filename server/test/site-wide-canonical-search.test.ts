@@ -947,6 +947,236 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     }
   });
 
+  it('reads explicit titles without collecting sibling paths while preserving mixed legacy ambiguity', async () => {
+    const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
+    const folder = repositories.folderRepository.upsert({ name: 'Museum', slug: 'museum', folderPath: 'Museum' });
+    const creatorId = insertCreator({ name: 'North', seedId: 'north' });
+    const localCreatorFolderId = linkFolder({ folderId: folder.id, creatorId, relativePath: 'Museum', folderName: 'Museum' });
+    const addPost = (name: string, caption: string) => insertSinglePost({
+      folderId: folder.id, sourcePath: 'Museum/' + name, caption, filename: 'frame.jpg'
+    });
+    const addCopy = (relativePath: string, postId: number | null, isActive: 0 | 1 = 1) => insertWorkAndLocalCopy({
+      creatorId, localCreatorFolderId, relativePath, folderName: relativePath, postId, displayTitle: 'Jasper', isActive
+    });
+    const direct = addPost('A', 'Copper');
+    addCopy('A', direct);
+    const read = (term: string) => searchVisiblePostMatches(term, {
+      database: db.connection, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL
+    });
+    const spy = vi.spyOn(db.connection, 'prepare');
+    try {
+      expect(read('copper jasper').map(x => x.postId)).toEqual([direct]);
+      expect.soft(spy.mock.calls.some(([sql]) => sql.includes('copy.relative_path AS copyRelativePath'))).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+
+    const legacy = addPost('B', 'Jasper');
+    const blocked = addPost('C', 'Jasper');
+    const ambiguous = addPost('D', 'Jasper');
+    const foreign = addPost('F', 'Jasper');
+    const otherCreator = insertCreator({ name: 'West', seedId: 'west' });
+    insertWorkAndLocalCopy({
+      creatorId: otherCreator, localCreatorFolderId, relativePath: 'F', folderName: 'F', postId: foreign, displayTitle: 'Jasper'
+    });
+    addCopy('B', null);
+    addCopy('C', null);
+    // Even an inactive explicit link rules out interpreting the path as a legacy copy.
+    addCopy('Old', blocked, 0);
+    addCopy('D', null);
+    // An active copy bound to another post still competes for the same normalized path.
+    addCopy('/D', addPost('E', ''));
+    const ranked = new Map(read('jasper').map(row => [row.postId, row.searchRank]));
+    expect(ranked.get(direct)).toBe(270);
+    expect(ranked.get(legacy)).toBe(540);
+    expect(ranked.get(blocked)).toBe(270);
+    expect(ranked.get(ambiguous)).toBe(270);
+    expect(ranked.get(foreign)).toBe(270);
+  });
+
+  function seedSearchPages() {
+    const { id: folderId } = repositories.folderRepository.upsert({ name: 'Lens', slug: 'lens', folderPath: 'Lens' });
+    return [1, 2, 3, 4].map(i => insertCarouselPost({
+      folderId, sourcePath: 'Lens/Set-' + i, filenames: ['front.jpg', 'nebula-' + i + '.jpg'], sortTimestamp: 500 - i
+    }));
+  }
+
+  it('reuses only the last eligible ranking on subsequent pages, still resolving matched members', async () => {
+    const ids = seedSearchPages();
+    const { galleryService } = await import('../src/services/gallery-service.js');
+    const spy = vi.spyOn(db.connection, 'prepare');
+    const scans = () => spy.mock.calls.filter(([sql]) => sql.includes('FROM search_filename_fts f')).length;
+    const page = (n: number, admin = true) => galleryService.searchMedia('nebula', n, 1, { includeAdminFields: admin });
+    try {
+      expect(page(1)).toMatchObject({ total: 4, items: [{ id: ids[0], matchedMediaIndex: 2 }] });
+      expect(scans()).toBe(1);
+      expect(page(2)).toMatchObject({ total: 4, items: [{ id: ids[1], matchedMediaIndex: 2 }] });
+      expect(page(3).items[0]?.id).toBe(ids[2]);
+      expect(scans()).toBe(1);
+      expect(page(1).items[0]?.id).toBe(ids[0]);
+      expect(scans()).toBe(2);
+      expect(page(2, false).items[0]?.id).toBe(ids[1]);
+      expect(scans()).toBe(3);
+      expect(page(3, false).items[0]?.id).toBe(ids[2]);
+      expect(scans()).toBe(4);
+      expect(galleryService.searchMedia('unrelated', 1, 1, { includeAdminFields: false }).total).toBe(0);
+      expect(scans()).toBe(5);
+      expect(page(2).items[0]?.id).toBe(ids[1]);
+      expect(scans()).toBe(5);
+      const { notifyLibraryIndexReset } = await import('../src/db/library-reset-hooks.js');
+      notifyLibraryIndexReset(db.connection);
+      expect(page(2).items[0]?.id).toBe(ids[1]);
+      expect(scans()).toBe(6);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('matches the full filter membership and query even when the caller reuses a mutable set', () => {
+    const [one, two, three, four] = seedSearchPages() as [number, number, number, number];
+    const allowed = new Set([one, two]);
+    const page = (n: number, q = 'nebula', ids: ReadonlySet<number> = allowed) => {
+      const options = { restrictToPostIds: ids, reuseRanking: true };
+      return repositories.postRepository.searchVisiblePosts(q, n, 1, options).items[0]?.id;
+    };
+    const spy = vi.spyOn(db.connection, 'prepare');
+    const scans = () => spy.mock.calls.filter(([sql]) => sql.includes('FROM search_filename_fts f')).length;
+    try {
+      expect(page(1)).toBe(one);
+      expect(page(2, 'nebula', new Set([two, one]))).toBe(two);
+      expect(scans()).toBe(1);
+      allowed.delete(two);
+      allowed.add(three);
+      expect(page(2)).toBe(three);
+      expect(page(2, 'absent')).toBeUndefined();
+      expect(page(2)).toBe(three);
+      expect(page(2, 'nebula', new Set([three, four]))).toBe(four);
+      expect(repositories.postRepository.searchVisiblePosts('nebula', 2, 1, { reuseRanking: true }).items[0]?.id).toBe(two);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('never carries page rankings over same-connection writes, rollback or a commit on another connection', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const [one, two, three, four] = seedSearchPages();
+    const page = (n: number) => repositories.postRepository.searchVisiblePosts('nebula', n, 1, { reuseRanking: true });
+    expect(page(1).items[0]?.id).toBe(one);
+    const database = db.connection;
+    const trash = database.prepare('UPDATE posts SET is_trashed = 1 WHERE id = ?');
+    trash.run(one!);
+    expect(page(2)).toMatchObject({ total: 3, items: [{ id: three }] });
+    database.exec('BEGIN');
+    try {
+      trash.run(two!);
+      expect(page(2)).toMatchObject({ total: 2, items: [{ id: four }] });
+    } finally {
+      database.exec('ROLLBACK');
+    }
+    expect(page(2)).toMatchObject({ total: 3, items: [{ id: three }] });
+    const external = new DatabaseSync(path.join(root, 'DB_DIR', 'gallery.sqlite'));
+    try {
+      external.prepare('UPDATE posts SET is_trashed = 1 WHERE id = ?').run(three!);
+    } finally {
+      external.close();
+    }
+    expect(page(2)).toMatchObject({ total: 2, items: [{ id: four }] });
+  });
+
+  function traceImageRescans(database: typeof db.connection) {
+    const prepare = database.prepare.bind(database);
+    const rescanned: number[] = [];
+    const spy = vi.spyOn(database, 'prepare').mockImplementation(sql => {
+      const statement = prepare(sql);
+      if (sql.includes('AS bestRank')) {
+        const iterate = statement.iterate.bind(statement);
+        vi.spyOn(statement, 'iterate').mockImplementation((...params) => {
+          const ids = params.find(value => typeof value === 'string' && value.startsWith('['));
+          if (typeof ids === 'string') rescanned.push(...JSON.parse(ids));
+          return iterate(...params);
+        });
+      }
+      return statement;
+    });
+    return { rescanned, spy };
+  }
+
+  it('ranks single-token hits on the same image without rescanning filename-only posts for unrelated EXIF', async () => {
+    const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
+    const folder = repositories.folderRepository.upsert({ name: 'Lab', slug: 'lab', folderPath: 'Lab' });
+    const add = (sourcePath: string, filenames: string[]) =>
+      insertCarouselPost({ folderId: folder.id, sourcePath, filenames });
+    const filenameOnly = add('Lab/File', ['frame-photon.jpg', 'photon-front.jpg', 'photon']);
+    const separate = add('Lab/Split', ['photon-side.jpg', 'body.jpg']);
+    const combined = add('Lab/Pair', ['photon-other.jpg', 'frame-photon-two.jpg']);
+    const exifOnly = add('Lab/Device', ['last.jpg', 'device.jpg']);
+    const database = db.connection;
+    database.prepare("UPDATE images SET exif_json = ? WHERE filename IN ('body.jpg','device.jpg','frame-photon-two.jpg')")
+      .run(JSON.stringify({ cameraMake: 'Photon', cameraModel: 'Photon X', lensModel: 'Photon' }));
+    const search = () => searchVisiblePostMatches('photon', {
+      database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL
+    });
+    const expected = [[filenameOnly, 258], [combined, 234], [separate, 198], [exifOnly, 76]];
+    expect(search().map(row => [row.postId, row.searchRank])).toEqual(expected);
+
+    // Repeat through the broad filename fallback. No additional media is required.
+    database.exec(`
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
+      INSERT INTO search_filename_dict(filename_lc) SELECT 'photon-' || i FROM n
+    `);
+    const { rescanned, spy } = traceImageRescans(database);
+    try {
+      expect(search().map(row => [row.postId, row.searchRank])).toEqual(expected);
+      expect(rescanned).not.toContain(filenameOnly);
+      expect(rescanned.sort()).toEqual([separate, combined, exifOnly].sort());
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('ranks scoped filenames on the first pass and rescans just the eligible EXIF hits', async () => {
+    const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
+    const folder = repositories.folderRepository.upsert({ name: 'Case', slug: 'case', folderPath: 'Case' });
+    const add = (source: string, filenames: string[]) =>
+      insertCarouselPost({ folderId: folder.id, sourcePath: 'Case/' + source, filenames });
+    const first = add('1', ['focus-front.png', 'prefix-focus.png', 'focus']);
+    const mixed = add('2', ['focus-side.png', 'lens.png']);
+    const hidden = add('3', ['focus-unselected.png']);
+    const database = db.connection;
+    database.prepare("UPDATE images SET exif_json=? WHERE filename IN ('lens.png','focus-unselected.png')")
+      .run(JSON.stringify({ cameraMake: 'focus' }));
+    const tiny = new Set([first, mixed]);
+    const wide = new Set([...tiny, ...Array.from({ length: 4000 }, (_, i) => 1000000 + i)]);
+    // SQLite LIKE can stop at an embedded NUL. A dictionary hit alone cannot prove a literal match.
+    for (const restrictToPostIds of [undefined, tiny, wide]) {
+      const results = searchVisiblePostMatches('s\0', {
+        database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL, restrictToPostIds
+      });
+      expect.soft(results).toEqual([]);
+    }
+    const { rescanned, spy } = traceImageRescans(database);
+    try {
+      for (const broad of [false, true]) {
+        if (broad) database.exec(`
+          WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
+          INSERT INTO search_filename_dict(filename_lc) SELECT 'focus-' || i FROM n
+        `);
+        for (const restrictToPostIds of [tiny, wide]) {
+          rescanned.length = 0;
+          const results = searchVisiblePostMatches('focus', {
+            database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL, restrictToPostIds
+          });
+          expect(results.map(row => [row.postId, row.searchRank])).toEqual([[first, 258], [mixed, 198]]);
+          expect.soft(rescanned).not.toContain(first);
+          expect.soft(rescanned).not.toContain(hidden);
+          expect(rescanned).toContain(mixed);
+        }
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('[PR52-P2-2] pushes restrictToPostIds down into EXIF SQL lookup for multi-token creator + EXIF queries', async () => {
     const targetFolder = repositories.folderRepository.upsert({
       name: 'AlphaExifCreator',

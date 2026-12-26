@@ -74,6 +74,7 @@
       data-test="reader-floating-dock"
       @pointerenter="onDockPointerEnter"
       @pointerleave="onDockPointerLeave"
+      @focusout="onDockFocusOut"
     >
       <div
         v-if="dockExpanded"
@@ -82,6 +83,37 @@
         :aria-label="t('workGallery.readerControlsLabel')"
         data-test="reader-dock-panel"
       >
+        <form v-if="items.length > 1" class="work-reader__jump" data-test="reader-jump-form" @submit.prevent="jumpTo(jumpIndex)">
+          <input
+            ref="jumpInput"
+            v-model.trim="jumpNumber"
+            class="work-reader__jump-input"
+            type="text"
+            inputmode="numeric"
+            enterkeyhint="go"
+            autocomplete="off"
+            data-test="reader-jump-input"
+            :placeholder="`1–${items.length}`"
+            :aria-label="t('workGallery.readerJumpInput', { total: items.length })"
+            :aria-invalid="Boolean(jumpNumber && jumpIndex === null)"
+            @focus="dockPinned = true"
+          />
+          <button type="submit" class="work-reader__tool-btn" data-test="reader-jump-submit" :disabled="jumpIndex === null">
+            {{ t('workGallery.readerJump') }}
+          </button>
+          <button
+            v-if="nextVideoIndex !== undefined"
+            type="button"
+            class="work-reader__tool-btn"
+            data-test="reader-jump-video"
+            @click="jumpTo(nextVideoIndex)"
+          >
+            {{ t(nextVideoIndex === videoIndexes[0] ? 'workGallery.readerFirstVideo' : 'workGallery.readerNextVideo', { position: nextVideoIndex + 1 }) }}
+          </button>
+          <span v-if="jumpNumber && jumpIndex === null" class="work-reader__jump-error" role="alert">
+            {{ t('workGallery.readerJumpInvalid', { total: items.length }) }}
+          </span>
+        </form>
         <div class="work-reader__width-group" role="group" :aria-label="t('workGallery.readerWidthLabel')">
           <button
             v-for="option in READER_WIDTH_OPTIONS"
@@ -113,18 +145,19 @@
 
       <div class="work-reader__dock-pill">
         <button
+          ref="dockTrigger"
           type="button"
           class="work-reader__dock-trigger"
           data-test="reader-dock-toggle"
-          aria-haspopup="true"
           :aria-expanded="dockExpanded"
-          :aria-label="t('workGallery.readerQuickControls')"
-          :title="t('workGallery.readerQuickControls')"
+          :aria-label="`${dockLabel} · ${currentIndex + 1} / ${items.length}`"
+          :title="dockLabel"
           @click="toggleDockPinned"
         >
           <span class="work-reader__counter" data-test="reader-progress-counter">
             {{ currentIndex + 1 }} / {{ items.length }}
           </span>
+          <span v-if="items.length > 1">{{ t('workGallery.readerLocate') }}</span>
           <span
             class="work-reader__dock-chevron"
             :class="{ 'work-reader__dock-chevron--open': dockExpanded }"
@@ -134,6 +167,17 @@
           </span>
         </button>
 
+        <button
+          v-if="jumpOrigin"
+          type="button"
+          class="work-reader__dock-top-btn"
+          data-test="reader-jump-back"
+          :aria-label="t('workGallery.readerReturnPosition', { position: jumpOrigin.anchor.index + 1 })"
+          :title="t('workGallery.readerReturnPosition', { position: jumpOrigin.anchor.index + 1 })"
+          @click="returnFromJump"
+        >
+          {{ t('workGallery.readerJumpBack') }}
+        </button>
         <button
           type="button"
           class="work-reader__dock-top-btn"
@@ -226,6 +270,10 @@ const { readerWidth, setReaderWidth } = useWorkViewModePreference();
 const outerRef = ref<HTMLElement | null>(null);
 const streamRef = ref<HTMLElement | null>(null);
 const dockRef = ref<HTMLElement | null>(null);
+const dockTrigger = ref<HTMLButtonElement | null>(null);
+const jumpInput = ref<HTMLInputElement | null>(null);
+const jumpNumber = ref('');
+const jumpOrigin = ref<{ anchor: ReaderScrollAnchor; correction: number; targetIndex: number | null } | null>(null);
 const containerWidth = ref(0);
 const containerTop = ref(0);
 const windowWidth = ref(typeof window === 'undefined' ? 1024 : window.innerWidth);
@@ -295,12 +343,14 @@ function handleUserInteractionStart() {
   programmaticScrollUntil = 0;
 }
 
-function currentActiveRole(): ReadingProgressRole {
-  if (getActivePinia()) {
-    return resolveReadingProgressRole(useAuthStore());
-  }
-  return props.readingRole;
-}
+// A failed status read can leave the shell's provisional admin defaults in place.
+// Keep reading available, but never use a bookmark until its owner is confirmed.
+const auth = getActivePinia() ? useAuthStore() : null;
+const progressRole = computed(() => {
+  if (!auth) return props.readingRole;
+  if (!auth.ready || !auth.statusConfirmed || !auth.accessGranted) return null;
+  return props.readingRole === resolveReadingProgressRole(auth) ? props.readingRole : null;
+});
 
 function discardPendingProgressSave() {
   clearProgressTimer();
@@ -309,12 +359,13 @@ function discardPendingProgressSave() {
 }
 
 function recordPendingProgress(index: number, itemOverride?: PostMediaItem): boolean {
-  if (props.items.length <= 1) return false;
+  const role = progressRole.value;
+  if (!role || props.items.length <= 1) return false;
   if (resumeBanner.value !== null && index === 0) return false;
   const item = itemOverride ?? props.items[index];
   if (!item) return false;
   lastStableProgress = {
-    role: props.readingRole,
+    role,
     postId: props.postId,
     imageId: item.imageId,
     position: index + 1
@@ -329,7 +380,7 @@ function flushPendingProgressSave() {
   const pending = lastStableProgress;
   hasPendingProgressSave = false;
   // Never resurrect authenticated progress after explicit sign-out or role transition.
-  if (pending.role !== currentActiveRole()) {
+  if (pending.role !== progressRole.value) {
     lastStableProgress = null;
     return;
   }
@@ -346,7 +397,8 @@ function syncPendingScrollFrameForFlush() {
     activeResizeAnchor === null &&
     !hasActivePendingJump() &&
     scrollFrame !== 0 &&
-    typeof window !== 'undefined'
+    typeof window !== 'undefined' &&
+    (jumpOrigin.value?.targetIndex == null || Math.abs(window.scrollY - scrollY.value) > 1)
   ) {
     const latestIdx = findTopVisibleItemIndex(layout.value, window.scrollY - containerTop.value);
     recordPendingProgress(latestIdx);
@@ -376,14 +428,19 @@ function closeDock() {
   clearDockHoverTimer();
   dockPinned.value = false;
   dockHovered.value = false;
+  jumpNumber.value = '';
 }
 
-function toggleDockPinned() {
+function toggleDockPinned(event: MouseEvent) {
   clearDockHoverTimer();
-  dockPinned.value = !dockPinned.value;
-  if (!dockPinned.value) {
-    dockHovered.value = false;
-  }
+  if (dockPinned.value) return closeDock();
+  dockPinned.value = true;
+  // Avoid opening the software keyboard when tapping the video/width controls.
+  if (event.detail === 0) void nextTick(() => jumpInput.value?.focus({ preventScroll: true }));
+}
+
+function onDockFocusOut(event: FocusEvent) {
+  if (event.relatedTarget instanceof Node && !dockRef.value?.contains(event.relatedTarget)) closeDock();
 }
 
 function onDockPointerEnter(event: PointerEvent) {
@@ -435,6 +492,7 @@ const effectiveOriginalQuality = computed(
 );
 
 const dockExpanded = computed(() => !props.modalOpen && (dockPinned.value || dockHovered.value));
+const dockLabel = computed(() => t(props.items.length > 1 ? 'workGallery.readerQuickControls' : 'workGallery.readerControlsLabel'));
 
 const effectiveColumnWidth = computed(() =>
   resolveReaderColumnWidth(containerWidth.value || windowWidth.value || 1120, readerWidth.value)
@@ -456,7 +514,23 @@ const virtualWindow = computed(() =>
   findReaderWindow(layout.value, relTop.value, viewportHeight.value)
 );
 
-const currentIndex = computed(() => findTopVisibleItemIndex(layout.value, relTop.value));
+// Short items at the end can share the same physical scroll position. Keep the
+// chosen ordinal until the reader actually moves, without offsetting the virtual window.
+const currentIndex = computed(() => jumpOrigin.value?.targetIndex ?? findTopVisibleItemIndex(layout.value, relTop.value));
+const jumpIndex = computed(() => {
+  const ordinal = Number(jumpNumber.value);
+  return /^\d+$/.test(jumpNumber.value) && ordinal >= 1 && ordinal <= props.items.length ? ordinal - 1 : null;
+});
+const videoIndexes = computed(() => {
+  const positions: number[] = [];
+  props.items.forEach((item, index) => {
+    if (item.mediaType === 'video') positions.push(index);
+  });
+  return positions;
+});
+const nextVideoIndex = computed(() =>
+  videoIndexes.value.find(index => index > currentIndex.value) ?? videoIndexes.value[0]
+);
 
 const visibleEntries = computed(() => {
   const { startIndex, endIndex } = virtualWindow.value;
@@ -493,6 +567,19 @@ function clearPreloadTimer() {
   }
 }
 
+function readScrollPosition() {
+  if (jumpOrigin.value?.targetIndex != null) {
+    if (Math.abs(window.scrollY - scrollY.value) <= 1) return;
+    jumpOrigin.value.targetIndex = null;
+  }
+  scrollY.value = window.scrollY;
+}
+
+function jumpClampedAtEnd(top: number) {
+  return jumpOrigin.value?.targetIndex != null && window.scrollY < top &&
+    window.scrollY + viewportHeight.value >= containerTop.value + layout.value.totalHeight - 1;
+}
+
 function measureContainer() {
   // Freeze background scroll/position measurements while App.vue holds position:fixed modal lock.
   if (isModalScrollLocked()) return;
@@ -504,7 +591,7 @@ function measureContainer() {
   if (typeof window !== 'undefined') {
     windowWidth.value = window.innerWidth;
     viewportHeight.value = window.innerHeight;
-    scrollY.value = window.scrollY;
+    readScrollPosition();
     if (stream && (outer?.clientWidth ?? 0) > 0) {
       containerTop.value = stream.getBoundingClientRect().top + window.scrollY;
     }
@@ -515,14 +602,15 @@ function captureAnchorBeforeLayoutChange(): ReaderScrollAnchor | null {
   if (activeResizeAnchor !== null) {
     return activeResizeAnchor;
   }
-  if (pendingJumpTargetIndex !== null && Date.now() < pendingJumpExpiresAt) {
-    const jumpedItem = props.items[pendingJumpTargetIndex];
+  const target = jumpOrigin.value?.targetIndex ?? (Date.now() < pendingJumpExpiresAt ? pendingJumpTargetIndex : null);
+  if (target !== null) {
+    const jumpedItem = props.items[target];
     if (jumpedItem) {
       return {
         imageId: jumpedItem.imageId,
-        index: pendingJumpTargetIndex,
+        index: target,
         intraItemRatio: 0,
-        atTop: pendingJumpTargetIndex === 0 && scrollY.value <= containerTop.value
+        atTop: target === 0 && scrollY.value <= containerTop.value
       };
     }
   }
@@ -558,7 +646,7 @@ function applyScrollForAnchor(restoredTop: number) {
     } catch {
       // Ignore unimplemented window.scrollTo in non-browser environments.
     }
-    scrollY.value = restoredTop;
+    scrollY.value = jumpClampedAtEnd(restoredTop) ? window.scrollY : restoredTop;
   } finally {
     isRestoringAnchor = false;
   }
@@ -647,20 +735,26 @@ function handleLayoutResize() {
   }
 }
 
+function cancelScrollMeasure() {
+  if (scrollFrame === 0) return;
+  window.cancelAnimationFrame(scrollFrame);
+  scrollFrame = 0;
+}
+
 function scheduleScrollMeasure() {
   if (isModalScrollLocked() || isRestoringAnchor || scrollFrame !== 0) return;
   scrollFrame = window.requestAnimationFrame(() => {
     scrollFrame = 0;
     if (isModalScrollLocked() || isRestoringAnchor) return;
     if (hasActivePendingJump()) {
-      if (pendingJumpTop !== null && Math.abs(window.scrollY - pendingJumpTop) <= 8) {
+      if (pendingJumpTop !== null && (Math.abs(window.scrollY - pendingJumpTop) <= 8 || jumpClampedAtEnd(pendingJumpTop))) {
         clearPendingJump();
         scrollY.value = window.scrollY;
       }
       // Ignore stale pre-landing async scroll frames so J/K rapid presses and resize anchoring never bounce back.
       return;
     }
-    scrollY.value = window.scrollY;
+    readScrollPosition();
   });
 }
 
@@ -733,8 +827,9 @@ function schedulePreload() {
 
 function hydrateResumeBanner() {
   resumeBanner.value = null;
-  if (props.items.length <= 1) return;
-  const saved = getWorkReadingProgress(props.readingRole, props.postId);
+  const role = progressRole.value;
+  if (!role || props.items.length <= 1) return;
+  const saved = getWorkReadingProgress(role, props.postId);
   if (!saved || saved.position <= 1) return;
   const targetIndex = resolveResumeTargetIndex(props.items, saved);
   if (targetIndex > 0) {
@@ -767,10 +862,51 @@ function scrollToItemIndex(
   } catch {
     // Ignore unimplemented window.scrollTo in non-browser environments.
   }
-  scrollY.value = top;
+  scrollY.value = jumpClampedAtEnd(top) ? window.scrollY : top;
+}
+
+function finishJump() {
+  clearResizeAnchor();
+  flushPendingProgressSave();
+  activeVideoImageId.value = null;
+  closeDock();
+  dockTrigger.value?.focus({ preventScroll: true });
+}
+
+function jumpAnchorTop(anchor: ReaderScrollAnchor) {
+  return resolveAnchoredScrollTop(props.items, layout.value, containerTop.value, anchor) ?? 0;
+}
+
+function jumpTo(index: number | undefined | null) {
+  if (index == null || !props.items[index] || isModalScrollLocked()) return;
+  // A sequence of jumps has one way back. Never replace a saved bookmark merely
+  // because the user wanted to inspect a video or look up an ordinal.
+  if (!jumpOrigin.value) {
+    const anchor = captureAnchorBeforeLayoutChange();
+    if (!anchor) return;
+    // Keep the exact gap above the lookahead item or between the header and first item.
+    const top = hasActivePendingJump() ? scrollY.value : window.scrollY;
+    syncPendingScrollFrameForFlush();
+    jumpOrigin.value = { anchor, correction: top - jumpAnchorTop(anchor), targetIndex: index };
+  } else {
+    jumpOrigin.value.targetIndex = index;
+  }
+  finishJump();
+  scrollToItemIndex(index, 'auto', true);
+}
+
+function returnFromJump() {
+  if (!jumpOrigin.value || isModalScrollLocked()) return;
+  const { anchor, correction } = jumpOrigin.value;
+  jumpOrigin.value = null;
+  finishJump();
+  applyScrollForAnchor(Math.max(0, jumpAnchorTop(anchor) + correction));
 }
 
 async function continueFromSaved() {
+  const role = progressRole.value;
+  if (!role) return;
+  jumpOrigin.value = null;
   const banner = resumeBanner.value;
   resumeBanner.value = null;
   clearResizeAnchor();
@@ -779,12 +915,12 @@ async function continueFromSaved() {
   const expectedPostId = props.postId;
   // Wait for the resume banner to unmount before re-measuring containerTop so the jump lands cleanly.
   await nextTick();
-  if (unmounted || props.postId !== expectedPostId || isModalScrollLocked()) return;
+  if (unmounted || props.postId !== expectedPostId || role !== progressRole.value || isModalScrollLocked()) return;
   measureContainer();
   scrollToItemIndex(banner.targetIndex, 'auto', true);
   const targetItem = props.items[banner.targetIndex];
-  if (targetItem && props.readingRole === currentActiveRole()) {
-    saveWorkReadingProgress(props.readingRole, props.postId, {
+  if (targetItem && role === progressRole.value) {
+    saveWorkReadingProgress(role, props.postId, {
       imageId: targetItem.imageId,
       position: banner.targetIndex + 1
     });
@@ -792,18 +928,22 @@ async function continueFromSaved() {
 }
 
 async function restartFromTop() {
+  const role = progressRole.value;
+  if (!role) return;
+  jumpOrigin.value = null;
   clearResizeAnchor();
   discardPendingProgressSave();
-  removeWorkReadingProgress(props.readingRole, props.postId);
+  removeWorkReadingProgress(role, props.postId);
   resumeBanner.value = null;
   const expectedPostId = props.postId;
   await nextTick();
-  if (unmounted || props.postId !== expectedPostId || isModalScrollLocked()) return;
+  if (unmounted || props.postId !== expectedPostId || role !== progressRole.value || isModalScrollLocked()) return;
   measureContainer();
   scrollToItemIndex(0, 'auto', true);
 }
 
 function scrollToTop() {
+  jumpOrigin.value = null;
   clearResizeAnchor();
   scrollToItemIndex(0, 'auto');
 }
@@ -870,6 +1010,7 @@ async function onReaderKeydown(event: KeyboardEvent) {
   }
   if (event.key === 'Escape' && dockExpanded.value) {
     event.preventDefault();
+    if (dockRef.value?.contains(document.activeElement)) dockTrigger.value?.focus({ preventScroll: true });
     closeDock();
     return;
   }
@@ -897,6 +1038,7 @@ async function onReaderKeydown(event: KeyboardEvent) {
       ? pendingJumpTargetIndex
       : currentIndex.value;
   const nextIndex = key === 'j' ? Math.min(props.items.length - 1, baseIndex + 1) : Math.max(0, baseIndex - 1);
+  if (jumpOrigin.value?.targetIndex != null) jumpOrigin.value.targetIndex = nextIndex;
   if (resumeBanner.value && nextIndex > 0) {
     // Keep rapid J/K presses relative to the pending item while the banner leaves the layout.
     const expectedPostId = props.postId;
@@ -1012,14 +1154,19 @@ watch(effectiveCanToggleOriginal, (available) => {
 });
 
 watch(
-  () => [props.postId, props.readingRole, props.items.length] as const,
+  () => [props.postId, progressRole.value, props.items.length, props.items] as const,
   ([nextPostId, nextRole, nextLength], previous) => {
+    // Unpinning can change the visible ordinal without a scroll by the new reader.
+    if (jumpOrigin.value?.targetIndex != null) programmaticScrollUntil = Date.now() + PROGRAMMATIC_SCROLL_GUARD_MS;
+    jumpOrigin.value = null;
+    closeDock();
     const identityChanged = !previous || nextPostId !== previous[0] || nextRole !== previous[1];
     const initialHydration = previous !== undefined && previous[2] === 0 && nextLength > 0;
     if (previous && nextPostId !== previous[0] && nextRole === previous[1]) {
       flushPendingProgressSave();
     }
     if (identityChanged) {
+      cancelScrollMeasure();
       activeVideoImageId.value = null;
       hadOriginalFallback.value = false;
       preModalAnchor = null;
@@ -1045,7 +1192,7 @@ watch(currentIndex, (idx) => {
     schedulePreload();
     return;
   }
-  if (idx > 0 && resumeBanner.value !== null) {
+  if (idx > 0 && resumeBanner.value !== null && (!jumpOrigin.value || Date.now() >= programmaticScrollUntil)) {
     resumeBanner.value = null;
   }
   scheduleProgressSave();
@@ -1071,10 +1218,7 @@ watch(
       observer?.disconnect();
       window.removeEventListener('resize', handleLayoutResize);
       window.removeEventListener('scroll', scheduleScrollMeasure);
-      if (scrollFrame !== 0) {
-        window.cancelAnimationFrame(scrollFrame);
-        scrollFrame = 0;
-      }
+      cancelScrollMeasure();
     });
   },
   { immediate: true, flush: 'post' }
@@ -1102,10 +1246,7 @@ onBeforeUnmount(() => {
   clearPendingJump();
   discardPendingProgressSave();
   clearPreloadTimer();
-  if (scrollFrame !== 0) {
-    window.cancelAnimationFrame(scrollFrame);
-    scrollFrame = 0;
-  }
+  cancelScrollMeasure();
   window.removeEventListener('keydown', onReaderKeydown);
   window.removeEventListener('wheel', handleUserInteractionStart);
   window.removeEventListener('touchstart', handleUserInteractionStart);
@@ -1216,17 +1357,49 @@ defineExpose({
   align-items: center;
   flex-wrap: wrap;
   justify-content: flex-end;
+  max-width: min(100%, 19rem);
   gap: 0.4rem;
-  padding: 0.35rem 0.5rem;
-  border-radius: 999px;
+  padding: 0.5rem;
+  border-radius: 1rem;
   border: 1px solid var(--border);
   background: color-mix(in srgb, var(--surface) 94%, transparent);
   backdrop-filter: blur(10px);
   box-shadow: 0 8px 26px rgb(0 0 0 / 18%);
 }
+.work-reader__jump {
+  display: flex;
+  flex: 0 0 100%;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.2rem;
+}
+.work-reader__jump-input {
+  flex: 1 1 5rem;
+  min-width: 0;
+  padding: 0.25rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 1rem;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.work-reader__jump-input[aria-invalid='true'] {
+  border-color: var(--status-danger-text);
+}
+.work-reader__jump-error {
+  flex-basis: 100%;
+  color: var(--status-danger-text);
+  font-size: 0.8rem;
+}
 .work-reader__dock-pill {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 0.25rem;
   padding: 0.3rem 0.45rem;
   border-radius: 999px;

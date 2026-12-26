@@ -50,6 +50,10 @@ describe.sequential('library complete-range joint filters', () => {
       addFolder(id);
       if (id <= 61) db.connection.prepare("INSERT INTO archive_catalog_creator_gallery_labels(creator_id,label) VALUES(?,'cosplay')").run(id);
     }
+    db.connection.exec(`
+      INSERT INTO archive_catalog_creator_aliases (creator_id,alias,normalized_alias,source)
+      VALUES (2,'月光・影','月光影','test'), (3,'月光_影','月光影','test')
+    `);
     addFolder(1, '-second');
     addFolder(0); // Unlinked identities stay visible in the existing default range.
   });
@@ -84,6 +88,24 @@ describe.sequential('library complete-range joint filters', () => {
     expect(last.body).toMatchObject({ total: 61, hasMore: false });
     expect(last.body.items).toHaveLength(1);
     expect([...first.body.items, ...last.body.items].every(item => item.preference === preference && item.contentRating === rating)).toBe(true);
+  });
+
+  it('matches creator names and aliases across separators without broadening raw folder or punctuation queries', async () => {
+    const lookup = async (term: string, filters = '') =>
+      (await requestTestApp(app, 'GET', `/api/cos-gallery/creators?q=${encodeURIComponent(term)}${filters}`)).body;
+    expect(await lookup('＠ＣＲＥＡＴＯＲ-００１')).toMatchObject({ total: 1, items: [{ key: 'creator:1' }] });
+    const filter = '&label=cosplay&preference=liked&limit=3';
+    expect(await lookup('共同・别名_1', filter)).toMatchObject({
+      total: 11, hasMore: true, items: (await lookup('共同别名 1', filter)).items
+    });
+    expect(await lookup('共同・别名_124')).toMatchObject({ total: 0 });
+    expect(await lookup('共同・别名_124', '&contentRating=inactive')).toMatchObject({ total: 1 });
+    const collision = await lookup('月光影');
+    expect(collision.total).toBe(2);
+    expect(collision.items.map((item: { key: string }) => item.key).sort()).toEqual(['creator:2', 'creator:3']);
+    expect(await lookup('@._')).toMatchObject({ total: 0 });
+    expect(await lookup('Directory-0')).toMatchObject({ total: 1, items: [{ linkStatus: 'unlinked' }] });
+    expect(await lookup('Directory0')).toMatchObject({ total: 0 });
   });
 
   it('keeps zero combinations empty, old lifecycle ranges exact, and observes preference changes on the next read', async () => {

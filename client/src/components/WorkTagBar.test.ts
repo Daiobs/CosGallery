@@ -215,6 +215,83 @@ describe('WorkTagBar', () => {
     wrapper.unmount();
   });
 
+  async function openPicker(tags: WorkTagChip[] = []) {
+    const router = makeRouter();
+    await router.push('/');
+    const wrapper = mount(WorkTagBar, {
+      props: { workId: 501, tags, canEdit: true }, attachTo: document.body, global: { plugins: [router] }
+    });
+    await flushPromises();
+    await wrapper.get('[data-test="work-tag-add-toggle"]').trigger('click');
+    await flushPromises();
+    vi.mocked(attachWorkTags).mockResolvedValue({ workId: 501, attachedTagIds: [1], activeTags: [makeChip()] });
+    return { wrapper, input: wrapper.get('[data-test="work-tag-search-input"]') };
+  }
+
+  it.each([true, false])('prioritizes an exact alias beyond 30 partial hits, even when already attached (%s)', async attached => {
+    const near = Array.from({ length: 30 }, (_, i) => makeDef({
+      id: 100 + i, displayName: 'Meido ' + i, normalizedName: 'meido ' + i,
+      slug: 'costume:meido-' + i, aliases: []
+    }));
+    vi.mocked(fetchWorkTags).mockResolvedValue({
+      items: [...near, makeDef()], pinnedItems: [],
+      countsByNamespace: { ip: 0, character: 0, costume: 31, theme: 0, general: 0 }
+    });
+    const { input, wrapper } = await openPicker(attached ? [makeChip()] : []);
+    await input.setValue('Meido');
+    const rows = wrapper.findAll('[data-test="work-tag-picker-option"]');
+    expect(rows).toHaveLength(30);
+    expect.soft(rows[0]!.text()).toContain('Maid');
+    await input.trigger('keydown.enter');
+    if (attached) expect(attachWorkTags).not.toHaveBeenCalled();
+    else expect(attachWorkTags).toHaveBeenCalledWith(501, { tagIds: [1] });
+    wrapper.unmount();
+  });
+
+  it('does not submit blank text, a held key or the Enter used to confirm an IME candidate', async () => {
+    const { input, wrapper } = await openPicker();
+    await input.setValue('   ');
+    await input.trigger('keydown.enter');
+    await input.setValue('Maid');
+    for (const detail of [{ isComposing: true }, { keyCode: 229 }]) {
+      const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...detail });
+      input.element.dispatchEvent(event);
+      expect.soft(event.defaultPrevented).toBe(false);
+    }
+    await input.trigger('keydown.enter', { repeat: true });
+    expect(attachWorkTags).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it.each(['slow', 'failed'])('waits for a usable dictionary and a fresh Enter after a %s read', async reason => {
+    type Dictionary = Awaited<ReturnType<typeof fetchWorkTags>>;
+    let resolve!: (value: Dictionary) => void;
+    let reject!: (error: Error) => void;
+    vi.mocked(fetchWorkTags).mockReturnValueOnce(new Promise((yes, no) => { resolve = yes; reject = no; }));
+    const { input, wrapper } = await openPicker();
+    if (reason === 'failed') {
+      reject(new Error('Dictionary unavailable'));
+      await flushPromises();
+    }
+    await input.setValue('Meido');
+    expect.soft(wrapper.find('[data-test="work-tag-create-attach"]').exists()).toBe(false);
+    await input.trigger('keydown.enter');
+    expect.soft(attachWorkTags).not.toHaveBeenCalled();
+    if (reason === 'failed') {
+      const retry = wrapper.get('[data-test="work-tag-retry"]');
+      (retry.element as HTMLButtonElement).focus();
+      await retry.trigger('click');
+      expect(document.activeElement).toBe(input.element);
+    } else {
+      resolve({ items: [makeDef()], pinnedItems: [], countsByNamespace: { ip: 0, character: 0, costume: 1, theme: 0, general: 0 } });
+    }
+    await flushPromises();
+    expect(attachWorkTags).not.toHaveBeenCalled();
+    await input.trigger('keydown.enter');
+    expect(attachWorkTags).toHaveBeenCalledWith(501, { tagIds: [1] });
+    wrapper.unmount();
+  });
+
   it('queues pendingForceReload when ensureLoaded(true) is called while a load is already in flight (P2-3)', async () => {
     let resolveFirst!: (value: Awaited<ReturnType<typeof fetchWorkTags>>) => void;
     const firstPromise = new Promise<Awaited<ReturnType<typeof fetchWorkTags>>>((resolve) => {

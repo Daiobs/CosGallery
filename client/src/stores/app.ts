@@ -32,6 +32,7 @@ import {
   type ScanRunSummary
 } from '../types/api';
 import { clearCachedGalleryStatistics, clearCachedModeCovers } from '../utils/home-feed-cache';
+import { readPreference, writePreference } from '../utils/optional-preferences';
 import { useAuthStore } from './auth';
 import { usePlacesStore } from './places';
 
@@ -43,11 +44,14 @@ interface AppState {
   error: string | null;
   theme: 'light' | 'dark';
   locale: SupportedLocale;
+  hasLocalLocaleOverride: boolean;
   videoMuted: boolean;
   lastOpenedFolderSlug: string | null;
   recentOpenedFolderSlugs: string[];
   // Creator identities for recent navigation, with legacy slugs supported during migration.
   recentOpenedCreatorKeys: string[];
+  canPersistOpenedFolders: boolean;
+  canPersistRecentCreators: boolean;
   imageModalBackgroundPath: string | null;
   reelModalBackgroundPath: string | null;
   statsPollFailures: number;
@@ -107,15 +111,14 @@ export function scanResultIdentityKey(result: Pick<ScanRunSummary, 'id' | 'start
   return `${result.id}/${result.started_at}/${result.finished_at ?? ''}`;
 }
 
-function parseStoredRecentFolderSlugs(value: string | null): string[] {
-  if (!value) {
-    return [];
-  }
+function parseStoredRecentFolderSlugs(value: string | null | undefined): string[] | undefined {
+  if (value === null) return [];
+  if (value === undefined) return undefined;
 
   try {
     const parsed = JSON.parse(value) as unknown;
     if (!Array.isArray(parsed)) {
-      return [];
+      return undefined;
     }
 
     return parsed
@@ -124,16 +127,12 @@ function parseStoredRecentFolderSlugs(value: string | null): string[] {
       .filter((entry, index, items) => entry.length > 0 && items.indexOf(entry) === index)
       .slice(0, RECENT_OPENED_FOLDERS_LIMIT);
   } catch {
-    return [];
+    return undefined;
   }
 }
 
 function getStoredLocalePreference(): SupportedLocale | null {
-  if (typeof window === 'undefined') {
-    return null;
-  }
-
-  return resolveSupportedLocale(window.localStorage.getItem(LOCALE_STORAGE_KEY));
+  return resolveSupportedLocale(readPreference(LOCALE_STORAGE_KEY));
 }
 
 function resolveSavedDefaultLocale(locale: string | null | undefined): SupportedLocale | null {
@@ -153,10 +152,13 @@ export const useAppStore = defineStore('app', {
     error: null,
     theme: 'light',
     locale: DEFAULT_LOCALE,
+    hasLocalLocaleOverride: false,
     videoMuted: true,
     lastOpenedFolderSlug: null,
     recentOpenedFolderSlugs: [],
     recentOpenedCreatorKeys: [],
+    canPersistOpenedFolders: true,
+    canPersistRecentCreators: true,
     imageModalBackgroundPath: null,
     reelModalBackgroundPath: null,
     statsPollFailures: 0,
@@ -211,56 +213,44 @@ export const useAppStore = defineStore('app', {
   },
   actions: {
     persistOpenedFolderState() {
-      if (this.lastOpenedFolderSlug) {
-        window.localStorage.setItem(LAST_OPENED_FOLDER_STORAGE_KEY, this.lastOpenedFolderSlug);
-      } else {
-        window.localStorage.removeItem(LAST_OPENED_FOLDER_STORAGE_KEY);
-      }
-
-      window.localStorage.setItem(
+      if (!this.canPersistOpenedFolders) return;
+      writePreference(LAST_OPENED_FOLDER_STORAGE_KEY, this.lastOpenedFolderSlug);
+      writePreference(
         RECENT_OPENED_FOLDERS_STORAGE_KEY,
         JSON.stringify(this.recentOpenedFolderSlugs.slice(0, RECENT_OPENED_FOLDERS_LIMIT))
       );
     },
 
     initializeLocale() {
-      const rawStoredLocale = typeof window === 'undefined' ? null : window.localStorage.getItem(LOCALE_STORAGE_KEY);
+      const rawStoredLocale = readPreference(LOCALE_STORAGE_KEY);
       const storedLocale = resolveSupportedLocale(rawStoredLocale);
+      this.hasLocalLocaleOverride = !!storedLocale;
 
-      if (typeof window !== 'undefined') {
-        if (rawStoredLocale && storedLocale && rawStoredLocale !== storedLocale) {
-          window.localStorage.setItem(LOCALE_STORAGE_KEY, storedLocale);
-        }
-
-        if (rawStoredLocale && !storedLocale) {
-          window.localStorage.removeItem(LOCALE_STORAGE_KEY);
-        }
-      }
-
-      if (storedLocale) {
-        this.setLocale(storedLocale, { persist: false });
-        return;
+      if (rawStoredLocale && rawStoredLocale !== storedLocale) {
+        writePreference(LOCALE_STORAGE_KEY, storedLocale);
       }
 
       // A fresh profile starts in Chinese, matching the initial HTML. Explicit
       // local preferences and the saved application default still take priority.
-      this.setLocale(DEFAULT_LOCALE, { persist: false });
+      this.setLocale(storedLocale ?? DEFAULT_LOCALE, { persist: false });
     },
 
     initializeLastOpenedFolder() {
-      const savedSlug = window.localStorage.getItem(LAST_OPENED_FOLDER_STORAGE_KEY);
-      this.lastOpenedFolderSlug = savedSlug && savedSlug.length > 0 ? savedSlug : null;
-
-      const savedRecentSlugs = parseStoredRecentFolderSlugs(window.localStorage.getItem(RECENT_OPENED_FOLDERS_STORAGE_KEY));
+      const savedSlug = readPreference(LAST_OPENED_FOLDER_STORAGE_KEY);
+      const savedRecentSlugs = parseStoredRecentFolderSlugs(readPreference(RECENT_OPENED_FOLDERS_STORAGE_KEY));
+      this.canPersistOpenedFolders = savedSlug !== undefined && savedRecentSlugs !== undefined;
+      this.lastOpenedFolderSlug = savedSlug || null;
+      const recent = savedRecentSlugs ?? [];
       this.recentOpenedFolderSlugs = this.lastOpenedFolderSlug
-        ? [this.lastOpenedFolderSlug, ...savedRecentSlugs.filter((slug) => slug !== this.lastOpenedFolderSlug)]
-        : savedRecentSlugs;
+        ? [this.lastOpenedFolderSlug, ...recent.filter((slug) => slug !== this.lastOpenedFolderSlug)].slice(0, RECENT_OPENED_FOLDERS_LIMIT)
+        : recent;
 
       this.persistOpenedFolderState();
-      const savedCreators = window.localStorage.getItem(RECENT_CREATORS_STORAGE_KEY);
-      this.recentOpenedCreatorKeys = savedCreators === null
-        ? [...this.recentOpenedFolderSlugs].slice(0, RECENT_OPENED_FOLDERS_LIMIT)
-        : parseStoredRecentFolderSlugs(savedCreators);
+      const savedCreators = readPreference(RECENT_CREATORS_STORAGE_KEY);
+      const creatorKeys = parseStoredRecentFolderSlugs(savedCreators);
+      // Only migrate a complete legacy history into an absent creator key.
+      this.canPersistRecentCreators = savedCreators === null ? this.canPersistOpenedFolders : creatorKeys !== undefined;
+      this.recentOpenedCreatorKeys = savedCreators === null ? [...this.recentOpenedFolderSlugs] : creatorKeys ?? [];
       this.persistRecentCreators();
     },
 
@@ -296,13 +286,14 @@ export const useAppStore = defineStore('app', {
       i18n.global.locale.value = resolvedLocale;
       syncDocumentLanguage(resolvedLocale);
 
-      if ((options.persist ?? true) && typeof window !== 'undefined') {
-        window.localStorage.setItem(LOCALE_STORAGE_KEY, resolvedLocale);
+      if (options.persist ?? true) {
+        this.hasLocalLocaleOverride = true;
+        writePreference(LOCALE_STORAGE_KEY, resolvedLocale);
       }
     },
 
     syncLocaleFromSavedDefault(defaultLocale: string | null | undefined) {
-      if (getStoredLocalePreference()) {
+      if (this.hasLocalLocaleOverride || getStoredLocalePreference()) {
         return;
       }
 
@@ -327,13 +318,12 @@ export const useAppStore = defineStore('app', {
     },
 
     initializeVideoMuted() {
-      const savedPreference = window.localStorage.getItem(VIDEO_MUTED_STORAGE_KEY);
-      this.videoMuted = savedPreference === 'false' ? false : true;
+      this.videoMuted = readPreference(VIDEO_MUTED_STORAGE_KEY) !== 'false';
     },
 
     setVideoMuted(videoMuted: boolean) {
       this.videoMuted = videoMuted;
-      window.localStorage.setItem(VIDEO_MUTED_STORAGE_KEY, String(videoMuted));
+      writePreference(VIDEO_MUTED_STORAGE_KEY, String(videoMuted));
     },
 
     recordOpenedFolder(slug: string) {
@@ -347,7 +337,8 @@ export const useAppStore = defineStore('app', {
     },
 
     persistRecentCreators() {
-      window.localStorage.setItem(RECENT_CREATORS_STORAGE_KEY, JSON.stringify(this.recentOpenedCreatorKeys));
+      if (!this.canPersistRecentCreators) return;
+      writePreference(RECENT_CREATORS_STORAGE_KEY, JSON.stringify(this.recentOpenedCreatorKeys));
     },
 
     recordRecentCreator(key: string) {

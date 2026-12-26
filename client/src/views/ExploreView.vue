@@ -204,6 +204,15 @@
         </div>
       </header>
 
+      <p
+        v-if="exploreStore.recentHistory?.sessionOnly"
+        class="m-0 text-sm text-muted"
+        role="status"
+        data-test="recent-searches-session-only"
+      >
+        {{ t('explore.historySessionOnly') }}
+      </p>
+
       <ExploreFilterBar
         v-if="!appStore.isLibraryUnavailable"
         v-model="discoveryFilters"
@@ -479,8 +488,7 @@ import type {
   FolderSummary,
   SmartCollectionFilter,
   SmartCollectionSummary,
-  WorkDiscoveryFilters,
-  WorkDiscoverySort
+  WorkDiscoveryFilters
 } from '../types/api';
 import { buildSmartCollectionFilterFromExplore } from '../utils/smart-collections';
 import { findMatchedFolderAlias, searchFolders, rankExploreItems } from '../utils/explore';
@@ -523,7 +531,7 @@ const activeSearchTab = ref<SearchTab>(
     : 'media'
 );
 
-let searchDebounceTimer: number | null = null;
+const searchDebounceTimer = ref<number | null>(null);
 let suppressRecentOnNextEmpty = false;
 let disposed = false;
 
@@ -582,10 +590,15 @@ const showInitialLoading = computed(
 const showSearchLoading = computed(
   () =>
     activeSearchTab.value === 'media' &&
-    exploreStore.searchLoading &&
-    exploreStore.searchItems.length === 0 &&
-    !exploreStore.searchError
+    (searchDebounceTimer.value !== null ||
+      (exploreStore.searchLoading && exploreStore.searchItems.length === 0 && !exploreStore.searchError))
 );
+
+function cancelSearchDebounce() {
+  if (searchDebounceTimer.value === null) return;
+  window.clearTimeout(searchDebounceTimer.value);
+  searchDebounceTimer.value = null;
+}
 
 function formatDisplayFolderTitle(folder: FolderSummary) {
   return formatFolderTitle(folder, appStore.nestedFolderTitleFormat);
@@ -733,10 +746,7 @@ watch(
     const previousQuery = previous?.[0] ?? '';
     const activeFilters = filterKey.length > 0 ? discoveryFilters.value : null;
 
-    if (searchDebounceTimer !== null) {
-      window.clearTimeout(searchDebounceTimer);
-      searchDebounceTimer = null;
-    }
+    cancelSearchDebounce();
 
     if (authIdentityKey.value !== lastAppliedAuthKey) {
       return;
@@ -797,7 +807,9 @@ watch(
       return;
     }
 
-    searchDebounceTimer = window.setTimeout(() => {
+    // Keep the last search reusable, but don't expose its links under the new route.
+    searchDebounceTimer.value = window.setTimeout(() => {
+      searchDebounceTimer.value = null;
       if (activeFilters) {
         void exploreStore.loadSearch(query, true, searchDataGeneration.value, activeFilters);
       } else {
@@ -824,10 +836,7 @@ function reloadActiveExploreSurface(options: { includeDefault?: boolean } = {}) 
     return;
   }
 
-  if (searchDebounceTimer !== null) {
-    window.clearTimeout(searchDebounceTimer);
-    searchDebounceTimer = null;
-  }
+  cancelSearchDebounce();
 
   if (hasActiveFilters.value) {
     void exploreStore.loadSearch(
@@ -850,10 +859,7 @@ function applyAuthIdentityChange(nextAuthKey: string) {
   smartCollectionModalOpen.value = false;
   savedSmartCollectionNotice.value = null;
   saveSmartCollectionError.value = null;
-  if (searchDebounceTimer !== null) {
-    window.clearTimeout(searchDebounceTimer);
-    searchDebounceTimer = null;
-  }
+  cancelSearchDebounce();
   exploreStore.reset();
   if (!authStore.accessGranted) {
     return;
@@ -973,6 +979,14 @@ watch(
   { flush: 'post' }
 );
 
+watch(
+  () => exploreStore.recentSearchKey,
+  () => {
+    dismissRecentPopover();
+    exploreStore.initializeRecentSearches();
+  }
+);
+
 watch(showRecentSearches, (visible) => {
   if (!visible) {
     activeRecentIndex.value = -1;
@@ -1013,7 +1027,7 @@ function commitSearch(query = trimmedSearchQuery.value) {
 }
 
 function handleArrowDown(event: KeyboardEvent) {
-  if (hasActiveQuery.value || recentSearchQueries.value.length === 0) {
+  if (hasActiveSearchOrFilter.value || recentSearchQueries.value.length === 0) {
     return;
   }
 
@@ -1125,6 +1139,8 @@ function clearDiscoveryFilters() {
 }
 
 watch(discoveryFilterKey, () => {
+  // Clearing the last filter must not reopen history over the filter controls.
+  dismissRecentPopover();
   saveSmartCollectionError.value = null;
 });
 
@@ -1186,10 +1202,7 @@ function handleSmartCollectionSaved(saved: SmartCollectionSummary) {
 }
 
 async function closeSearch() {
-  if (searchDebounceTimer !== null) {
-    window.clearTimeout(searchDebounceTimer);
-    searchDebounceTimer = null;
-  }
+  cancelSearchDebounce();
 
   if (trimmedSearchQuery.value.length > 0) {
     suppressRecentOnNextEmpty = true;
@@ -1206,15 +1219,15 @@ async function closeSearch() {
 }
 
 async function clearSearch() {
-  if (searchDebounceTimer !== null) {
-    window.clearTimeout(searchDebounceTimer);
-    searchDebounceTimer = null;
+  // Clearing whitespace leaves a filter-only search unchanged, so its watcher won't run again.
+  if (hasActiveQuery.value || !hasActiveFilters.value) {
+    cancelSearchDebounce();
+    exploreStore.resetSearch();
   }
 
   searchQuery.value = '';
   activeSearchTab.value = 'media';
   activeRecentIndex.value = -1;
-  exploreStore.resetSearch();
 
   await nextTick();
   isSearchActive.value = recentSearchQueries.value.length > 0;
@@ -1281,7 +1294,7 @@ async function loadMore() {
 }
 
 async function loadMoreSearch() {
-  if (activeSearchTab.value !== 'media') {
+  if (activeSearchTab.value !== 'media' || searchDebounceTimer.value !== null) {
     return;
   }
 
@@ -1289,10 +1302,7 @@ async function loadMoreSearch() {
 }
 
 async function retrySearch() {
-  if (searchDebounceTimer !== null) {
-    window.clearTimeout(searchDebounceTimer);
-    searchDebounceTimer = null;
-  }
+  cancelSearchDebounce();
   if (hasActiveFilters.value) {
     await exploreStore.retrySearch(
       trimmedSearchQuery.value,
@@ -1357,7 +1367,7 @@ onMounted(async () => {
     tasks.push(foldersStore.fetchFolders());
   }
 
-  if (!appStore.isLibraryUnavailable && authStore.accessGranted) {
+  if (!hasActiveSearchOrFilter.value && !appStore.isLibraryUnavailable && authStore.accessGranted) {
     tasks.push(exploreStore.loadInitial());
   }
 
@@ -1368,9 +1378,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   disposed = true;
-  if (searchDebounceTimer !== null) {
-    window.clearTimeout(searchDebounceTimer);
-  }
+  cancelSearchDebounce();
 
   window.removeEventListener('keydown', handleWindowKeydown);
   document.removeEventListener('pointerdown', handleDocumentPointerDown);
@@ -1433,8 +1441,13 @@ function parseDiscoveryFiltersFromRoute(
   }
 
   const sort = readRouteQueryValue(query.sort);
-  if (sort === 'oldest' || sort === 'media_count_desc') {
-    next.sort = sort as WorkDiscoverySort;
+  // The default feed is random and text matches are ranked by relevance.
+  if (
+    (sort === 'oldest' || sort === 'media_count_desc') &&
+    hasActiveExploreFilters(next) &&
+    !readRouteQueryValue(query.q).trim()
+  ) {
+    next.sort = sort;
   }
 
   return next;

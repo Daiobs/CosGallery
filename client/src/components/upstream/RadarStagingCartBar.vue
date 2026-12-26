@@ -30,6 +30,7 @@
             class="max-w-full rounded border border-border bg-bg px-2 py-1 text-xs"
             aria-label="选择目标转存批次"
             data-test="cart-target-batch-select"
+            :disabled="busy"
             @change="$emit('update:targetStagingBatchId', ($event.target as HTMLSelectElement).value)"
           >
             <option value="">今日新批次（最多 50 位博主）</option>

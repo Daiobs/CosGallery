@@ -1,5 +1,5 @@
 import { createPinia, setActivePinia } from 'pinia';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as locales from '../locales';
 import { DEFAULT_LOCALE, i18n } from '../locales';
@@ -146,6 +146,109 @@ describe('browser-local creator history', () => {
     store.initializeLastOpenedFolder();
     expect(store.recentOpenedCreatorKeys).toEqual([]);
     expect(store.lastOpenedFolderSlug).toBe('legacy-a');
+  });
+});
+
+describe('browser storage failures during startup and navigation', () => {
+  const folders = 'foldergram-recent-opened-folders';
+  const creators = 'cosgallery-recent-viewed-creators';
+  const last = 'foldergram-last-opened-folder';
+
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('allows auth defaults and then keeps session choices when the localStorage getter is denied', () => {
+    vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+      throw new DOMException('Denied', 'SecurityError');
+    });
+    const store = useAppStore();
+    store.initializeLocale();
+    store.initializeVideoMuted();
+    store.initializeLastOpenedFolder();
+    expect(store.locale).toBe(DEFAULT_LOCALE);
+    expect(store.videoMuted).toBe(true);
+    store.syncLocaleFromAuthStatus('en');
+    expect(store.locale).toBe('en');
+    store.setLocale('es');
+    store.setVideoMuted(false);
+    store.syncLocaleFromStats(createAppStatus('zh'));
+    store.recordOpenedRoute({ name: 'folder', params: { slug: 'session' } });
+    expect(store.locale).toBe('es');
+    expect(store.videoMuted).toBe(false);
+    expect(store.recentOpenedCreatorKeys).toEqual(['session']);
+  });
+
+  it('keeps readable preferences and both histories when writes exceed quota', () => {
+    localStorage.setItem('foldergram-locale', 'zh-TW');
+    localStorage.setItem('foldergram-video-muted', 'false');
+    localStorage.setItem(folders, '["legacy"]');
+    localStorage.setItem(creators, '["creator:8"]');
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Full', 'QuotaExceededError');
+    });
+    const store = useAppStore();
+    store.initializeLocale();
+    store.initializeVideoMuted();
+    store.initializeLastOpenedFolder();
+    expect(store.locale).toBe('zh');
+    expect(store.videoMuted).toBe(false);
+    store.setVideoMuted(true);
+    expect(store.videoMuted).toBe(true);
+    store.recordOpenedRoute({ name: 'folder', params: { slug: 'session' } });
+    expect(store.recentOpenedFolderSlugs).toEqual(['session', 'legacy']);
+    expect(store.recentOpenedCreatorKeys).toEqual(['session', 'creator:8']);
+    expect(localStorage.getItem(creators)).toBe('["creator:8"]');
+  });
+
+  it('still migrates up to 24 creators if only the legacy list write fails', () => {
+    const entries = Array.from({ length: 30 }, (_, i) => `folder-${i}`);
+    localStorage.setItem(folders, JSON.stringify(entries));
+    const write = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key === folders) throw new DOMException('Full', 'QuotaExceededError');
+      write.call(this, key, value);
+    });
+    const store = useAppStore();
+    store.initializeLastOpenedFolder();
+    expect(JSON.parse(localStorage.getItem(creators)!)).toEqual(entries.slice(0, 24));
+    store.recordOpenedRoute({ name: 'canonical-creator', params: { creatorId: '42' } });
+    expect(JSON.parse(localStorage.getItem(creators)!)).toEqual(['creator:42', ...entries.slice(0, 23)]);
+  });
+
+  it.each([last, folders, creators])('never overwrites %s or migrates an incomplete history after a denied read', (key) => {
+    localStorage.setItem(last, 'previous');
+    localStorage.setItem(folders, '["legacy"]');
+    if (key === creators) localStorage.setItem(creators, '["creator:8"]');
+    const before = localStorage.getItem(key);
+    const read = Storage.prototype.getItem;
+    const denied = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+      if (name === key) throw new DOMException('Denied', 'SecurityError');
+      return read.call(this, name);
+    });
+    const store = useAppStore();
+    store.initializeLastOpenedFolder();
+    denied.mockRestore();
+    store.recordOpenedRoute({ name: 'canonical-creator', params: { creatorId: '42' } });
+    store.recordOpenedRoute({ name: 'folder', params: { slug: 'session' } });
+    expect(store.recentOpenedCreatorKeys.slice(0, 2)).toEqual(['session', 'creator:42']);
+    expect(localStorage.getItem(key)).toBe(before);
+    if (key === creators) expect(localStorage.getItem(last)).toBe('session');
+    else expect(localStorage.getItem(creators)).toBeNull();
+  });
+
+  it('preserves malformed history for recovery without blocking session visits', () => {
+    localStorage.setItem(creators, '[broken');
+    const store = useAppStore();
+    store.initializeLastOpenedFolder();
+    store.recordOpenedRoute({ name: 'canonical-creator', params: { creatorId: '42' } });
+    expect(store.recentOpenedCreatorKeys).toEqual(['creator:42']);
+    expect(localStorage.getItem(creators)).toBe('[broken');
   });
 });
 

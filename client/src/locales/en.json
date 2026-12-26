@@ -64,7 +64,15 @@
     "viewModeReader": "Stream",
     "readerList": "Work media in continuous reading stream",
     "readerControlsLabel": "Reader controls",
-    "readerQuickControls": "Toggle reading controls",
+    "readerQuickControls": "Jump and reading controls",
+    "readerLocate": "Jump",
+    "readerJumpInput": "Enter an item number (1–{total})",
+    "readerJump": "Go",
+    "readerJumpInvalid": "Enter a whole number from 1 to {total}",
+    "readerNextVideo": "Next video · {position}",
+    "readerFirstVideo": "First video · {position}",
+    "readerJumpBack": "Back",
+    "readerReturnPosition": "Return to reading position {position}",
     "readerWidthLabel": "Reading width",
     "readerWidthFit": "Fit",
     "readerWidthWide": "Wide",
@@ -106,6 +114,7 @@
     "automaticLoading": "More content loads automatically when you reach the end."
   },
   "app": {
+    "accessUnavailable": "Could not verify access. Some features may be unavailable.",
     "authLoading": {
       "eyebrow": "Access Protection",
       "title": "Checking access",
@@ -1603,6 +1612,7 @@
     }
   },
   "explore": {
+    "historySessionOnly": "Changes to recent searches could not be saved. Earlier searches may reappear when you reopen the page.",
     "back": "Back to explore",
     "carouselCountAria": "{count} items",
     "searchPlaceholder": "Search creators, aliases, work titles, or files",
@@ -1893,6 +1903,7 @@
     "unpinTag": "Unpin from quick bar",
     "manageOnWorkPage": "Manage tags on work page",
     "manageTagsLink": "Manage tags",
+    "loadError": "Unable to load work tags.",
     "actionError": "Unable to update work tags.",
     "namespaces": {
       "all": "All",

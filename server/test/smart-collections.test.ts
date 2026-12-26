@@ -5,6 +5,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveBinary } from 'dbmate';
+import { TEST_DBMATE_FLAGS } from '../src/db/test-migration-template.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { schemaSql } from '../src/db/schema.js';
 import { ManagedCreatorService } from '../src/services/managed-creator-service.js';
@@ -132,7 +133,7 @@ describe('Wave 1B PR-3: Smart Collections (migration 000042, CRUD, evaluation, P
     const dbUrl = toDbmateUrl(dbPath);
     const dbmateBin = resolveBinary();
 
-    const up1 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'up'], {
+    const up1 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up1.status, up1.stderr).toBe(0);
@@ -165,7 +166,7 @@ describe('Wave 1B PR-3: Smart Collections (migration 000042, CRUD, evaluation, P
     }
 
     for (let step = 0; step <= newerCount; step += 1) {
-      const down = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'], {
+      const down = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'down'], {
         encoding: 'utf8'
       });
       expect(down.status, down.stderr).toBe(0);
@@ -181,7 +182,7 @@ describe('Wave 1B PR-3: Smart Collections (migration 000042, CRUD, evaluation, P
       db.close();
     }
 
-    const up2 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'up'], {
+    const up2 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', migrationsDir, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up2.status, up2.stderr).toBe(0);

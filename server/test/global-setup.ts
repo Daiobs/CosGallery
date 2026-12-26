@@ -1,4 +1,5 @@
-import fs from 'node:fs';
+// Vitest's test.env applies to workers. Isolate the coordinator before migration imports env.ts.
+import './setup-worker-env.js';
 import { DatabaseSync } from 'node:sqlite';
 
 import {
@@ -18,7 +19,8 @@ export default function setup(): () => void {
   }
 
   const migrationsDirectory = defaultMigrationsDirectory();
-  const templatePath = ensureTestMigrationTemplate({
+  const previous = process.env[TEST_MIGRATION_TEMPLATE_PATH_ENV];
+  const { templatePath, release } = ensureTestMigrationTemplate({
     migrationsDirectory,
     scopePid: process.pid,
     materialize: (tempDbPath, migrationsDir) => {
@@ -34,9 +36,12 @@ export default function setup(): () => void {
   process.env[TEST_MIGRATION_TEMPLATE_PATH_ENV] = templatePath;
 
   return () => {
-    delete process.env[TEST_MIGRATION_TEMPLATE_PATH_ENV];
+    if (process.env[TEST_MIGRATION_TEMPLATE_PATH_ENV] === templatePath) {
+      if (previous === undefined) delete process.env[TEST_MIGRATION_TEMPLATE_PATH_ENV];
+      else process.env[TEST_MIGRATION_TEMPLATE_PATH_ENV] = previous;
+    }
     try {
-      fs.rmSync(templatePath, { force: true });
+      release?.();
     } catch {
       // Best-effort cleanup of coordinator-owned migration template.
     }

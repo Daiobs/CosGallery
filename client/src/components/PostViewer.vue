@@ -999,11 +999,13 @@ import { canonicalWorkGalleryRoute, folderReadingRoute, parsePositiveId } from '
     }
   })
 
-  const locallySetCoverId = ref<number | null>(null)
+  const locallySetCover = ref<{ folderSlug: string; imageId: number } | null>(null)
 
   const isCurrentCover = computed(() => {
-    if (locallySetCoverId.value !== null) return locallySetCoverId.value === activeMediaImageId.value;
     if (!props.image) return false;
+    if (locallySetCover.value?.folderSlug === props.image.folderSlug) {
+      return locallySetCover.value.imageId === activeMediaImageId.value;
+    }
 
     if ('folderAvatarImageId' in props.image && typeof props.image.folderAvatarImageId === 'number') {
       return activeMediaImageId.value === props.image.folderAvatarImageId;
@@ -2098,13 +2100,16 @@ import { canonicalWorkGalleryRoute, folderReadingRoute, parsePositiveId } from '
 
   async function handleSetCover() {
     if (!props.image || settingCover.value) return;
+    const target = { folderSlug: props.image.folderSlug, imageId: activeMediaImageId.value ?? props.image.id };
     coverActionError.value = null;
     try {
       settingCover.value = true;
-      await foldersStore.setFolderCover(props.image.folderSlug, activeMediaImageId.value ?? props.image.id);
-      locallySetCoverId.value = activeMediaImageId.value;
+      await foldersStore.setFolderCover(target.folderSlug, target.imageId);
+      locallySetCover.value = target;
     } catch (error) {
-      coverActionError.value = error instanceof Error ? error.message : t('post.viewer.setCoverFailed');
+      if (props.image?.folderSlug === target.folderSlug && activeMediaImageId.value === target.imageId) {
+        coverActionError.value = error instanceof Error ? error.message : t('post.viewer.setCoverFailed');
+      }
     } finally {
       settingCover.value = false;
     }

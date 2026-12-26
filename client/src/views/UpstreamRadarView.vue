@@ -155,6 +155,7 @@
               class="rounded-md px-3 py-1 font-medium transition-colors"
               :class="viewMode === 'feed' ? 'bg-accent text-white shadow-xs' : 'text-muted hover:text-foreground'"
               data-test="radar-view-mode-feed"
+              :disabled="enqueuing"
               @click="setViewMode('feed')"
             >
               待补列表<template v-if="pendingFeed && !pendingFeedStale">（{{ pendingFeed.totalEntries }} 条）</template>
@@ -166,6 +167,7 @@
               class="rounded-md px-3 py-1 font-medium transition-colors"
               :class="viewMode === 'creators' ? 'bg-accent text-white shadow-xs' : 'text-muted hover:text-foreground'"
               data-test="radar-view-mode-creators"
+              :disabled="enqueuing"
               @click="setViewMode('creators')"
             >
               按博主<template v-if="hasLoadedOnce && !sourceMismatch">（{{ ownedUniqueCreatorCount }} 位）</template>
@@ -184,7 +186,7 @@
               type="button"
               class="rounded-md px-2.5 py-1 font-medium transition-colors disabled:opacity-60"
               :class="selectedSourceFilter === 'all' ? 'bg-surface font-semibold text-foreground shadow-xs' : 'text-muted hover:text-foreground'"
-              :disabled="syncing || confirming"
+              :disabled="syncing || confirming || enqueuing"
               data-test="radar-source-filter-all"
               @click="setSourceFilter('all')"
             >
@@ -196,7 +198,7 @@
               type="button"
               class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors disabled:opacity-60"
               :class="selectedSourceFilter === src.source ? 'bg-surface font-semibold text-foreground shadow-xs' : 'text-muted hover:text-foreground'"
-              :disabled="syncing || confirming"
+              :disabled="syncing || confirming || enqueuing"
               :data-test="`radar-source-filter-${src.source}`"
               @click="setSourceFilter(src.source)"
             >
@@ -261,7 +263,7 @@
         <span v-if="lastEnqueuedBatchId && copyFeedback?.id === lastEnqueuedBatchId" class="basis-full">{{ copyFeedback.message }}</span>
       </div>
       <div
-        v-if="lastPeerSkipEntries.length > 0 && pendingPeerDuplicateRetry && !error"
+        v-if="lastPeerSkipEntries.length > 0 && !error"
         class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100"
         role="status"
         data-test="peer-skip-notice"
@@ -275,9 +277,10 @@
           </div>
         </div>
         <button
+          v-if="pendingPeerDuplicateRetry"
           type="button"
           class="btn-ghost shrink-0 border-amber-500/40 px-2.5 py-0.5 text-xs font-semibold text-amber-900 hover:bg-amber-500/15 dark:text-amber-100"
-          :disabled="busy"
+          :disabled="peerRetryBlocked"
           data-test="force-peer-duplicate-btn"
           @click="retryPendingPeerDuplicateOverride"
         >
@@ -293,19 +296,22 @@
         <div class="space-y-0.5">
           <span>{{ error || sourceLoadError || '读取本地站点数据失败，请重试。' }}</span>
           <div
-            v-if="pendingPeerDuplicateRetry && lastPeerSkipEntries.length > 0"
+            v-if="lastPeerSkipEntries.length > 0"
             class="text-[0.72rem] opacity-90"
             data-test="peer-skip-error-details"
           >
             {{ formatPeerSkipEntriesSummary(lastPeerSkipEntries) }}
           </div>
+          <p v-if="pendingPeerDuplicateRetry?.kind === 'whole_creator'" class="m-0">
+            将重新核对 {{ pendingPeerDuplicateRetry.creatorName }} 在 {{ pendingPeerDuplicateRetry.source }} 的整个订阅，新增待补项也可能加入批次。
+          </p>
         </div>
         <div class="flex shrink-0 items-center gap-2">
           <button
             v-if="showSourceFailure"
             type="button"
             class="btn-ghost shrink-0 border-red-500/40 px-2.5 py-0.5 text-xs font-semibold text-red-800 hover:bg-red-500/15 dark:text-red-200"
-            :disabled="loading"
+            :disabled="loading || enqueuing"
             data-test="radar-error-retry-btn"
             @click="loadAll(true)"
           >
@@ -315,14 +321,20 @@
             v-if="pendingPeerDuplicateRetry"
             type="button"
             class="btn-ghost shrink-0 border-red-500/40 px-2.5 py-0.5 text-xs font-semibold text-red-800 hover:bg-red-500/15 dark:text-red-200"
-            :disabled="viewActionsBlocked"
+            :disabled="peerRetryBlocked"
             data-test="force-peer-duplicate-btn"
             @click="retryPendingPeerDuplicateOverride"
           >
-            仍强制加入批次
+            {{ pendingPeerDuplicateRetry.kind === 'whole_creator' ? '仍强制加入整个订阅' : '仅强制加入跳过项' }}
           </button>
         </div>
       </div>
+      <p v-if="retryBatchUnavailable" class="m-0 text-xs text-muted" role="status">
+        原批次已不在可追加列表，请先核对批次状态。
+      </p>
+      <p v-else-if="lastPeerSkipEntries.length && !pendingPeerDuplicateRetry" class="m-0 text-xs text-muted" role="status">
+        操作目标已更改，请重新提交以核对跨站占用。
+      </p>
     </div>
 
     <!-- View A (Default): Cross-Creator Pending New Releases Feed + Shared Cart -->
@@ -333,14 +345,15 @@
       :feed="pendingFeed"
       :feed-error="pendingFeedError"
       :stale="pendingFeedStale"
-      :loading="pendingFeedLoading || loading"
+      :loading="pendingFeedLoading || loading || enqueuing"
       :busy="viewActionsBlocked"
       :has-configured-domain="hasConfiguredDomain"
       :has-subscriptions="overview.length > 0"
       :cart-entry-ids="cartEntryIdSet"
       :cart-items="cartItems"
       :open-staging-batches="openStagingBatches"
-      v-model:target-staging-batch-id="targetStagingBatchId"
+      :target-staging-batch-id="targetStagingBatchId"
+      @update:target-staging-batch-id="chooseStagingBatch"
       :any-modal-open="anyModalOpen"
       :ambiguous-skip-targets="lastAmbiguousSkipTargets"
       :unsupported-staging-sources="unsupportedStagingSources"
@@ -353,7 +366,7 @@
       @set-cart-entries="handleSetCartEntries"
       @clear-cart="clearCartSelection"
       @submit-cart="enqueueCartToStaging"
-      @switch-to-new-batch="switchCartToNewBatch"
+      @switch-to-new-batch="chooseStagingBatch('')"
     />
 
     <!-- View B: Classic 2-Column Per-Creator Reconciliation Workspace -->
@@ -394,7 +407,7 @@
         <button
           type="button"
           class="btn-primary text-xs"
-          :disabled="loading"
+          :disabled="loading || enqueuing"
           data-test="creators-stale-retry-btn"
           @click="loadAll(true)"
         >
@@ -414,7 +427,7 @@
           :selected-creator-id="selectedCreatorId"
           :has-configured-domain="hasConfiguredDomain"
           :show-source-badges="visibleSources.length >= 2"
-          :loading="loading"
+          :loading="loading || enqueuing"
           :busy="viewActionsBlocked"
           :source-mismatch="sourceMismatch"
           v-model:active-creator-group="activeCreatorGroup"
@@ -434,6 +447,8 @@
 
         <RadarCreatorDetailPanel
           :reconciliation="reconciliation"
+          :initial-confirm-exclusions="confirmExclusions"
+          @remember-confirm-exclusions="confirmExclusions = $event"
           :creator-subscriptions="selectedCreatorSubscriptions"
           :has-configured-domain="hasConfiguredDomain"
           :source-has-configured-domain="reconciliationSourceHasDomain"
@@ -443,7 +458,8 @@
           :busy="detailActionsBlocked"
           :source-mismatch="sourceMismatch"
           :open-staging-batches="openStagingBatches"
-          v-model:target-staging-batch-id="targetStagingBatchId"
+          :target-staging-batch-id="targetStagingBatchId"
+          @update:target-staging-batch-id="chooseStagingBatch"
           :confirming-remove-sub-id="confirmingRemoveSubId"
           v-model:confirming-ignore-all-missing="confirmingIgnoreAllMissing"
           :cart-entry-ids="cartEntryIdSet"
@@ -476,14 +492,15 @@
         v-if="!sourceMismatch && hasLoadedOnce && cartHasOtherCreators"
         :cart-items="cartItems"
         :open-staging-batches="openStagingBatches"
-        v-model:target-staging-batch-id="targetStagingBatchId"
+        :target-staging-batch-id="targetStagingBatchId"
+        @update:target-staging-batch-id="chooseStagingBatch"
         :busy="viewActionsBlocked"
         :any-modal-open="anyModalOpen"
         :ambiguous-skip-targets="lastAmbiguousSkipTargets"
         :unsupported-staging-sources="unsupportedStagingSources"
         @clear="clearCartSelection"
         @submit="enqueueCartToStaging"
-        @switch-to-new-batch="switchCartToNewBatch"
+        @switch-to-new-batch="chooseStagingBatch('')"
       />
     </template>
 
@@ -592,7 +609,7 @@ import {
 } from '../api/upstream-radar';
 import RadarBacklogModal, { type SelectedGlobalManualGroup } from '../components/upstream/RadarBacklogModal.vue';
 import RadarColdStartModal, { type ColdStartBindingSubmission } from '../components/upstream/RadarColdStartModal.vue';
-import RadarCreatorDetailPanel from '../components/upstream/RadarCreatorDetailPanel.vue';
+import RadarCreatorDetailPanel, { type RadarConfirmExclusions } from '../components/upstream/RadarCreatorDetailPanel.vue';
 import RadarCreatorSidebar, { type CreatorGroupMode, type CreatorSortMode } from '../components/upstream/RadarCreatorSidebar.vue';
 import RadarPendingFeedView, { type RadarFeedControls } from '../components/upstream/RadarPendingFeedView.vue';
 import RadarSourceConfigModal from '../components/upstream/RadarSourceConfigModal.vue';
@@ -612,6 +629,7 @@ import {
   isEntryUnpackOccupied,
   isOwnedItem,
   isStagingBatchAppendable,
+  isUpstreamMissingPlaceholder,
   parseTimestampMs,
   unpackStatusText,
   type RadarCartItem
@@ -646,6 +664,7 @@ function emitRadarUpdated(actionableBadgeCount?: number) {
 const viewMode = ref<RadarViewMode>(readStoredRadarViewMode());
 const radarRoot = ref<HTMLElement | null>(null);
 const feedControls = ref<RadarFeedControls>();
+const confirmExclusions = shallowRef<RadarConfirmExclusions>();
 let returnToSubscription: number | undefined;
 const selectedSourceFilter = ref<string>('all');
 const loadedSourceFilter = ref<string>('all');
@@ -682,6 +701,12 @@ const pendingPeerDuplicateRetry = ref<
   | { kind: 'whole_creator'; creatorId: number; source: string; subscriptionId: number; creatorName: string; batchId?: string }
   | null
 >(null);
+// Do not revive an override after navigating away and back. A reload of the
+// same subscription after enqueue must still preserve its confirmed receipt.
+let stagingContextVersion = 0;
+watch([viewMode, selectedSubscriptionId, selectedDetailSource], () => {
+  stagingContextVersion += 1;
+}, { flush: 'sync' });
 
 // Sidebar filters
 const activeCreatorGroup = ref<CreatorGroupMode>('owned');
@@ -715,6 +740,8 @@ const backlogProgressText = ref('');
 const backlogPreview = ref<UpstreamBacklogPreviewResult | null>(null);
 
 const loading = ref(false);
+// A nested loadAll can finish before the batch list and peer receipt settle.
+const enqueuing = ref(false);
 const syncing = ref(false);
 const scanningIndex = ref(false);
 const confirming = ref(false);
@@ -808,9 +835,17 @@ const unsupportedStagingSources = computed<ReadonlySet<string>>(
   () => new Set(sources.value.filter((s) => s.supportsAutomatedStaging === false).map((s) => s.source))
 );
 const busy = computed(
-  () => loading.value || syncing.value || scanningIndex.value || confirming.value || backlogLoading.value || backlogWorking.value
+  () => loading.value || enqueuing.value || syncing.value || scanningIndex.value || confirming.value || backlogLoading.value || backlogWorking.value
 );
 const viewActionsBlocked = computed(() => busy.value || sourceMismatch.value);
+const retryBatchUnavailable = computed(() => {
+  const batchId = pendingPeerDuplicateRetry.value?.batchId;
+  return !!batchId && batchId !== targetStagingBatchId.value;
+});
+const peerRetryBlocked = computed(() => {
+  const retry = pendingPeerDuplicateRetry.value;
+  return viewActionsBlocked.value || retryBatchUnavailable.value || (retry?.kind === 'entries' && retry.entryIds.some(id => cartSelection.value.get(id)?.needsReview));
+});
 const detailActionsBlocked = computed(() => busy.value || detailStale.value);
 
 const ownedOverviewItems = computed(() => overview.value.filter((item) => isOwnedItem(item)));
@@ -956,9 +991,11 @@ function handleSetCartEntries(payload: { items: RadarCartItem[]; checked: boolea
 
 const lastAmbiguousSkipTargets = ref<SkippedAmbiguousStagingTarget[]>([]);
 
-function switchCartToNewBatch() {
-  targetStagingBatchId.value = '';
-  clearPendingPeerDuplicateState();
+function chooseStagingBatch(batchId: string) {
+  if (enqueuing.value || batchId === targetStagingBatchId.value) return;
+  // Only an explicit change cancels the override. Keep the receipt visible.
+  targetStagingBatchId.value = batchId;
+  pendingPeerDuplicateRetry.value = null;
 }
 
 function clearCartSelection() {
@@ -1769,35 +1806,52 @@ function formatPeerSkipEntriesSummary(entries: readonly SkippedPeerInFlightEntry
     .join('；') + (entries.length > 5 ? ` 等共 ${entries.length} 条` : '');
 }
 
-function extractPeerSkipEntriesFromError(cause: unknown): SkippedPeerInFlightEntry[] {
-  const payload =
-    cause instanceof RequestError
-      ? cause.payload
-      : cause && typeof cause === 'object' && 'payload' in cause
-        ? (cause as { payload?: unknown }).payload
-        : null;
-  if (payload && typeof payload === 'object' && Array.isArray((payload as { skippedPeerInFlightEntries?: unknown }).skippedPeerInFlightEntries)) {
-    return (payload as { skippedPeerInFlightEntries: SkippedPeerInFlightEntry[] }).skippedPeerInFlightEntries;
-  }
-  return [];
+type PeerReceipt = { skippedPeerInFlightCount?: number; skippedPeerInFlightEntries?: SkippedPeerInFlightEntry[] };
+type PeerTarget = Pick<RadarCartItem, 'creatorId' | 'source' | 'subscriptionId'>;
+
+function readPeerConflict(cause: unknown) {
+  if (!(cause instanceof RequestError) || cause.status !== 409) return null;
+  const payload = cause.payload as (PeerReceipt & { code?: string }) | null;
+  return payload?.code === 'PEER_SOURCE_ALREADY_IN_FLIGHT' ? payload : null;
 }
 
-function isPeerDuplicateError(cause: unknown): boolean {
-  if (cause instanceof RequestError) {
-    const payloadCode =
-      cause.payload && typeof cause.payload === 'object' ? (cause.payload as { code?: unknown }).code : undefined;
-    if (payloadCode === 'PEER_SOURCE_ALREADY_IN_FLIGHT') return true;
-  }
-  if (cause && typeof cause === 'object') {
-    const payload = 'payload' in cause ? (cause as { payload?: unknown }).payload : undefined;
-    if (payload && typeof payload === 'object' && (payload as { code?: unknown }).code === 'PEER_SOURCE_ALREADY_IN_FLIGHT') {
-      return true;
-    }
-    if ('code' in cause && (cause as { code?: unknown }).code === 'PEER_SOURCE_ALREADY_IN_FLIGHT') {
-      return true;
-    }
-  }
-  return false;
+const isPositiveId = (value: number) => Number.isSafeInteger(value) && value > 0;
+const isSourceId = (value: string) => typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,59}$/i.test(value);
+
+function matchesPeerTarget(
+  item: SkippedPeerInFlightEntry,
+  target: PeerTarget | undefined
+) {
+  return target !== undefined && isPositiveId(item?.entryId) &&
+    isPositiveId(item.creatorId) && item.creatorId === target.creatorId &&
+    isSourceId(item.source) && item.source === target.source &&
+    Array.isArray(item.peerMatches) && item.peerMatches.length > 0 &&
+    item.peerMatches.every(peer =>
+      isSourceId(peer?.source) && peer.source.toLowerCase() !== item.source.toLowerCase() &&
+      isPositiveId(peer.entryId) && peer.entryId !== item.entryId &&
+      isPositiveId(peer.subscriptionId) && peer.subscriptionId !== target.subscriptionId
+    );
+}
+
+// A partial success confirms a write, but only complete, in-scope details can authorize an override.
+function verifiedPeerSkips(receipt: PeerReceipt, target: (id: number) => PeerTarget | undefined) {
+  const entries = receipt.skippedPeerInFlightEntries ?? [];
+  if (!Array.isArray(entries) || (receipt.skippedPeerInFlightCount ?? 0) !== entries.length ||
+      !entries.every(item => matchesPeerTarget(item, target(item?.entryId))) ||
+      new Set(entries.map(item => item.entryId)).size !== entries.length) return null;
+  return entries;
+}
+
+function beginEnqueue() {
+  enqueuing.value = true;
+  error.value = '';
+  notice.value = '';
+  clearPendingPeerDuplicateState();
+  const context = stagingContextVersion;
+  return (entries: SkippedPeerInFlightEntry[], retry: NonNullable<typeof pendingPeerDuplicateRetry.value>) => {
+    lastPeerSkipEntries.value = entries;
+    pendingPeerDuplicateRetry.value = context === stagingContextVersion ? retry : null;
+  };
 }
 
 async function enqueueSelectedToStaging(
@@ -1805,14 +1859,13 @@ async function enqueueSelectedToStaging(
   explicitSource?: string | null,
   options: { allowPeerDuplicate?: boolean; batchId?: string } = {}
 ) {
-  if (entryIds.length === 0 || sourceMismatch.value || (explicitSource === undefined && detailStale.value)) return;
+  if (enqueuing.value || entryIds.length === 0 || sourceMismatch.value || (explicitSource === undefined && detailStale.value)) return;
   // Critical mixed-source cart fix: explicitSource === null means multi-source cart -> OMIT `source`!
   const resolvedSource = explicitSource === null ? undefined : (explicitSource ?? reconciliation.value?.source);
+  const requested = new Set(entryIds);
+  const targetFor = (id: number) => requested.has(id) ? cartSelection.value.get(id) : undefined;
   const effectiveBatchId = options.batchId !== undefined ? options.batchId : targetStagingBatchId.value;
-  loading.value = true;
-  error.value = '';
-  notice.value = '';
-  clearPendingPeerDuplicateState();
+  const recordPeerSkip = beginEnqueue();
   try {
     const res = await createOrAppendUpstreamStagingBatch({
       ...(effectiveBatchId ? { batchId: effectiveBatchId } : {}),
@@ -1822,15 +1875,15 @@ async function enqueueSelectedToStaging(
     });
     // Keep entries skipped due to same-filename collision OR cross-site peer-in-flight selected in cart.
     const skippedAmbiguous = res.skippedAmbiguousTargets ?? [];
-    const skippedPeers = res.skippedPeerInFlightEntries ?? [];
+    const verified = verifiedPeerSkips(res, targetFor);
+    const skippedPeers = verified ?? [];
     lastAmbiguousSkipTargets.value = skippedAmbiguous;
     const retainedIds = new Set<number>([
       ...skippedAmbiguous.map((item) => item.entryId),
       ...skippedPeers.map((item) => item.entryId)
     ]);
-    removeEntryIdsFromCart(entryIds.filter((id) => !retainedIds.has(id)));
+    if (verified) removeEntryIdsFromCart(entryIds.filter((id) => !retainedIds.has(id)));
     selectConfirmedBatch(res.batch);
-    const postLoadPeerSkipEntries = skippedPeers;
     const postLoadPeerRetry =
       !options.allowPeerDuplicate && skippedPeers.length > 0
         ? {
@@ -1856,26 +1909,33 @@ async function enqueueSelectedToStaging(
         : '') +
       formatAmbiguousSkipNote(res.skippedAmbiguousTargetCount, res.skippedAmbiguousTargets) +
       '）。';
+    if (!verified) notice.value += ' 无法核对跨站跳过明细，请先查看批次。';
     if (res.createdCount > 0) lastEnqueuedBatchId.value = res.batch.id;
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
-    if (postLoadPeerRetry) {
-      lastPeerSkipEntries.value = postLoadPeerSkipEntries;
-      pendingPeerDuplicateRetry.value = postLoadPeerRetry;
-    }
+    if (postLoadPeerRetry) recordPeerSkip(skippedPeers, postLoadPeerRetry);
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '加入转存批次失败';
-    if (!options.allowPeerDuplicate && isPeerDuplicateError(cause)) {
-      lastPeerSkipEntries.value = extractPeerSkipEntriesFromError(cause);
-      pendingPeerDuplicateRetry.value = {
+    const conflict = !options.allowPeerDuplicate && readPeerConflict(cause);
+    if (conflict) {
+      // Other requested entries may have been occupied or ineligible. Only retry
+      // the skipped side of each reported pair, never its peer or the full cart.
+      const entries = conflict.skippedPeerInFlightEntries;
+      const skipped = Array.isArray(entries) ? entries.filter(item => matchesPeerTarget(item, targetFor(item?.entryId))) : [];
+      if (!skipped.length) {
+        error.value += ' 无法核对跨站跳过明细，请重新读取后再提交。';
+        return;
+      }
+      const skippedIds = new Set(skipped.map(item => item.entryId));
+      recordPeerSkip(skipped, {
         kind: 'entries',
-        entryIds: [...entryIds],
+        entryIds: entryIds.filter(id => skippedIds.has(id)),
         explicitSource,
         batchId: effectiveBatchId || undefined
-      };
+      });
     }
   } finally {
-    loading.value = false;
+    enqueuing.value = false;
   }
 }
 
@@ -1899,7 +1959,7 @@ async function enqueueWholeCreatorToStaging(
     target?: { creatorId: number; source: string; subscriptionId: number; creatorName: string };
   } = {}
 ) {
-  if (sourceMismatch.value) return;
+  if (enqueuing.value || sourceMismatch.value) return;
   if (!options.target && detailStale.value) return;
   const resolvedTarget =
     options.target ??
@@ -1914,11 +1974,18 @@ async function enqueueWholeCreatorToStaging(
   if (!resolvedTarget) return;
   const { creatorId: targetCreatorId, source: targetSource, creatorName: targetCreatorName, subscriptionId: targetSubscriptionId } =
     resolvedTarget;
+  // A 201 retry switches from a subscription to explicit IDs. Only offer it for
+  // items in the original detail. Manually checked placeholders stay in the cart.
+  const placeholderIds: number[] = [];
+  const automaticIds = new Set<number>();
+  if (reconciliation.value?.subscriptionId === targetSubscriptionId) {
+    for (const entry of reconciliation.value.buckets.netMissing) {
+      if (isUpstreamMissingPlaceholder(entry)) placeholderIds.push(entry.entryId);
+      else if (!entry.stagingStatus && !isEntryUnpackOccupied(entry) && !isEntryUnnumbered(entry)) automaticIds.add(entry.entryId);
+    }
+  }
   const effectiveBatchId = options.batchId !== undefined ? options.batchId : targetStagingBatchId.value;
-  loading.value = true;
-  error.value = '';
-  notice.value = '';
-  clearPendingPeerDuplicateState();
+  const recordPeerSkip = beginEnqueue();
   try {
     const res = await createOrAppendUpstreamStagingBatch({
       ...(effectiveBatchId ? { batchId: effectiveBatchId } : {}),
@@ -1928,8 +1995,10 @@ async function enqueueWholeCreatorToStaging(
     });
     // Clear ONLY this subscription's successfully enqueued entries from cart while retaining ambiguous & peer-skipped items
     const skippedAmbiguous = res.skippedAmbiguousTargets ?? [];
-    const skippedPeers = res.skippedPeerInFlightEntries ?? [];
+    const verified = verifiedPeerSkips(res, id => automaticIds.has(id) ? resolvedTarget : undefined);
+    const skippedPeers = verified ?? [];
     const retainedIds = new Set<number>([
+      ...placeholderIds,
       ...skippedAmbiguous.map((item) => item.entryId),
       ...skippedPeers.map((item) => item.entryId)
     ]);
@@ -1943,9 +2012,8 @@ async function enqueueWholeCreatorToStaging(
         return belongsToSub && !retainedIds.has(item.entryId);
       })
       .map((item) => item.entryId);
-    removeEntryIdsFromCart(creatorEntryIds);
+    if (verified) removeEntryIdsFromCart(creatorEntryIds);
     selectConfirmedBatch(res.batch);
-    const postLoadPeerSkipEntries = skippedPeers;
     const postLoadPeerRetry =
       !options.allowPeerDuplicate && skippedPeers.length > 0
         ? {
@@ -1967,34 +2035,38 @@ async function enqueueWholeCreatorToStaging(
         : '') +
       formatAmbiguousSkipNote(res.skippedAmbiguousTargetCount, res.skippedAmbiguousTargets) +
       '）。';
+    if (!verified) notice.value += ' 无法核对跨站跳过明细，请先查看批次。';
     if (res.createdCount > 0) lastEnqueuedBatchId.value = res.batch.id;
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
-    if (postLoadPeerRetry) {
-      lastPeerSkipEntries.value = postLoadPeerSkipEntries;
-      pendingPeerDuplicateRetry.value = postLoadPeerRetry;
-    }
+    if (postLoadPeerRetry) recordPeerSkip(skippedPeers, postLoadPeerRetry);
     emitRadarUpdated(summary.value?.actionableBadgeCount ?? summary.value?.totalNetMissing);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '整位博主加入转存批次失败';
-    if (!options.allowPeerDuplicate && isPeerDuplicateError(cause)) {
-      lastPeerSkipEntries.value = extractPeerSkipEntriesFromError(cause);
-      pendingPeerDuplicateRetry.value = {
+    const conflict = !options.allowPeerDuplicate && readPeerConflict(cause);
+    if (conflict) {
+      // A subscription retry cannot be narrowed to the trustworthy subset of a partial receipt.
+      const entries = verifiedPeerSkips(conflict, () => resolvedTarget);
+      if (!entries?.length) {
+        error.value += ' 无法核对跨站跳过明细，请重新读取后再提交。';
+        return;
+      }
+      recordPeerSkip(entries, {
         kind: 'whole_creator',
         creatorId: targetCreatorId,
         source: targetSource,
         subscriptionId: targetSubscriptionId,
         creatorName: targetCreatorName,
         batchId: effectiveBatchId || undefined
-      };
+      });
     }
   } finally {
-    loading.value = false;
+    enqueuing.value = false;
   }
 }
 
 async function retryPendingPeerDuplicateOverride() {
   const retry = pendingPeerDuplicateRetry.value;
-  if (!retry) return;
+  if (!retry || peerRetryBlocked.value) return;
   clearPendingPeerDuplicateState();
   if (retry.kind === 'entries') {
     await enqueueSelectedToStaging(retry.entryIds, retry.explicitSource, {

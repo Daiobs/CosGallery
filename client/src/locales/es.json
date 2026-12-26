@@ -64,7 +64,15 @@
     "viewModeReader": "Flujo continuo",
     "readerList": "Archivos de la obra en lectura continua",
     "readerControlsLabel": "Controles de lectura",
-    "readerQuickControls": "Mostrar u ocultar controles de lectura",
+    "readerQuickControls": "Navegación y controles de lectura",
+    "readerLocate": "Ir a",
+    "readerJumpInput": "Número de elemento (1–{total})",
+    "readerJump": "Ir",
+    "readerJumpInvalid": "Escribe un número entero entre 1 y {total}",
+    "readerNextVideo": "Vídeo siguiente · {position}",
+    "readerFirstVideo": "Primer vídeo · {position}",
+    "readerJumpBack": "Volver",
+    "readerReturnPosition": "Volver a la posición {position}",
     "readerWidthLabel": "Ancho de lectura",
     "readerWidthFit": "Ajustar",
     "readerWidthWide": "Ancho",
@@ -106,6 +114,7 @@
     "automaticLoading": "Se carga más contenido automáticamente al llegar al final."
   },
   "app": {
+    "accessUnavailable": "No se pudo verificar el acceso. Algunas funciones podrían no estar disponibles.",
     "authLoading": {
       "eyebrow": "Protección de acceso",
       "title": "Verificando acceso",
@@ -1603,6 +1612,7 @@
     }
   },
   "explore": {
+    "historySessionOnly": "No se pudieron guardar los cambios en las búsquedas recientes. Las anteriores pueden reaparecer al volver a abrir la página.",
     "back": "Volver a Explorar",
     "carouselCountAria": "{count} elementos",
     "searchPlaceholder": "Buscar creadores, alias, títulos de obras o archivos",
@@ -1893,6 +1903,7 @@
     "unpinTag": "Desfijar de barra rápida",
     "manageOnWorkPage": "Gestionar etiquetas en la página de obra",
     "manageTagsLink": "Gestionar etiquetas",
+    "loadError": "No se pudieron cargar las etiquetas.",
     "actionError": "No se pudieron actualizar las etiquetas.",
     "namespaces": {
       "all": "Todas",

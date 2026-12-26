@@ -171,6 +171,103 @@ describe('web local admission without CLI or raw identity inputs',()=>{
   it('lists one level, uses directory choices and creates only a preview without a redundant preliminary checkbox',async()=>{const {wrapper}=await render();expect(api.fetchAdmissionDirectories).toHaveBeenCalledExactlyOnceWith(17,undefined);expect(api.createAdmissionPreview).not.toHaveBeenCalled();await wrapper.get('.directory-list button').trigger('click');await flushPromises();expect(api.fetchAdmissionDirectories).toHaveBeenLastCalledWith(17,'别名目录');await button(wrapper,'全选当前可接纳目录').trigger('click');expect(wrapper.text()).toContain('已选 2 / 3');expect(wrapper.get('[data-test=admission-preview]').attributes('disabled')).toBeUndefined();await wrapper.get('[data-test=admission-preview]').trigger('click');await flushPromises();expect(api.createAdmissionPreview).toHaveBeenCalledWith({creatorId:17,parent:'别名目录',directories:['001 中文 & 空格','002 第二套'],acceptExistingVersion:true});expect(api.executeAdmission).not.toHaveBeenCalled();expect(wrapper.text()).toContain('预览草稿 · 未执行');});
   it('keeps candidate relations unconfirmed, submits new/skip/defer and requires a distinct advertisement confirmation',async()=>{const first={...item(),ads:[{relativePath:'明确广告.txt',size:8}]};vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:[first,item('skip'),item('defer')],total:3,page:1,pageSize:100});const {wrapper}=await render('?batch=batch-synthetic');expect(wrapper.get('[data-test=admission-item-first] select').element.value).toBe('defer');await wrapper.get('[data-test=admission-item-first] select').setValue('new');await wrapper.get('[data-test=admission-item-skip] select').setValue('skip');await wrapper.get('[data-test=admission-item-first] .item-ads input').setValue(true);await button(wrapper,'查看入库确认').trigger('click');const dialog=wrapper.get('[role=dialog]');await dialog.findAll('input')[0]!.setValue(true);expect(dialog.get('[data-test=admission-execute]').attributes('disabled')).toBeDefined();await dialog.findAll('input')[1]!.setValue(true);await dialog.get('[data-test=admission-execute]').trigger('click');await flushPromises();expect(api.executeAdmission).toHaveBeenCalledTimes(1);const payload=vi.mocked(api.executeAdmission).mock.calls[0]![1];expect(payload.confirmed).toBe(true);expect(payload.adsConfirmed).toBe(true);expect(payload.actions.map(action=>action.action)).toEqual(['new','skip','defer']);expect(payload.actions[0]?.approvedAds).toEqual(['明确广告.txt']);expect(payload.actions[1]?.approvedAds).toEqual([]);expect(payload.actions[0]?.reason).toContain('网页确认页');expect(payload.actions[0]?.reason).not.toContain('逐字节');});
   it('selects an existing work by name and accepts only explicitly selected mapped sources',async()=>{const {wrapper}=await render('?batch=batch-synthetic');await wrapper.get('[data-test=admission-item-first] select').setValue('existing');await button(wrapper,'查找已有作品').trigger('click');await flushPromises();await wrapper.get('.work-option').trigger('click');expect(wrapper.find('[data-test=admission-accept-version]').exists()).toBe(false);await wrapper.get('[data-test=admission-item-first]').findAll('label.check').find(label=>label.text().includes('来源声明'))!.get('input').setValue(true);await button(wrapper,'查看入库确认').trigger('click');await wrapper.get('[role=dialog] input').setValue(true);await wrapper.get('[data-test=admission-execute]').trigger('click');await flushPromises();const payload=vi.mocked(api.executeAdmission).mock.calls[0]![1];expect(payload.actions[0]).toMatchObject({action:'existing',workId:91,primary:false,acceptSourceIds:[71]});expect(payload.acceptExistingVersion).toBe(true);expect(wrapper.find('input[type=number]').exists()).toBe(false);});
+  it('opens a manually collapsed peer and moves the keyboard and viewport to its summary', async () => {
+    const source = { ...item('origin', 'C'), peerCandidates: [{ sourceRelativePath: 'other', reasons: ['本批相似目录'] }] };
+    const target = item('other', 'C');
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({ items: [source, target], page: 1, pageSize: 100, total: 2 });
+    const { wrapper } = await render('?batch=batch-synthetic');
+    const host = wrapper.element;
+    document.body.appendChild(host);
+    try {
+      const other = wrapper.get('[data-test=admission-item-other]').element.closest('details')!;
+      const scroll = vi.fn();
+      other.scrollIntoView = scroll;
+      other.open = false;
+      await wrapper.get('[data-test=admission-item-origin] [data-test=jump-peer]').trigger('click');
+      await flushPromises();
+      expect.soft(other.open).toBe(true);
+      expect.soft(document.activeElement).toBe(other.querySelector('summary'));
+      expect.soft(scroll).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(api.executeAdmission)).not.toHaveBeenCalled();
+    } finally {
+      host.remove();
+      wrapper.unmount();
+    }
+  });
+
+  it.each(['new','skip'])('clears the displayed work target on %s without reselecting it on return',async kind=>{
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:[
+      {...item('first','B'),candidates:[work]},
+      {...item('conflict','D'),conflicts:['target exists'],reviewIssues:['target_conflict']}
+    ],total:2,page:1,pageSize:100});
+    const {wrapper}=await render('?batch=batch-synthetic');
+    const row=wrapper.get('[data-test=admission-item-first]');
+    await row.get('[data-work-candidate="91"] button').trigger('click');
+    const source=()=>row.findAll('label.check').find(label=>label.text().includes('来源声明'))!.get<HTMLInputElement>('input');
+    await source().setValue(true);
+    await wrapper.get('[data-test=single-batch-skip-conflicts]').trigger('click');
+    await wrapper.get('[data-test=single-undo-batch-op]').trigger('click');
+    expect(row.get('.work-selection').text()).toContain(work.title);
+    expect(source().element.checked).toBe(true);
+    await row.get('select').setValue(kind);
+    await button(wrapper,'查看入库确认').trigger('click');
+    expect.soft(wrapper.get('.confirmation-list').text()).not.toContain(work.title);
+    await button(wrapper,'返回修改').trigger('click');
+    await row.get('select').setValue('existing');
+    expect.soft(row.find('.work-selection').exists()).toBe(false);
+    expect.soft(row.text()).not.toContain('来源声明');
+    await button(wrapper,'查看入库确认').trigger('click');
+    expect.soft(wrapper.get('.confirmation-list').text()).not.toContain(work.title);
+    await wrapper.get('[role=dialog] input').setValue(true);
+    expect(wrapper.get<HTMLButtonElement>('[data-test=admission-execute]').element.disabled).toBe(true);
+    await button(wrapper,'返回修改').trigger('click');
+    await row.get('[data-work-candidate="91"] button').trigger('click');
+    expect(source().element.checked).toBe(false);
+    expect(api.executeAdmission).not.toHaveBeenCalled();
+  });
+
+  it.each([true,false])('restores only the original pending work target and source choices (target in preview: %s)',async inPreview=>{
+    const suggested={...work,thumbnailUrl:'/test-first.webp'};
+    const chosen={...work,workId:92,title:'改选作品',thumbnailUrl:'/test-second.webp',
+      sources:[{...work.sources[0]!,sourceWorkId:72,title:'改选来源'}]};
+    const entry:AdmissionItem={...item('first','B'),candidates:inPreview?[suggested,chosen]:[suggested],
+      suggestedAction:{key:'first',action:'existing',workId:91,acceptSourceIds:[71]}};
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:[entry],total:1,page:1,pageSize:100});
+    vi.mocked(api.fetchAdmissionWorks).mockResolvedValue({items:[chosen],total:1,page:1,pageSize:20});
+    vi.mocked(api.executeAdmission).mockRejectedValueOnce(new Error('回执未确认'));
+    const {wrapper}=await render('?batch=batch-synthetic');
+    expect(wrapper.get('.work-selection').text()).toContain(suggested.title);
+    await button(wrapper,'改选已有作品').trigger('click');await flushPromises();
+    await wrapper.get('.work-option').trigger('click');
+    expect(wrapper.get('.work-selection img').attributes('src')).toBe(chosen.thumbnailUrl);
+    await wrapper.findAll('label.check').find(label=>label.text().includes('改选来源'))!.get('input').setValue(true);
+    await button(wrapper,'查看入库确认').trigger('click');
+    await wrapper.get('[role=dialog] input').setValue(true);
+    await wrapper.get('[data-test=admission-execute]').trigger('click');await flushPromises();
+    const original=vi.mocked(api.executeAdmission).mock.calls[0]![1];
+    expect(original.actions[0]).toMatchObject({action:'existing',workId:92,acceptSourceIds:[72]});
+    wrapper.unmount();
+    const {wrapper:reopened}=await render('?batch=batch-synthetic');
+    const row=reopened.get('[data-test=admission-item-first]');
+    expect.soft(row.text()).not.toContain('对应：已有具体作品');
+    expect.soft(row.text()).not.toContain('来源声明');
+    if(inPreview){
+      expect.soft(row.find('.work-selection img').attributes('src')).toBe(chosen.thumbnailUrl);
+      expect.soft(row.findAll('label.check').filter(label=>label.text().includes('改选来源')).map(label=>label.get<HTMLInputElement>('input').element.checked)).toEqual([true]);
+    }else{
+      expect.soft(row.find('.work-selection').exists()).toBe(false);
+      expect.soft(row.text()).toContain('对应作品 #92');
+    }
+    await button(reopened,'查看并重试原提交').trigger('click');
+    const confirmation=reopened.get('.confirmation-list').text();
+    expect.soft(confirmation).not.toContain(suggested.title);
+    expect.soft(confirmation).toContain(inPreview?chosen.title:'作品 #92');
+    if(!inPreview)expect.soft(confirmation).toContain('已选来源 1 项');
+    await reopened.get('[role=dialog] input').setValue(true);
+    await reopened.get('[data-test=admission-execute]').trigger('click');await flushPromises();
+    expect(vi.mocked(api.executeAdmission).mock.calls.map(call=>call[1])).toEqual([original,original]);
+  });
+
   it('defaults a new confirmation to future reuse without automatically selecting any existing source',async()=>{
     vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:[{...item(),candidates:[work]}],total:1,page:1,pageSize:100});
     const {wrapper}=await render('?batch=batch-synthetic');await wrapper.get('[data-test=admission-item-first] select').setValue('existing');await button(wrapper,'选择此已有作品').trigger('click');

@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { resolveBinary } from 'dbmate';
+import { TEST_DBMATE_FLAGS } from '../src/db/test-migration-template.js';
 import sharp from 'sharp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -180,7 +181,7 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
     const dbmateBin = resolveBinary();
     const through043 = await copyMigrationsThrough(path.join(root, 'mig-043'), '000043');
 
-    const up1 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through043, '--no-dump-schema', 'up'], {
+    const up1 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through043, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up1.status, up1.stderr).toBe(0);
@@ -220,7 +221,7 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
       db.close();
     }
 
-    const down = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through043, '--no-dump-schema', 'down'], {
+    const down = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through043, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'down'], {
       encoding: 'utf8'
     });
     expect(down.status, down.stderr).toBe(0);
@@ -244,7 +245,7 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
       db.close();
     }
 
-    const up2 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through043, '--no-dump-schema', 'up'], {
+    const up2 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through043, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up2.status, up2.stderr).toBe(0);
@@ -278,7 +279,7 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
     const dbUrl = toDbmateUrl(dbPath);
     const dbmateBin = resolveBinary();
 
-    const up042 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', mig042Dir, '--no-dump-schema', 'up'], {
+    const up042 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', mig042Dir, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up042.status, up042.stderr).toBe(0);
@@ -576,7 +577,7 @@ describe('Phase 1 (Stage A local identity promotion + Stage D DB & startup hygie
 
     // Apply migration 000043!
     const through043 = await copyMigrationsThrough(path.join(root, 'mig-043-target'), '000043');
-    const up043 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through043, '--no-dump-schema', 'up'], {
+    const up043 = spawnSync(dbmateBin, ['--url', dbUrl, '--migrations-dir', through043, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'up'], {
       encoding: 'utf8'
     });
     expect(up043.status, up043.stderr).toBe(0);

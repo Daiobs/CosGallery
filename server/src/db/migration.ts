@@ -30,7 +30,7 @@ import { applySqliteRuntimePragmas } from './sqlite-pragmas.js';
 import { log } from '../services/log-service.js';
 import { storageService } from '../services/storage-service.js';
 import { createApplicationRecoveryService } from '../services/application-recovery-service.js';
-import { canUseTestMigrationTemplate, copyTestMigrationTemplate } from './test-migration-template.js';
+import { canUseTestMigrationTemplate, copyTestMigrationTemplate, TEST_DBMATE_FLAGS } from './test-migration-template.js';
 
 export const BASELINE_MIGRATION_VERSION = '000001';
 const CAPTION_MIGRATION_VERSION = '000002';
@@ -1006,6 +1006,7 @@ function runDbmateUpInternal(
       buildSqliteDatabaseUrl(databasePath),
       '--migrations-dir',
       effectiveMigrationsDirectory,
+      ...(appConfig.nodeEnv === 'test' ? TEST_DBMATE_FLAGS : []),
       '--no-dump-schema',
       'up'
     ],
@@ -1588,6 +1589,7 @@ export function runStartupMigrations(options: StartupMigrationOptions = {}): Sta
     if (useTemplate) {
       copyTestMigrationTemplate(databasePath, {
         migrationsDirectory: effectiveMigrationsDirectory,
+        exclusive: true,
         materialize: (tempDbPath, migrationsDir) => {
           runDbmateUpInternal(tempDbPath, { migrationsDirectory: migrationsDir }, true);
           const templateDb = new DatabaseSync(tempDbPath);

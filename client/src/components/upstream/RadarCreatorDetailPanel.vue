@@ -329,7 +329,7 @@
               :value="targetStagingBatchId"
               class="rounded border border-border bg-bg px-2 py-0.5 text-xs"
               aria-label="选择目标转存批次"
-              :disabled="!sourceSupportsAutomatedStaging"
+              :disabled="busy || !sourceSupportsAutomatedStaging"
               data-test="target-staging-batch-select"
               @change="$emit('update:targetStagingBatchId', ($event.target as HTMLSelectElement).value)"
             >
@@ -910,9 +910,14 @@ import {
   type RadarCartItem
 } from '../../utils/upstream-radar-formatters';
 
+export type RadarConfirmExclusions = Pick<CreatorReconciliationResult, 'creatorId' | 'source' | 'subscriptionId'> & {
+  entryIds: number[];
+};
+
 const props = withDefaults(
   defineProps<{
     reconciliation: CreatorReconciliationResult | null;
+    initialConfirmExclusions?: RadarConfirmExclusions;
     creatorSubscriptions?: UpstreamRadarOverviewItem[];
     hasConfiguredDomain: boolean;
     sourceHasConfiguredDomain?: boolean;
@@ -941,6 +946,7 @@ const effectiveSourceHasDomain = computed(() =>
 );
 
 const emit = defineEmits<{
+  (e: 'remember-confirm-exclusions', value: RadarConfirmExclusions | undefined): void;
   (e: 'retry-detail'): void;
   (e: 'sync-creator', payload: { creatorId: number; source: string; subscriptionId: number }): void;
   (e: 'select-subscription', payload: { creatorId: number; source: string; subscriptionId: number }): void;
@@ -979,6 +985,8 @@ const creatorActionsMenuRef = ref<HTMLElement | null>(null);
 const netMissingMoreMenuRef = ref<HTMLElement | null>(null);
 
 const confirmSelectedIds = reactive<Record<number, boolean>>({});
+// The panel can mount before its first successful detail read.
+let pendingExclusions = props.initialConfirmExclusions;
 // Guardrail: ALWAYS empty / unchecked by default for manual review candidates
 const manualSelectedIds = reactive<Record<number, boolean>>({});
 const stagingSelectedIds = reactive<Record<number, boolean>>({});
@@ -1234,13 +1242,17 @@ watch(
     showNetMissingMoreMenu.value = false;
     openEntryMenuId.value = null;
     // A background reread must not reselect a row the user excluded on another page.
-    if (!rec || !previous || rec.creatorId !== previous.creatorId ||
-        rec.source !== previous.source || rec.subscriptionId !== previous.subscriptionId) {
+    const prior = previous ?? pendingExclusions;
+    if (!rec || !prior || rec.creatorId !== prior.creatorId ||
+        rec.source !== prior.source || rec.subscriptionId !== prior.subscriptionId) {
       for (const k of Object.keys(confirmSelectedIds)) delete confirmSelectedIds[Number(k)];
+    } else if (pendingExclusions) {
+      for (const id of pendingExclusions.entryIds) confirmSelectedIds[id] = false;
     }
     for (const k of Object.keys(manualSelectedIds)) delete manualSelectedIds[Number(k)];
     for (const k of Object.keys(stagingSelectedIds)) delete stagingSelectedIds[Number(k)];
     if (!rec) return;
+    pendingExclusions = undefined;
     for (const item of rec.buckets.likelyOwnedUnaccepted) {
       if (item.canOneClickConfirm && item.recommendedLocalWorkId !== null) {
         confirmSelectedIds[item.entryId] ??= true;
@@ -1330,6 +1342,12 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  // A failed site read or view change removes the panel. Never carry over approvals.
+  const rec = props.reconciliation;
+  const entryIds = Object.keys(confirmSelectedIds).map(Number).filter(id => confirmSelectedIds[id] === false);
+  emit('remember-confirm-exclusions', rec && entryIds.length
+    ? { creatorId: rec.creatorId, source: rec.source, subscriptionId: rec.subscriptionId, entryIds }
+    : pendingExclusions);
   if (typeof document !== 'undefined') {
     document.removeEventListener('click', handleDocumentClick);
     document.removeEventListener('keydown', handleDocumentKeydown);

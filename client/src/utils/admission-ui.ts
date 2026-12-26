@@ -1,6 +1,26 @@
-import type { AdmissionAction, AdmissionActionKind, AdmissionItem } from '../types/local-admission';
+import type { AdmissionAction, AdmissionActionKind, AdmissionItem, AdmissionWork } from '../types/local-admission';
 
 export interface AdmissionEntry { item:AdmissionItem; action:AdmissionAction; batchId?:string }
+
+export function focusAdmissionPeer(scope: HTMLElement | null) {
+  const row = scope?.querySelector<HTMLElement>('.review-row.focused-peer');
+  if (!row?.isConnected) return;
+  if (row instanceof HTMLDetailsElement) row.open = true;
+  const target = row instanceof HTMLDetailsElement ? row.querySelector('summary') : row;
+  target?.focus({ preventScroll: true });
+  row.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+}
+
+// A restored action or pending receipt can differ from the preview suggestion.
+// The cache supplies display details only, never the user's choice.
+export function admissionWorkTarget(item: AdmissionItem, action: AdmissionAction, cached?: AdmissionWork) {
+  if (action.action !== 'existing' || !action.workId) return;
+  const work = cached?.workId === action.workId ? cached : item.candidates.find(candidate => candidate.workId === action.workId);
+  const title = work?.title ?? `作品 #${action.workId}（展示资料未缓存）`;
+  const sources = action.acceptSourceIds?.length ? ` · 已选来源 ${action.acceptSourceIds.length} 项` : '';
+  return { work, confirmation: ` → ${title}${sources}` };
+}
+
 export interface AdmissionAdSummarySample {
   batchId?:string;
   itemKey:string;

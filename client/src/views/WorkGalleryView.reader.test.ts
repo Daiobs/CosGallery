@@ -5,17 +5,20 @@ import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  fetchAuthStatus,
   fetchCanonicalCreator,
   fetchCanonicalCreatorWork,
   fetchFolder,
   fetchGalleryVideoPlayback,
-  fetchImage
+  fetchImage,
+  logout
 } from '../api/gallery';
 import { useAppStore } from '../stores/app';
 import * as diagnostics from '../utils/media-load-diagnostics';
 import { useAuthStore } from '../stores/auth';
 import { useJustifiedAlbumGridPreference } from '../composables/useJustifiedAlbumGridPreference';
 import { useWorkViewModePreference } from '../composables/useWorkViewModePreference';
+import { buildReaderLayout } from '../utils/work-reader-layout';
 import {
   getWorkReadingProgress,
   saveWorkReadingProgress
@@ -27,6 +30,7 @@ import {
   workDetail
 } from '../../test/work-gallery-fixtures';
 import type { PostMediaItem } from '../types/api';
+import WorkReaderStream from '../components/WorkReaderStream.vue';
 import WorkGalleryView from './WorkGalleryView.vue';
 
 function mediaItem(position: number, overrides: Partial<PostMediaItem> = {}): PostMediaItem {
@@ -37,6 +41,8 @@ function mediaItem(position: number, overrides: Partial<PostMediaItem> = {}): Po
 }
 
 vi.mock('../api/gallery', () => ({
+  fetchAuthStatus: vi.fn(),
+  logout: vi.fn(),
   fetchFolder: vi.fn().mockResolvedValue({ canonicalCreatorId: null }),
   fetchImage: vi.fn(),
   fetchCanonicalCreator: vi.fn(),
@@ -77,8 +83,14 @@ if (!customElements.get('media-player')) {
 describe('WorkGalleryView continuous stream reader (PR-A)', () => {
   enableAutoUnmount(afterEach);
 
+  let pinia: ReturnType<typeof createPinia>;
   beforeEach(() => {
-    setActivePinia(createPinia());
+    pinia = createPinia();
+    setActivePinia(pinia);
+    const auth = useAuthStore();
+    auth.applyStatus(auth.$state);
+    vi.mocked(fetchAuthStatus).mockReset();
+    vi.mocked(logout).mockReset();
     window.localStorage.clear();
     document.body.style.position = '';
     useJustifiedAlbumGridPreference().setEnabled(false);
@@ -138,7 +150,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     const wrapper = mount(WorkGalleryView, {
       attachTo: document.body,
       props: { creatorId: '166', postId: String(detailOverride.id) },
-      global: { plugins: [router] }
+      global: { plugins: [pinia, router] }
     });
     await flushPromises();
     return { wrapper, router };
@@ -436,6 +448,340 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     expect(wrapper.find('[data-test="reader-dock-panel"]').exists()).toBe(false);
   });
 
+  it('keeps reading available without touching any bookmark after failed initial auth, then restores the confirmed role', async () => {
+    vi.useFakeTimers();
+    const auth = useAuthStore();
+    auth.$reset();
+    vi.mocked(fetchAuthStatus).mockRejectedValueOnce(new Error('status unavailable'));
+    await expect(auth.initialize()).rejects.toThrow('status unavailable');
+    auth.clearError();
+    const items = Array.from({ length: 14 }, (_, i) => mediaItem(i + 1));
+    const bookmark = { imageId: items[9]!.imageId, position: 10, updatedAt: 1000 };
+    saveWorkReadingProgress('admin', 123, bookmark);
+    const reads = vi.spyOn(Storage.prototype, 'getItem');
+    useWorkViewModePreference().setViewMode('reader');
+    const { wrapper } = await mountCanonical(workDetail(items));
+    expect.soft(wrapper.find('[data-test="reader-resume-banner"]').exists()).toBe(false);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j' }));
+    await vi.advanceTimersByTimeAsync(750);
+    window.dispatchEvent(new Event('pagehide'));
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('2 / 14');
+    expect.soft(reads.mock.calls.filter(([key]) => key.startsWith('foldergram-work-reading-progress:'))).toEqual([]);
+    expect.soft(getWorkReadingProgress('admin', 123)).toEqual(bookmark);
+    expect(getWorkReadingProgress('anonymous', 123)).toBeNull();
+    vi.mocked(fetchAuthStatus).mockResolvedValueOnce(auth.$state);
+    await auth.initialize(true);
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-resume-banner"]').text()).toContain('10 / 14');
+    await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('10 / 14');
+  });
+
+  it('discards pending progress on a failed auth refresh and preserves the public 401 and explicit sign-out rules', async () => {
+    vi.useFakeTimers();
+    const auth = useAuthStore();
+    const admin = { ...auth.$state, enabled: true, accessMode: 'public' as const };
+    auth.applyStatus(admin);
+    saveWorkReadingProgress('admin', 123, { imageId: 704, position: 4 });
+    saveWorkReadingProgress('anonymous', 123, { imageId: 703, position: 3 });
+    useWorkViewModePreference().setViewMode('reader');
+    const { wrapper } = await mountCanonical();
+    const banner = () => wrapper.get('[data-test="reader-resume-banner"]').text();
+    expect(banner()).toContain('4 / 5');
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j' }));
+    await flushPromises();
+    vi.mocked(fetchAuthStatus).mockRejectedValueOnce(new Error('status unavailable'));
+    await expect(auth.initialize(true)).rejects.toThrow('status unavailable');
+    window.dispatchEvent(new Event('pagehide'));
+    await vi.advanceTimersByTimeAsync(750);
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(4);
+    vi.mocked(fetchAuthStatus).mockResolvedValueOnce(admin);
+    await auth.initialize(true);
+    await flushPromises();
+    expect(banner()).toContain('4 / 5');
+    auth.handleUnauthorized();
+    await flushPromises();
+    expect(banner()).toContain('3 / 5');
+    const guest = { ...auth.$state };
+    auth.applyStatus(admin);
+    await flushPromises();
+    expect(banner()).toContain('4 / 5');
+    vi.mocked(logout).mockResolvedValueOnce({ ok: true, auth: guest });
+    await auth.logout();
+    await flushPromises();
+    expect(getWorkReadingProgress('admin', 123)).toBeNull();
+    expect(banner()).toContain('3 / 5');
+  });
+
+  it.each(['continue', 'restart'])('rejects a stale %s action when status confirmation is lost', async action => {
+    const auth = useAuthStore();
+    const bookmark = { imageId: 704, position: 4, updatedAt: 1000 };
+    saveWorkReadingProgress('admin', 123, bookmark);
+    useWorkViewModePreference().setViewMode('reader');
+    const { wrapper } = await mountCanonical();
+    const button = wrapper.get(`[data-test="reader-resume-${action}"]`);
+    const pending = action === 'continue' ? button.trigger('click') : null;
+    auth.applyStatus(auth.$state, false);
+    await (pending ?? button.trigger('click'));
+    await flushPromises();
+    expect(getWorkReadingProgress('admin', 123)).toEqual(bookmark);
+    expect(window.scrollY).toBe(0);
+    expect(wrapper.find('[data-test="reader-resume-banner"]').exists()).toBe(false);
+  });
+
+  it.each(['standalone', 'mismatched role', 'blocked'])('honors the bookmark owner for a %s reader', mode => {
+    if (mode === 'standalone') setActivePinia(undefined);
+    if (mode === 'blocked') {
+      const auth = useAuthStore();
+      auth.applyStatus({ ...auth.$state, enabled: true, authenticated: false, accessMode: 'password', role: 'anonymous' });
+    }
+    saveWorkReadingProgress('viewer', 123, { imageId: 702, position: 2 });
+    saveWorkReadingProgress('anonymous', 123, { imageId: 702, position: 2 });
+    const wrapper = mount(WorkReaderStream, {
+      props: {
+        items: [mediaItem(1), mediaItem(2)], postId: 123, readingRole: mode === 'blocked' ? 'anonymous' : 'viewer',
+        volumeOnline: true, modalOpen: false, backgroundPath: '/'
+      },
+      global: { plugins: mode === 'standalone' ? [] : [pinia], stubs: { WorkReaderItem: true } }
+    });
+    const banner = wrapper.find('[data-test="reader-resume-banner"]');
+    if (mode === 'standalone') expect(banner.text()).toContain('2 / 2');
+    else expect(banner.exists()).toBe(false);
+  });
+
+  it('locates sparse videos by visible ordinal without starting playback, reloading or moving the saved bookmark', async () => {
+    vi.useFakeTimers();
+    const items = Array.from({ length: 300 }, (_, i) => mediaItem((i + 1) * 2, {
+      mediaType: i === 93 || i === 279 ? 'video' : 'image'
+    }));
+    useWorkViewModePreference().setViewMode('reader');
+    saveWorkReadingProgress('admin', 123, { imageId: items[8]!.imageId, position: 9 });
+    const { wrapper } = await mountCanonical(workDetail(items));
+    const requests = fetchCanonicalWorkMock.mock.calls.length;
+    const toggle = wrapper.get('[data-test="reader-dock-toggle"]');
+    expect(toggle.text()).toContain('Jump');
+    for (const ordinal of [94, 280, 94]) {
+      await toggle.trigger('click');
+      const target = wrapper.get('[data-test="reader-jump-video"]');
+      expect(target.text()).toContain(String(ordinal));
+      await target.trigger('click');
+      vi.advanceTimersByTime(700);
+      await flushPromises();
+      expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe(`${ordinal} / 300`);
+      expect(wrapper.find(`article[data-media-id="${items[ordinal - 1]!.imageId}"] [data-test="reader-video-play"]`).exists()).toBe(true);
+      expect(wrapper.findAll('article.work-reader-item').length).toBeLessThan(20);
+      expect(wrapper.find('video, media-player').exists()).toBe(false);
+      expect(wrapper.find('[data-test="reader-dock-panel"]').exists()).toBe(false);
+    }
+    expect(fetchPlaybackMock).not.toHaveBeenCalled();
+    expect(fetchCanonicalWorkMock).toHaveBeenCalledTimes(requests);
+    window.dispatchEvent(new Event('pagehide'));
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(9);
+    await wrapper.get('[data-test="reader-jump-back"]').trigger('click');
+    await flushPromises();
+    expect(window.scrollY).toBe(0);
+    expect(wrapper.find('[data-test="reader-jump-back"]').exists()).toBe(false);
+    expect(wrapper.get('[data-test="reader-resume-banner"]').text()).toContain('9 / 300');
+    await wrapper.get('[data-test="reader-resume-continue"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('9 / 300');
+  });
+
+  it.each(['rotate', 'same-position scroll'])('keeps distinct video targets at a shared bottom clamp through %s', async scenario => {
+    vi.useFakeTimers();
+    window.innerWidth = 390;
+    window.innerHeight = 844;
+    const items = Array.from({ length: 14 }, (_, i) =>
+      mediaItem(i + 1, i < 12 ? { width: 1000, height: 1000 } : { mediaType: 'video', width: 1920, height: 1080 })
+    );
+    const layout = () => buildReaderLayout(items, window.innerWidth, window.innerHeight);
+    const maxTop = () => layout().totalHeight + 100 - window.innerHeight;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, -window.scrollY, window.innerWidth, 0));
+    vi.spyOn(window, 'scrollTo').mockImplementation((options?: ScrollToOptions | number, y?: number) => {
+      window.scrollY = Math.min(maxTop(), typeof options === 'number' ? y ?? 0 : options?.top ?? 0);
+    });
+    useWorkViewModePreference().setViewMode('reader');
+    const { wrapper } = await mountCanonical(workDetail(items));
+    const counter = () => wrapper.get('[data-test="reader-progress-counter"]').text();
+    async function settle() {
+      await flushPromises();
+      await vi.advanceTimersByTimeAsync(750);
+    }
+    async function jumpToVideo(ordinal: number) {
+      window.dispatchEvent(new Event('pointerdown'));
+      await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
+      const jump = wrapper.get('[data-test="reader-jump-video"]');
+      expect(jump.text()).toContain(String(ordinal));
+      await jump.trigger('click');
+      await settle();
+      expect(window.scrollY).toBe(maxTop());
+      expect(counter()).toBe(`${ordinal} / 14`);
+    }
+    async function checkLanding(ordinal: number) {
+      if (scenario === 'rotate') {
+        for (const [width, height] of [[844, 390], [390, 844]] as const) {
+          window.innerWidth = width;
+          window.innerHeight = height;
+          window.dispatchEvent(new Event('resize'));
+          await settle();
+          expect(counter()).toBe(`${ordinal} / 14`);
+          expect(window.scrollY).toBe(Math.min(maxTop(), layout().offsets[ordinal - 1]!));
+        }
+      } else {
+        window.dispatchEvent(new Event('scroll'));
+        window.dispatchEvent(new Event('pagehide'));
+        await settle();
+        expect(counter()).toBe(`${ordinal} / 14`);
+      }
+    }
+    const origin = layout().offsets[1]! + 97;
+    window.scrollY = origin;
+    window.dispatchEvent(new Event('scroll'));
+    await settle();
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(2);
+    await jumpToVideo(13);
+    await checkLanding(13);
+    await jumpToVideo(14);
+    await jumpToVideo(13);
+    expect(fetchPlaybackMock).not.toHaveBeenCalled();
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(2);
+    await wrapper.get('[data-test="reader-jump-back"]').trigger('click');
+    await settle();
+    expect(window.scrollY).toBe(origin);
+    expect(counter()).toBe('2 / 14');
+    await jumpToVideo(13);
+    for (const [key, ordinal] of [['j', 14], ['k', 13]] as const) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key }));
+      await settle();
+      expect(getWorkReadingProgress('admin', 123)?.position).toBe(ordinal);
+      await checkLanding(ordinal);
+      expect(getWorkReadingProgress('admin', 123)?.position).toBe(ordinal);
+    }
+    await jumpToVideo(14);
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(13);
+    window.dispatchEvent(new Event('touchstart'));
+    // Accumulated motion must release the jump even on one-pixel scroll frames.
+    for (let frame = 0; frame < 3; frame++) {
+      window.scrollY -= 1;
+      window.dispatchEvent(new Event('scroll'));
+      await vi.advanceTimersByTimeAsync(32);
+    }
+    expect(counter()).toBe('12 / 14');
+    window.scrollY = layout().offsets[5]!;
+    window.dispatchEvent(new Event('scroll'));
+    await settle();
+    expect(counter()).toBe('6 / 14');
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(6);
+  });
+
+  it('bounds typed jumps, yields keyboard input and restores the reading anchor without losing pending progress', async () => {
+    vi.useFakeTimers();
+    const items = Array.from({ length: 2743 }, (_, i) => mediaItem(i + 1, { width: 1000, height: 1000 }));
+    useWorkViewModePreference().setViewMode('reader');
+    const { wrapper } = await mountCanonical(workDetail(items));
+    vi.spyOn(wrapper.get('.work-reader__column').element, 'getBoundingClientRect')
+      .mockImplementation(() => new DOMRect(0, -window.scrollY, 1120, 10000));
+    window.scrollY = 25 * 712 + 120;
+    window.dispatchEvent(new Event('scroll'));
+    vi.advanceTimersByTime(32);
+    await flushPromises();
+    const toggle = wrapper.get('[data-test="reader-dock-toggle"]');
+    await toggle.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-test="reader-jump-video"]').exists()).toBe(false);
+    const input = wrapper.get('[data-test="reader-jump-input"]');
+    expect(document.activeElement).toBe(input.element);
+    await input.trigger('keydown', { key: 'j' });
+    for (const invalid of ['0', '1.9', '-5', '1e2', '2744', '']) {
+      await input.setValue(invalid);
+      expect(wrapper.get('[data-test="reader-jump-submit"]').attributes('disabled')).toBeDefined();
+      expect(input.attributes('aria-invalid')).toBe(String(invalid !== ''));
+      expect(wrapper.find('[data-test="reader-jump-form"] [role="alert"]').exists()).toBe(invalid !== '');
+      await wrapper.get('[data-test="reader-jump-form"]').trigger('submit');
+      expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('26 / 2743');
+    }
+    await input.trigger('keydown', { key: 'Escape' });
+    expect(document.activeElement).toBe(toggle.element);
+    expect(wrapper.find('[data-test="reader-jump-input"]').exists()).toBe(false);
+    await toggle.trigger('click');
+    await wrapper.get('[data-test="reader-jump-input"]').setValue('2743');
+    await wrapper.get('[data-test="reader-jump-form"]').trigger('submit');
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('2743 / 2743');
+    expect(document.activeElement).toBe(toggle.element);
+    vi.advanceTimersByTime(600);
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(26);
+    window.innerHeight = 1000;
+    window.dispatchEvent(new Event('resize'));
+    await flushPromises();
+    await wrapper.get('[data-test="reader-jump-back"]').trigger('click');
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('26 / 2743');
+    expect(window.scrollY).toBe(25 * (870 + 16) + 150);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'j' }));
+    await flushPromises();
+    vi.advanceTimersByTime(500);
+    expect(getWorkReadingProgress('admin', 123)?.position).toBe(27);
+  });
+
+  it('returns to the exact scroll position when the counter already looks ahead to the next image', async () => {
+    vi.useFakeTimers();
+    const items = Array.from({ length: 12 }, (_, i) => mediaItem(i + 1, {
+      width: 1000, height: 1000, mediaType: i === 11 ? 'video' : 'image'
+    }));
+    useWorkViewModePreference().setViewMode('reader');
+    const { wrapper } = await mountCanonical(workDetail(items));
+    // The first slot ends at 696 px. The existing counter uses 80 px of lookahead.
+    window.scrollY = 660;
+    window.dispatchEvent(new Event('scroll'));
+    vi.advanceTimersByTime(32);
+    await flushPromises();
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('2 / 12');
+    await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
+    await wrapper.get('[data-test="reader-jump-video"]').trigger('click');
+    expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('12 / 12');
+    await wrapper.get('[data-test="reader-jump-back"]').trigger('click');
+    expect(window.scrollY).toBe(660);
+  });
+
+  it('discards the transient jump, input and return point when the reader identity changes', async () => {
+    vi.useFakeTimers();
+    window.innerWidth = 390;
+    window.innerHeight = 844;
+    // Both items already fit on screen. Clearing a clamped jump must not save
+    // the previous reader's physical top item to the incoming identity.
+    vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const items = [mediaItem(1, { width: 390, height: 390 }), mediaItem(2, { mediaType: 'video', width: 1920, height: 1080 })];
+    const router = galleryTestRouter();
+    const wrapper = mount(WorkReaderStream, {
+      attachTo: document.body,
+      props: { items, postId: 123, readingRole: 'admin', volumeOnline: true, modalOpen: false, backgroundPath: '/' },
+      global: { plugins: [pinia, router] }
+    });
+    for (const change of [{ readingRole: 'anonymous' as const }, { postId: 124 }]) {
+      await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
+      await wrapper.get('[data-test="reader-jump-video"]').trigger('click');
+      await vi.advanceTimersByTimeAsync(750);
+      expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('2 / 2');
+      expect(wrapper.find('[data-test="reader-jump-back"]').exists()).toBe(true);
+      await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
+      await wrapper.get('[data-test="reader-jump-input"]').setValue('2');
+      window.dispatchEvent(new Event('scroll'));
+      useAuthStore().$patch({ enabled: true, authenticated: false, role: 'anonymous', accessMode: 'public' });
+      await wrapper.setProps(change);
+      window.dispatchEvent(new Event('pagehide'));
+      await vi.advanceTimersByTimeAsync(750);
+      expect(wrapper.get('[data-test="reader-progress-counter"]').text()).toBe('1 / 2');
+      expect(wrapper.find('[data-test="reader-jump-back"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="reader-jump-input"]').exists()).toBe(false);
+      expect(getWorkReadingProgress('anonymous', change.postId ?? 123)).toBeNull();
+    }
+    await wrapper.setProps({ items: [mediaItem(1)] });
+    await wrapper.get('[data-test="reader-dock-toggle"]').trigger('click');
+    expect(wrapper.find('[data-test="reader-jump-form"]').exists()).toBe(false);
+    expect(getWorkReadingProgress('anonymous', 123)).toBeNull();
+  });
+
   it('freezes virtualization and reading-progress writes when App.vue locks body scroll (scrollY -> 0) and supports resume banner with deleted-item fallback', async () => {
     vi.useFakeTimers();
     const items = Array.from({ length: 30 }, (_, i) =>
@@ -491,7 +837,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
     const wrapper = mount(WorkGalleryView, {
       attachTo: document.body,
       props: { postId: '123', slug: 'creator' },
-      global: { plugins: [router] }
+      global: { plugins: [pinia, router] }
     });
     await flushPromises();
 
@@ -652,7 +998,7 @@ describe('WorkGalleryView continuous stream reader (PR-A)', () => {
       attachTo: document.body,
       props: { creatorId: '166', postId: '123' },
       global: {
-        plugins: [router],
+        plugins: [pinia, router],
         stubs: {
           WorkRemovalDialog: { template: '<div data-test="work-removal-dialog-stub" />' }
         }

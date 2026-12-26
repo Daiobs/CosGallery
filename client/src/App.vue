@@ -14,6 +14,21 @@
   <AuthGate v-else-if="authStore.requiresLogin" />
   <AppShell v-else>
     <div class="app__background-route" :inert="showReelModal || undefined" :aria-hidden="showReelModal ? 'true' : undefined">
+      <div
+        v-if="authStore.ready && !authStore.statusConfirmed && displayRoute?.meta.shell !== 'reels'"
+        class="mb-3 flex items-center justify-between gap-3 rounded-lg border border-border bg-surface px-4 py-2 text-sm"
+        role="status"
+        data-test="access-status-notice"
+      >
+        <span>{{ t(authStore.loading ? 'app.authLoading.title' : 'app.accessUnavailable') }}</span>
+        <button
+          type="button"
+          class="btn-ghost shrink-0"
+          data-test="access-status-retry"
+          :disabled="authStore.loading"
+          @click="retryAccessStatus"
+        >{{ t('common.retry') }}</button>
+      </div>
       <RouterView :key="preserveRouteOnLibraryRecovery ? 'preserved' : libraryRecoveryVersion" :route="displayRoute" />
     </div>
     <div
@@ -197,6 +212,14 @@ const displayRoute = computed<RouteLocationNormalizedLoaded | undefined>(() =>
       : route
 );
 const showAuthLoading = computed(() => !authStore.ready && authStore.loading);
+
+async function retryAccessStatus() {
+  try {
+    await authStore.initialize(true);
+  } catch {
+    // Keep the generic notice available without exposing the server error.
+  }
+}
 
 function resolveLockedBackgroundPath(kind: ActiveModalKind): string | null {
   if (kind === 'reel') {

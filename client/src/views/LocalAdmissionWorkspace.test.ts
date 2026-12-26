@@ -640,6 +640,37 @@ describe('independent multi-creator admission workspace',()=>{
     release({items:[item('late')],total:1,page:1,pageSize:100});await flushPromises();
     expect(returned.wrapper.find('[data-test=admission-item-late]').exists()).toBe(false);
   });
+  it.each(['new','skip'] as const)('keeps the collection work target aligned with the %s action after editing and draft restoration',async kind=>{
+    const work={workId:91,title:'上次作品',catalogNo:1,images:2,videos:0,thumbnailUrl:'/test-first.webp',primaryLocalWorkId:19,
+      localState:'available',originalDirectories:['原目录'],sources:[{sourceWorkId:71,title:'上次来源',sourceOrder:'001',mediaSummary:'2P',taskIds:[]}]};
+    const candidate:AdmissionItem={...item('a-first','B'),ads:[],candidates:[work],
+      suggestedAction:{key:'a-first',action:'existing',workId:91,acceptSourceIds:[71]}};
+    vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:[candidate],total:1,page:1,pageSize:100});
+    vi.mocked(api.fetchAdmissionCollection).mockResolvedValue({...collection(),batches:[batch()]});
+    const {wrapper}=await render('?collection=collection-one');
+    const row=await editItem(wrapper,'a-first');
+    expect(row.get('.work-selection').text()).toContain(work.title);
+    expect(row.text()).toContain('上次来源');
+    await row.get('select').setValue(kind);
+    await wrapper.get('[data-test=collection-confirm]').trigger('click');
+    expect.soft(wrapper.get('.confirmation-list').text()).not.toContain(work.title);
+    await button(wrapper,'返回核对').trigger('click');
+    await row.get('select').setValue('existing');
+    expect.soft(row.find('.work-selection').exists()).toBe(false);
+    expect.soft(row.text()).not.toContain('上次来源');
+    await wrapper.get('[data-test=collection-confirm]').trigger('click');
+    await wrapper.get('[role=dialog] input').setValue(true);
+    expect(wrapper.get<HTMLButtonElement>('[data-test=collection-execute]').element.disabled).toBe(true);
+    wrapper.unmount();
+    saveAdmissionDraft('collection-one',[{batchId:'a',creatorId:17,item:candidate,
+      action:{key:candidate.key,action:kind,displayTitle:candidate.displayTitle,selectionOrigin:'manual',acceptSourceIds:[],approvedAds:[]}}]);
+    const {wrapper:reopened}=await render('?collection=collection-one');
+    const restored=await editItem(reopened,'a-first');
+    expect(restored.get<HTMLSelectElement>('select').element.value).toBe(kind);
+    await reopened.get('[data-test=collection-confirm]').trigger('click');
+    expect.soft(reopened.get('.confirmation-list').text()).not.toContain(work.title);
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+  });
   it('shows the actual pending Work id rather than an older cached draft Work on retry',async()=>{
     const work={workId:91,title:'旧展示作品',catalogNo:1,images:2,videos:0,thumbnailUrl:null,primaryLocalWorkId:19,localState:'available',originalDirectories:['原目录'],sources:[]};
     vi.mocked(api.fetchAdmissionItems).mockResolvedValue({items:[{...item('a-first','B'),candidates:[work]}],total:1,page:1,pageSize:100});
@@ -1485,12 +1516,20 @@ describe('independent multi-creator admission workspace',()=>{
     // Mark dup-p1 new so it moves out of 'pending' (where dup-p2 stays on Page 1),
     // and in the 'all' tab dup-p1 sits at index 22 -> Page 2!
     await wrapper.get('[data-test=admission-item-dup-p1] select').setValue('new');
-    // Jump from Page 1 of 'pending' tab to dup-p1 (Page 2 of 'all' tab)
-    await wrapper.get('[data-item-key="dup-p2"] [data-test=jump-peer]').trigger('click');
-    await flushPromises();
-    expect(wrapper.find('[data-item-key="dup-p1"]').exists()).toBe(true);
-    expect(wrapper.get('[data-item-key="dup-p1"]').classes()).toContain('focused-peer');
-    expect(wrapper.get('.pagination').text()).toContain('第 2 / 2 页');
+    const host = wrapper.element;
+    document.body.appendChild(host);
+    try {
+      // Jump from Page 1 of 'pending' tab to dup-p1 (Page 2 of 'all' tab)
+      await wrapper.get('[data-item-key="dup-p2"] [data-test=jump-peer]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-item-key="dup-p1"]').exists()).toBe(true);
+      expect(wrapper.get('[data-item-key="dup-p1"]').classes()).toContain('focused-peer');
+      expect(wrapper.get('.pagination').text()).toContain('第 2 / 2 页');
+      expect(document.activeElement).toBe(wrapper.get('[data-item-key="dup-p1"]').element);
+      expect(vi.mocked(api.executeAdmissionCollection)).not.toHaveBeenCalled();
+    } finally {
+      host.remove();
+    }
   });
 
   it('PR-B B1 + RSI #2: discovers suspected ads in-flow, adds rule, refreshes draft without rescan, preserves manual choices on unchanged items, and resets ads-only item to defer', async () => {
@@ -2271,6 +2310,41 @@ describe('independent multi-creator admission workspace',()=>{
     await sec.wrapper.get('[data-test=unpacked-ready-switch-primary-btn]').trigger('click');
     await flushPromises();
     expect(api.fetchAdmissionWorkspace).toHaveBeenLastCalledWith(1);
+  });
+
+  it('releases the next unpacked batch shortcut when history supersedes a slow waiting-area read', async () => {
+    updateSharedAdmissionPipelineState({
+      unscheduledOwnedNetMissing: 0, stagingInFlightCount: 0, stagingFailedCount: 0, recycleFailedCount: 0, unpackedReadyCount: 1
+    });
+    let finishFirst!: (value: AdmissionWorkspace) => void;
+    let finishNext!: (value: AdmissionWorkspace) => void;
+    vi.mocked(api.fetchAdmissionWorkspace)
+      .mockReturnValueOnce(new Promise(resolve => { finishFirst = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { finishNext = resolve; }));
+    const completed = collection('completed');
+    vi.mocked(api.fetchAdmissionCollections).mockResolvedValueOnce({ items: [completed], page: 1, pageSize: 20, total: 1 });
+    let finishHistory!: (value: AdmissionCollection) => void;
+    vi.mocked(api.fetchAdmissionCollection).mockReturnValueOnce(new Promise(resolve => { finishHistory = resolve; }));
+    const { wrapper } = await render('', false);
+    expect(wrapper.text()).toContain('读取等待区…');
+    await wrapper.get('[data-test=admission-history-open]').trigger('click');
+    await wrapper.get('[data-test=admission-history-dialog] li button').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test=admission-save-waiting-root]').attributes('disabled')).toBeDefined();
+    finishHistory(completed);
+    await flushPromises();
+    const next = wrapper.get('[data-test=step3-start-new-unpacked-btn]');
+    expect(next.attributes('disabled')).toBeUndefined();
+    await next.trigger('click');
+    await flushPromises();
+    expect(api.fetchAdmissionWorkspace).toHaveBeenCalledTimes(2);
+    finishFirst({ ...workspace, items: [] });
+    await flushPromises();
+    expect(wrapper.find('[data-test=workspace-loading]').exists()).toBe(true);
+    finishNext(workspace);
+    await flushPromises();
+    expect(wrapper.find('[data-folder="甲别名"]').exists()).toBe(true);
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
   });
 
   it('Phase 2: shows Step 3 upstream fulfillment receipt & unpacked shortcut, broadcasts pipeline events on completion, and refreshes KeepAlive Step 1 only when dirty', async () => {

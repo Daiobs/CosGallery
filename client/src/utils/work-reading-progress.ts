@@ -38,13 +38,15 @@ function isPositiveInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
-function readRoleMap(role: ReadingProgressRole): Record<string, WorkReadingProgressEntry> {
-  if (typeof window === 'undefined') return {};
+// Only a missing key is safe to initialize. A failed read must not authorize
+// replacing all other bookmarks on the next automatic save.
+function readRoleMap(role: ReadingProgressRole): Record<string, WorkReadingProgressEntry> | null {
+  if (typeof window === 'undefined') return null;
   try {
     const raw = window.localStorage.getItem(readingProgressStorageKey(role));
-    if (!raw) return {};
+    if (raw === null) return {};
     const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const result: Record<string, WorkReadingProgressEntry> = {};
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
       if (!/^\d+$/.test(key) || !value || typeof value !== 'object') continue;
@@ -62,7 +64,7 @@ function readRoleMap(role: ReadingProgressRole): Record<string, WorkReadingProgr
     }
     return result;
   } catch {
-    return {};
+    return null;
   }
 }
 
@@ -93,7 +95,7 @@ export function getWorkReadingProgress(
 ): WorkReadingProgressEntry | null {
   if (!isPositiveInt(postId)) return null;
   const map = readRoleMap(role);
-  return map[String(postId)] ?? null;
+  return map?.[String(postId)] ?? null;
 }
 
 export function saveWorkReadingProgress(
@@ -105,6 +107,7 @@ export function saveWorkReadingProgress(
     return false;
   }
   const map = readRoleMap(role);
+  if (!map) return false;
   map[String(postId)] = {
     imageId: entry.imageId,
     position: entry.position,
@@ -119,6 +122,7 @@ export function saveWorkReadingProgress(
 export function removeWorkReadingProgress(role: ReadingProgressRole, postId: number): boolean {
   if (!isPositiveInt(postId)) return false;
   const map = readRoleMap(role);
+  if (!map) return false;
   if (!(String(postId) in map)) return true;
   delete map[String(postId)];
   return writeRoleMap(role, map);

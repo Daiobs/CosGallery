@@ -52,6 +52,33 @@ describe('work-reading-progress', () => {
     ).toBe('admin');
   });
 
+  it.each(['denied', 'invalid JSON', 'wrong shape'])('preserves unreadable progress on %s instead of replacing the role history', mode => {
+    const key = readingProgressStorageKey('admin');
+    const existing = mode === 'invalid JSON' ? '{' : mode === 'wrong shape' ? '[]'
+      : JSON.stringify({ 101: { imageId: 710, position: 10, updatedAt: 1000 } });
+    localStorage.setItem(key, existing);
+    const get = Storage.prototype.getItem;
+    const read = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, name) {
+      if (mode === 'denied' && name === key) throw new DOMException('denied', 'SecurityError');
+      return get.call(this, name);
+    });
+    try {
+      expect(getWorkReadingProgress('admin', 101)).toBeNull();
+      expect(saveWorkReadingProgress('admin', 102, { imageId: 711, position: 2 })).toBe(false);
+      expect(removeWorkReadingProgress('admin', 101)).toBe(false);
+      expect(get.call(localStorage, key)).toBe(existing);
+      expect(saveWorkReadingProgress('viewer', 102, { imageId: 711, position: 2 })).toBe(true);
+    } finally {
+      read.mockRestore();
+    }
+    if (mode === 'denied') {
+      expect(saveWorkReadingProgress('admin', 102, { imageId: 711, position: 2 })).toBe(true);
+      expect(getWorkReadingProgress('admin', 101)?.position).toBe(10);
+    }
+    clearAuthenticatedWorkReadingProgress();
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
   it('enforces bounded LRU eviction at 200 entries', () => {
     for (let i = 1; i <= WORK_READING_PROGRESS_MAX_ENTRIES + 5; i += 1) {
       saveWorkReadingProgress('admin', i, {

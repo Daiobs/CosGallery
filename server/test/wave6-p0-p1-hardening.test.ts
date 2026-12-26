@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { resolveBinary } from 'dbmate';
+import { TEST_DBMATE_FLAGS } from '../src/db/test-migration-template.js';
 import sharp from 'sharp';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -950,7 +951,7 @@ describe.sequential('Wave 6 P0 + P1 Multi-Volume Reliability & Performance Harde
     for (let i = 0; i < rollbackCount; i += 1) {
       const downStepRes = spawnSync(
         dbmateBin,
-        ['--url', dbmateUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'down'],
+        ['--url', dbmateUrl, '--migrations-dir', migrationsDir, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'down'],
         { encoding: 'utf8' }
       );
       expect(downStepRes.status).toBe(0);
@@ -972,7 +973,7 @@ describe.sequential('Wave 6 P0 + P1 Multi-Volume Reliability & Performance Harde
     }
     const upRes = spawnSync(
       dbmateBin,
-      ['--url', dbmateUrl, '--migrations-dir', migrationsDir, '--no-dump-schema', 'up'],
+      ['--url', dbmateUrl, '--migrations-dir', migrationsDir, ...TEST_DBMATE_FLAGS, '--no-dump-schema', 'up'],
       { encoding: 'utf8' }
     );
     expect(upRes.status).toBe(0);

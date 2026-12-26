@@ -181,7 +181,7 @@
           </div>
         </div>
 
-        <div v-if="!hasTextQuery" class="explore-filters__group">
+        <div v-if="!hasTextQuery && activeCount > 0" class="explore-filters__group">
           <span class="explore-filters__label">{{ t('exploreFilters.sortLabel') }}</span>
           <div class="explore-filters__pills">
             <button
@@ -285,6 +285,7 @@
 import { computed, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { RouterLink } from 'vue-router';
+import { hasActiveExploreFilters } from '../stores/explore';
 import { useWorkTagsStore } from '../stores/work-tags';
 import { creatorGalleryLabelOptions } from '../utils/creator-gallery-labels';
 import type {
@@ -392,7 +393,7 @@ function emitNext(patch: Partial<WorkDiscoveryFilters>) {
   if (!next.rating) delete next.rating;
   if (next.hasVideo === undefined) delete next.hasVideo;
   if (!next.preference) delete next.preference;
-  if (!next.sort || next.sort === 'newest') delete next.sort;
+  if (!next.sort || next.sort === 'newest' || !hasActiveExploreFilters(next)) delete next.sort;
   emit('update:modelValue', next);
 }
 
