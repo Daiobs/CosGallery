@@ -30,11 +30,17 @@ test('buildIsolatedWinCoreEnv strips polluted business/credential/dotenv vars an
   const fixtureRoot = path.join(tempRoot, 'isolated-fixture');
   fs.mkdirSync(workspace, { recursive: true });
   fs.mkdirSync(fakeRealGallery, { recursive: true });
+  fs.mkdirSync(fixtureRoot);
 
   try {
     const result = buildIsolatedWinCoreEnv({
       sourceEnv: {
         PATH: process.env.PATH ?? '',
+        SystemRoot: process.env.SystemRoot ?? '',
+        TEMP: fakeRealGallery,
+        Tmp: fakeRealGallery,
+        TmpDir: fakeRealGallery,
+        TMPDIR: fakeRealGallery,
         GALLERY_ROOT: fakeRealGallery,
         DB_DIR: path.join(tempRoot, 'real-db'),
         BACKUP_ROOT: path.join(tempRoot, 'real-backup'),
@@ -68,6 +74,18 @@ test('buildIsolatedWinCoreEnv strips polluted business/credential/dotenv vars an
     assert.ok(result.sanitized.LOCAL_ADMISSION_WAITING_ROOT.startsWith(result.canonicalFixtureRoot));
     assert.ok(result.stripped.includes('LOCAL_INGEST_ARCHIVE_PASSWORD'));
     assert.ok(result.stripped.includes('DOTENV_CONFIG_PATH'));
+    const tempKeys = Object.keys(result.sanitized).filter((key) => /^(tmp|temp|tmpdir)$/i.test(key));
+    assert.deepEqual(tempKeys.sort(), ['TEMP', 'TMP', 'TMPDIR']);
+    for (const key of tempKeys) assert.equal(result.sanitized[key], result.canonicalFixtureRoot);
+
+    // Vitest and setup-worker-env.ts both derive their own PID subdirectories from os.tmpdir().
+    const worker = spawnSync(process.execPath, ['-e', "process.stdout.write(require('node:os').tmpdir())"], {
+      env: result.sanitized,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(worker.status, 0, worker.stderr);
+    assert.equal(worker.stdout, result.canonicalFixtureRoot);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
@@ -81,6 +99,15 @@ test('buildIsolatedWinCoreEnv rejects fixture root overlapping workspace or inhe
   fs.mkdirSync(realGallery, { recursive: true });
 
   try {
+    assert.throws(
+      () => buildIsolatedWinCoreEnv({
+        sourceEnv: {},
+        fixtureRoot: tempRoot,
+        workspaceRoot: repoRoot,
+        tempAnchor: tempRoot,
+      }),
+      /Isolation gate failed.*dedicated subdirectory/i,
+    );
     assert.throws(
       () =>
         buildIsolatedWinCoreEnv({
@@ -101,6 +128,16 @@ test('buildIsolatedWinCoreEnv rejects fixture root overlapping workspace or inhe
           tempAnchor: tempRoot,
         }),
       /Isolation gate failed.*overlaps protected/i,
+    );
+    assert.throws(
+      () => buildIsolatedWinCoreEnv({
+        sourceEnv: { TEMP: tempRoot },
+        fixtureRoot: path.join(tempRoot, 'history', 'nested'),
+        workspaceRoot: workspace,
+        tempAnchor: tempRoot,
+        extraForbiddenPaths: [path.join(tempRoot, 'history')],
+      }),
+      /Isolation gate failed.*overlaps protected forbidden/i,
     );
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
@@ -132,7 +169,46 @@ test('buildIsolatedWinCoreEnv rejects Windows NTFS Junction / symlink escaping f
   }
 });
 
-test('CLI runner fails closed on missing 7z tool and propagates non-zero exit status', { skip: process.platform !== 'win32' }, () => {
+test('CLI creates the checked fixture before probing tools in the isolated environment', { skip: process.platform !== 'win32' }, () => {
+  const tempRoot = makeTempDir('cosgallery-wincore-probe-');
+  const fixture = path.join(tempRoot, 'fixture');
+  // The 7z probe runs "<tool> i". Use node + a local script, without depending on installed binaries.
+  const probe = path.join(tempRoot, 'i');
+  fs.writeFileSync(probe, `
+    const root = require('node:os').tmpdir();
+    if (root !== process.env.DATA_ROOT || !require('node:fs').statSync(root).isDirectory()) process.exit(1);
+    console.log('isolated-probe-ok');
+  `);
+  try {
+    const result = spawnSync(process.execPath, [runnerPath, '--dry-run-check'], {
+      cwd: tempRoot,
+      encoding: 'utf8',
+      windowsHide: true,
+      env: {
+        SystemRoot: process.env.SystemRoot ?? 'C:\\Windows',
+        TEMP: tempRoot,
+        TMP: tempRoot,
+        TMPDIR: tempRoot,
+        PATH: path.dirname(process.execPath),
+        COSGALLERY_WIN_CORE_FIXTURE_ROOT: fixture,
+        COSGALLERY_TEST_SEVEN_ZIP_PATH: process.execPath,
+        COSGALLERY_TEST_FFMPEG_PATH: path.join(tempRoot, 'missing-ffmpeg.exe'),
+        COSGALLERY_TEST_FFPROBE_PATH: path.join(tempRoot, 'missing-ffprobe.exe'),
+      },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /isolated-probe-ok/);
+    assert.ok(fs.statSync(fixture).isDirectory());
+  } finally {
+    fs.unlinkSync(probe);
+    if (fs.existsSync(fixture)) fs.rmdirSync(fixture);
+    fs.rmdirSync(tempRoot);
+  }
+});
+
+test('CLI runner fails closed on missing 7z tool and propagates non-zero exit status', { skip: process.platform !== 'win32' }, (t) => {
+  const fixture = makeTempDir('cosgallery-wincore-no-tool-');
+  t.after(() => fs.rmdirSync(fixture));
   const result = spawnSync(process.execPath, [runnerPath], {
     cwd: repoRoot,
     encoding: 'utf8',
@@ -142,6 +218,7 @@ test('CLI runner fails closed on missing 7z tool and propagates non-zero exit st
       TEMP: process.env.TEMP ?? os.tmpdir(),
       TMP: process.env.TMP ?? os.tmpdir(),
       PATH: path.dirname(process.execPath),
+      COSGALLERY_WIN_CORE_FIXTURE_ROOT: fixture,
       COSGALLERY_TEST_SEVEN_ZIP_PATH: path.join(os.tmpdir(), 'definitely-missing-7z-binary.exe'),
     },
   });
@@ -176,12 +253,12 @@ test('CLI runner fails closed when fixture root points at a Windows Junction int
   }
 });
 
-test('CLI runner propagates non-zero exit code when forwarded Vitest target fails', { skip: process.platform !== 'win32' }, () => {
-  // Pass an invalid explicit Vitest flag alongside a dummy executable shim only if 7z is absent:
-  // use node.exe itself as a fake 7z probe? No — probe runs `7z i` which exits non-zero on node.exe,
-  // proving probe-failure ALSO exits 1 cleanly!
+test('CLI runner fails closed on a non-zero 7z probe', { skip: process.platform !== 'win32' }, (t) => {
+  // No "i" script in this empty directory, so the synthetic probe must fail.
+  const fixture = makeTempDir('cosgallery-wincore-bad-tool-');
+  t.after(() => fs.rmdirSync(fixture));
   const result = spawnSync(process.execPath, [runnerPath], {
-    cwd: repoRoot,
+    cwd: fixture,
     encoding: 'utf8',
     windowsHide: true,
     env: {
@@ -189,6 +266,7 @@ test('CLI runner propagates non-zero exit code when forwarded Vitest target fail
       TEMP: process.env.TEMP ?? os.tmpdir(),
       TMP: process.env.TMP ?? os.tmpdir(),
       PATH: path.dirname(process.execPath),
+      COSGALLERY_WIN_CORE_FIXTURE_ROOT: fixture,
       COSGALLERY_TEST_SEVEN_ZIP_PATH: process.execPath,
     },
   });

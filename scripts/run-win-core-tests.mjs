@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -103,6 +103,9 @@ const BUSINESS_PATH_ENV_KEYS = [
 
 const STRIPPED_ENV_KEYS = new Set([
   ...BUSINESS_PATH_ENV_KEYS,
+  'TMP',
+  'TEMP',
+  'TMPDIR',
   'LOCAL_INGEST_ARCHIVE_PASSWORD',
   'LOCAL_INGEST_SEVEN_ZIP_PATH',
   'ARCHIVE_BRIDGE_TOKEN',
@@ -459,6 +462,9 @@ export function buildIsolatedWinCoreEnv({
   }
 
   const canonicalFixtureRoot = resolveNearestRealPath(rawFixtureRoot);
+  if (normalizeForCompare(canonicalTempAnchor, platform) === normalizeForCompare(canonicalFixtureRoot, platform)) {
+    throw new Error('Isolation gate failed: fixture root must be a dedicated subdirectory of the temp anchor.');
+  }
   if (!isSameOrWithin(canonicalTempAnchor, canonicalFixtureRoot, platform)) {
     throw new Error(
       `Isolation gate failed: fixture root (${canonicalFixtureRoot}) escapes temp anchor (${canonicalTempAnchor})`,
@@ -490,6 +496,10 @@ export function buildIsolatedWinCoreEnv({
   // Build isolated environment overrides via the repository's canonical isolatedTestEnvironment().
   const isolatedOverrides = {
     ...isolatedTestEnvironment(canonicalFixtureRoot, { nodeEnv: 'test' }),
+    // Vitest and its forks derive fresh PID-specific roots from os.tmpdir(), not DATA_ROOT.
+    TMP: canonicalFixtureRoot,
+    TEMP: canonicalFixtureRoot,
+    TMPDIR: canonicalFixtureRoot,
     DOTENV_CONFIG_PATH: path.join(canonicalFixtureRoot, 'test.env'),
     LOCAL_INGEST_INBOX_ROOT: path.join(canonicalFixtureRoot, 'inbox'),
     LOCAL_INGEST_PROCESSING_ROOT: path.join(canonicalFixtureRoot, 'processing'),
@@ -550,12 +560,13 @@ export function buildIsolatedWinCoreEnv({
   };
 }
 
-function probeVersion(tool, resolvedPath) {
+function probeVersion(tool, resolvedPath, env) {
   if (!resolvedPath) {
     return { ok: false, version: '-', detail: 'not found' };
   }
   const args = tool === '7z' ? ['i'] : ['-version'];
   const result = spawnSync(resolvedPath, args, {
+    env,
     encoding: 'utf8',
     windowsHide: true,
     timeout: 10_000,
@@ -611,6 +622,8 @@ export function runWinCoreCli(argv = process.argv.slice(2), env = process.env) {
       fixtureRoot,
       workspaceRoot: repoRoot,
     });
+    // mkdtemp callers require an existing directory. Do not create it until the isolation gate passes.
+    mkdirSync(isolated.canonicalFixtureRoot, { recursive: true });
   } catch (error) {
     console.error(`[win-core] ERROR: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
@@ -630,7 +643,7 @@ export function runWinCoreCli(argv = process.argv.slice(2), env = process.env) {
   const ffprobe = discoverBinary('ffprobe', childEnv);
 
   const probes = [sevenZip, ffmpeg, ffprobe].map((entry) => {
-    const probe = probeVersion(entry.tool, entry.path);
+    const probe = probeVersion(entry.tool, entry.path, childEnv);
     let status;
     if (!entry.path) {
       status = entry.tool === '7z' ? 'MISSING (required)' : 'missing (optional)';
