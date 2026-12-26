@@ -622,7 +622,16 @@ function hydrateInferredManualCandidates(result: UpstreamUnpackScanResult | null
 
 watch(
   [() => props.scanResult, () => props.manualCacheResetToken],
-  ([next, token], [, previousToken]) => {
+  ([next, token], [previous, previousToken]) => {
+    if (previous && previous !== next) {
+      const current = new Map(next?.manualItems.map(item => [item.archivePath, item]));
+      for (const old of previous.manualItems) {
+        const item = current.get(old.archivePath);
+        if (item && !item.alreadyProcessed && item.size === old.size && item.mtimeMs === old.mtimeMs) continue;
+        delete manualBindings[old.archivePath];
+        if (item && !item.alreadyProcessed) manualBinding(item).entryId = null;
+      }
+    }
     if (token !== previousToken) resetManualReconciliationCache();
     hydrateInferredManualCandidates(next);
   },

@@ -860,6 +860,37 @@ describe('UpstreamStagingView', () => {
     expect(apiMocks.executeUpstreamUnpackItem.mock.calls[0]![0]).not.toHaveProperty('entryId');
   });
 
+  it.each(['quiet', 'refresh', 'manual'])('holds the old manual binding until a successful rescan after a failed %s read', async mode => {
+    const { get, select, scan, submit } = await manualDrop();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+    if (mode === 'refresh') apiMocks.fetchUpstreamStagingBatches.mockRejectedValueOnce(new Error('offline'));
+    else apiMocks.scanUpstreamUnpackInbox.mockRejectedValueOnce(new Error('offline'));
+    if (mode === 'manual') await scan();
+    else await get('staging-refresh-btn').trigger('click');
+    await flushPromises();
+    expect(submit().attributes('disabled')).toBeDefined();
+    expect(get('staging-refresh-warning').text()).toContain('重新扫描');
+    await submit().trigger('click');
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+    await scan();
+    expect(submit().attributes('disabled')).toBeUndefined();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+  });
+
+  it.each(['size', 'mtimeMs'])('requires a new choice after a same-path manual package changes %s', async field => {
+    const { get, select, submit, scan } = await manualDrop();
+    const first = await apiMocks.scanUpstreamUnpackInbox.mock.results[0]!.value;
+    const original = first.manualItems[0];
+    await select().setValue('9291');
+    apiMocks.scanUpstreamUnpackInbox.mockResolvedValueOnce({
+      ...first, manualItems: [{ ...original, [field]: original[field] + 1 }]
+    });
+    await scan();
+    expect(get('manual-entry-review').text()).toContain('重新选择');
+    expect(submit().attributes('disabled')).toBeDefined();
+    expect(apiMocks.executeUpstreamUnpackItem).not.toHaveBeenCalled();
+  });
+
   it.each(['ambiguous', 'same-order', 'occupied', 'collision'])('manual binding asks again when the automatic match becomes %s', async reason => {
     const { get, select, scan, submit } = await manualDrop();
     expect((select().element as HTMLSelectElement).value).toBe('9291');

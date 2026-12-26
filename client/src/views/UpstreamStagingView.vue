@@ -219,7 +219,7 @@
         :loading-creator-options="loadingCreatorOptions"
         :manual-cache-reset-token="manualCacheResetToken"
         :registered-sources="registeredSources"
-        :refreshing="loading"
+        :refreshing="manualReadBlocked"
         :working="working"
         :scanning="scanning"
         @scan-inbox="handleScanInbox"
@@ -335,6 +335,8 @@ const loading = ref(false);
 const initialLoaded = ref(false);
 const refreshWarning = ref('');
 const scanWarning = ref('');
+const manualReadBlocked = computed(() => loading.value || Boolean(scanWarning.value));
+const staleScanMessage = '原始包区扫描未更新，请重新扫描后核对。';
 const receiptWarning = ref('');
 let refreshSeq = 0;
 let checkingReceipts = false;
@@ -716,10 +718,12 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     // Compare both responses together. Another tab may have changed the inbox.
     if (scan && current() && scan.seq === scanRequestSeq) {
       if (scan.scanned) acceptInboxScan(scan.scanned, skipManualCandidateReset);
-      else scanWarning.value = '原始包区扫描未更新，请重新扫描后核对。';
+        else scanWarning.value = staleScanMessage;
     }
   } catch (err) {
     if (current()) {
+      // Leave accepted receipts visible but do not submit an old binding.
+      if (shouldRefreshScan && scanRequestSeq === scanAtStart + 1) scanWarning.value = staleScanMessage;
       if (preserveMessages) refreshWarning.value = '操作后的状态未更新，请刷新状态后再继续。';
       else error.value = formatError(err);
     }
@@ -1052,6 +1056,7 @@ async function handleScanInbox() {
   } catch (err) {
     if (!unmounted && seq === scanRequestSeq) {
       error.value = formatError(err);
+      if (scanResult.value) scanWarning.value = staleScanMessage;
     }
   } finally {
     if (!unmounted) {
@@ -1227,7 +1232,7 @@ async function handleUnpackManual(payload: {
   entryId?: number;
 }) {
   const { item, source, creatorId, entryId } = payload;
-  if (!creatorId || working.value || loading.value || item.isUnpacking || item.isProcessed) return;
+  if (!creatorId || working.value || manualReadBlocked.value || item.isUnpacking || item.isProcessed) return;
   working.value = true;
   activeUnpackingArchivePath.value = item.archivePath;
   error.value = '';
