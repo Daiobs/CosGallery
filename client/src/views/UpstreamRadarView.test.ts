@@ -1996,6 +1996,76 @@ describe('UpstreamRadarView', () => {
     }
   });
 
+  it.each(['missing', 'no-longer-open', 'missing with stale cart'])('keeps a 201 receipt but will not force a second write to a %s batch', async state => {
+    const submit = apiMocks.createOrAppendUpstreamStagingBatch;
+    const receipt = await submit.getMockImplementation()!();
+    submit.mockResolvedValueOnce({ ...receipt, ...peerSkipResult });
+    if (state === 'missing with stale cart') mockOverLimitFeed();
+    const { wrapper } = await mountRadar();
+    try {
+      if (state === 'missing with stale cart') {
+        await wrapper.get('[data-test="feed-entry-check-1000"]').setValue(true);
+        await wrapper.get('[data-test="radar-view-mode-creators"]').trigger('click');
+        await flushPromises();
+        apiMocks.fetchUpstreamPendingFeed.mockRejectedValueOnce(new Error('feed offline'));
+      }
+      apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({
+        batches: state.startsWith('missing') ? [] : [{ ...receipt.batch, status: 'downloaded' }]
+      });
+      await wrapper.get('[data-test="enqueue-creator-staging-btn"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.get('[data-test="radar-notice"]').text()).toContain(receipt.batch.id);
+      expect((wrapper.get('[data-test="target-staging-batch-select"]').element as HTMLSelectElement).value).toBe('');
+      const force = wrapper.get('[data-test="force-peer-duplicate-btn"]');
+      await force.trigger('click');
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(force.attributes('disabled')).toBeDefined();
+      expect(wrapper.text()).toContain('原批次已不在可追加列表');
+      if (state === 'missing with stale cart') expect(wrapper.get('[data-test="cart-review-warning"]').text()).toContain('重新读取');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it.each(['foreign entry', 'foreign subscription', 'other creator', 'placeholder', 'absent peers', 'incomplete receipt'])('keeps the successful batch but refuses to force a 201 with %s', async issue => {
+    const submit = apiMocks.createOrAppendUpstreamStagingBatch;
+    const receipt = await submit.getMockImplementation()!();
+    if (issue === 'placeholder') {
+      const rec = await apiMocks.fetchCreatorReconciliation.getMockImplementation()!();
+      const extra = { ...rec.buckets.netMissing[0], entryId: 2000, sourceOrder: 3, isUpstreamPlaceholder: true };
+      apiMocks.fetchCreatorReconciliation.mockResolvedValue({
+        ...rec, buckets: { ...rec.buckets, netMissing: [...rec.buckets.netMissing, extra] }
+      });
+    }
+    const entry = issue.startsWith('foreign') || issue === 'placeholder' ? { ...skipped, entryId: 2000 }
+      : issue === 'other creator' ? { ...skipped, creatorId: 999 }
+      : issue === 'absent peers' ? { ...skipped, peerMatches: undefined }
+      : skipped;
+    submit.mockResolvedValueOnce({
+      ...receipt, skippedPeerInFlightCount: issue === 'incomplete receipt' ? 2 : 1, skippedPeerInFlightEntries: [entry]
+    });
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [receipt.batch] });
+    const { wrapper } = await mountRadar();
+    try {
+      if (issue === 'foreign entry') {
+        await wrapper.get('[data-test="staging-check-2"]').setValue(true);
+        await wrapper.get('[data-test="enqueue-selected-staging-btn"]').trigger('click');
+      } else {
+        await wrapper.get('[data-test="enqueue-creator-staging-btn"]').trigger('click');
+      }
+      await flushPromises();
+      const force = wrapper.find('[data-test="force-peer-duplicate-btn"]');
+      if (force.exists()) await force.trigger('click');
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(force.exists()).toBe(false);
+      const notice = wrapper.get('[data-test="radar-notice"]').text();
+      expect(notice).toContain(receipt.batch.id);
+      expect(notice).toContain('无法核对跨站跳过明细');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it.each(['new', 'existing', 'partial'])('retires the old peer override when the user changes the batch after the %s target response', async scenario => {
     const submit = apiMocks.createOrAppendUpstreamStagingBatch;
     const receipt = await submit.getMockImplementation()!();
@@ -2838,6 +2908,8 @@ describe('UpstreamRadarView', () => {
     const submit = apiMocks.createOrAppendUpstreamStagingBatch;
     const receipt = await submit.getMockImplementation()!();
     submit.mockResolvedValueOnce({ ...receipt, ...peerSkipResult });
+    // Isolate a stale cart entry from the distinct case where the batch itself is no longer available.
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [receipt.batch] });
     const { wrapper } = await mountRadar();
     try {
       const get = (id: string) => wrapper.get(`[data-test="${id}"]`);

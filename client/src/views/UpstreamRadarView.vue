@@ -329,7 +329,10 @@
           </button>
         </div>
       </div>
-      <p v-if="lastPeerSkipEntries.length && !pendingPeerDuplicateRetry" class="m-0 text-xs text-muted" role="status">
+      <p v-if="retryBatchUnavailable" class="m-0 text-xs text-muted" role="status">
+        原批次已不在可追加列表，请先核对批次状态。
+      </p>
+      <p v-else-if="lastPeerSkipEntries.length && !pendingPeerDuplicateRetry" class="m-0 text-xs text-muted" role="status">
         操作目标已更改，请重新提交以核对跨站占用。
       </p>
     </div>
@@ -835,9 +838,13 @@ const busy = computed(
   () => loading.value || enqueuing.value || syncing.value || scanningIndex.value || confirming.value || backlogLoading.value || backlogWorking.value
 );
 const viewActionsBlocked = computed(() => busy.value || sourceMismatch.value);
+const retryBatchUnavailable = computed(() => {
+  const batchId = pendingPeerDuplicateRetry.value?.batchId;
+  return !!batchId && batchId !== targetStagingBatchId.value;
+});
 const peerRetryBlocked = computed(() => {
   const retry = pendingPeerDuplicateRetry.value;
-  return viewActionsBlocked.value || (retry?.kind === 'entries' && retry.entryIds.some(id => cartSelection.value.get(id)?.needsReview));
+  return viewActionsBlocked.value || retryBatchUnavailable.value || (retry?.kind === 'entries' && retry.entryIds.some(id => cartSelection.value.get(id)?.needsReview));
 });
 const detailActionsBlocked = computed(() => busy.value || detailStale.value);
 
@@ -1799,18 +1806,13 @@ function formatPeerSkipEntriesSummary(entries: readonly SkippedPeerInFlightEntry
     .join('；') + (entries.length > 5 ? ` 等共 ${entries.length} 条` : '');
 }
 
+type PeerReceipt = { skippedPeerInFlightCount?: number; skippedPeerInFlightEntries?: SkippedPeerInFlightEntry[] };
+type PeerTarget = Pick<RadarCartItem, 'creatorId' | 'source' | 'subscriptionId'>;
+
 function readPeerConflict(cause: unknown) {
   if (!(cause instanceof RequestError) || cause.status !== 409) return null;
-  const payload = cause.payload as {
-    code?: string;
-    skippedPeerInFlightCount?: number;
-    skippedPeerInFlightEntries?: SkippedPeerInFlightEntry[];
-  } | null;
-  if (payload?.code !== 'PEER_SOURCE_ALREADY_IN_FLIGHT') return null;
-  return {
-    count: payload.skippedPeerInFlightCount,
-    entries: Array.isArray(payload.skippedPeerInFlightEntries) ? payload.skippedPeerInFlightEntries : []
-  };
+  const payload = cause.payload as (PeerReceipt & { code?: string }) | null;
+  return payload?.code === 'PEER_SOURCE_ALREADY_IN_FLIGHT' ? payload : null;
 }
 
 const isPositiveId = (value: number) => Number.isSafeInteger(value) && value > 0;
@@ -1818,7 +1820,7 @@ const isSourceId = (value: string) => typeof value === 'string' && /^[a-z0-9][a-
 
 function matchesPeerTarget(
   item: SkippedPeerInFlightEntry,
-  target: Pick<RadarCartItem, 'creatorId' | 'source' | 'subscriptionId'> | undefined
+  target: PeerTarget | undefined
 ) {
   return target !== undefined && isPositiveId(item?.entryId) &&
     isPositiveId(item.creatorId) && item.creatorId === target.creatorId &&
@@ -1829,6 +1831,15 @@ function matchesPeerTarget(
       isPositiveId(peer.entryId) && peer.entryId !== item.entryId &&
       isPositiveId(peer.subscriptionId) && peer.subscriptionId !== target.subscriptionId
     );
+}
+
+// A partial success confirms a write, but only complete, in-scope details can authorize an override.
+function verifiedPeerSkips(receipt: PeerReceipt, target: (id: number) => PeerTarget | undefined) {
+  const entries = receipt.skippedPeerInFlightEntries ?? [];
+  if (!Array.isArray(entries) || (receipt.skippedPeerInFlightCount ?? 0) !== entries.length ||
+      !entries.every(item => matchesPeerTarget(item, target(item?.entryId))) ||
+      new Set(entries.map(item => item.entryId)).size !== entries.length) return null;
+  return entries;
 }
 
 function beginEnqueue() {
@@ -1851,6 +1862,8 @@ async function enqueueSelectedToStaging(
   if (enqueuing.value || entryIds.length === 0 || sourceMismatch.value || (explicitSource === undefined && detailStale.value)) return;
   // Critical mixed-source cart fix: explicitSource === null means multi-source cart -> OMIT `source`!
   const resolvedSource = explicitSource === null ? undefined : (explicitSource ?? reconciliation.value?.source);
+  const requested = new Set(entryIds);
+  const targetFor = (id: number) => requested.has(id) ? cartSelection.value.get(id) : undefined;
   const effectiveBatchId = options.batchId !== undefined ? options.batchId : targetStagingBatchId.value;
   const recordPeerSkip = beginEnqueue();
   try {
@@ -1862,13 +1875,14 @@ async function enqueueSelectedToStaging(
     });
     // Keep entries skipped due to same-filename collision OR cross-site peer-in-flight selected in cart.
     const skippedAmbiguous = res.skippedAmbiguousTargets ?? [];
-    const skippedPeers = res.skippedPeerInFlightEntries ?? [];
+    const verified = verifiedPeerSkips(res, targetFor);
+    const skippedPeers = verified ?? [];
     lastAmbiguousSkipTargets.value = skippedAmbiguous;
     const retainedIds = new Set<number>([
       ...skippedAmbiguous.map((item) => item.entryId),
       ...skippedPeers.map((item) => item.entryId)
     ]);
-    removeEntryIdsFromCart(entryIds.filter((id) => !retainedIds.has(id)));
+    if (verified) removeEntryIdsFromCart(entryIds.filter((id) => !retainedIds.has(id)));
     selectConfirmedBatch(res.batch);
     const postLoadPeerRetry =
       !options.allowPeerDuplicate && skippedPeers.length > 0
@@ -1895,6 +1909,7 @@ async function enqueueSelectedToStaging(
         : '') +
       formatAmbiguousSkipNote(res.skippedAmbiguousTargetCount, res.skippedAmbiguousTargets) +
       '）。';
+    if (!verified) notice.value += ' 无法核对跨站跳过明细，请先查看批次。';
     if (res.createdCount > 0) lastEnqueuedBatchId.value = res.batch.id;
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
     if (postLoadPeerRetry) recordPeerSkip(skippedPeers, postLoadPeerRetry);
@@ -1905,10 +1920,8 @@ async function enqueueSelectedToStaging(
     if (conflict) {
       // Other requested entries may have been occupied or ineligible. Only retry
       // the skipped side of each reported pair, never its peer or the full cart.
-      const requested = new Set(entryIds);
-      const skipped = conflict.entries.filter(item =>
-        requested.has(item?.entryId) && matchesPeerTarget(item, cartSelection.value.get(item.entryId))
-      );
+      const entries = conflict.skippedPeerInFlightEntries;
+      const skipped = Array.isArray(entries) ? entries.filter(item => matchesPeerTarget(item, targetFor(item?.entryId))) : [];
       if (!skipped.length) {
         error.value += ' 无法核对跨站跳过明细，请重新读取后再提交。';
         return;
@@ -1961,10 +1974,16 @@ async function enqueueWholeCreatorToStaging(
   if (!resolvedTarget) return;
   const { creatorId: targetCreatorId, source: targetSource, creatorName: targetCreatorName, subscriptionId: targetSubscriptionId } =
     resolvedTarget;
-  // The subscription endpoint skips placeholders even when the user explicitly checked one.
-  const placeholderIds = reconciliation.value?.subscriptionId === targetSubscriptionId
-    ? reconciliation.value.buckets.netMissing.filter(isUpstreamMissingPlaceholder).map(entry => entry.entryId)
-    : [];
+  // A 201 retry switches from a subscription to explicit IDs. Only offer it for
+  // items in the original detail. Manually checked placeholders stay in the cart.
+  const placeholderIds: number[] = [];
+  const automaticIds = new Set<number>();
+  if (reconciliation.value?.subscriptionId === targetSubscriptionId) {
+    for (const entry of reconciliation.value.buckets.netMissing) {
+      if (isUpstreamMissingPlaceholder(entry)) placeholderIds.push(entry.entryId);
+      else if (!entry.stagingStatus && !isEntryUnpackOccupied(entry) && !isEntryUnnumbered(entry)) automaticIds.add(entry.entryId);
+    }
+  }
   const effectiveBatchId = options.batchId !== undefined ? options.batchId : targetStagingBatchId.value;
   const recordPeerSkip = beginEnqueue();
   try {
@@ -1976,7 +1995,8 @@ async function enqueueWholeCreatorToStaging(
     });
     // Clear ONLY this subscription's successfully enqueued entries from cart while retaining ambiguous & peer-skipped items
     const skippedAmbiguous = res.skippedAmbiguousTargets ?? [];
-    const skippedPeers = res.skippedPeerInFlightEntries ?? [];
+    const verified = verifiedPeerSkips(res, id => automaticIds.has(id) ? resolvedTarget : undefined);
+    const skippedPeers = verified ?? [];
     const retainedIds = new Set<number>([
       ...placeholderIds,
       ...skippedAmbiguous.map((item) => item.entryId),
@@ -1992,7 +2012,7 @@ async function enqueueWholeCreatorToStaging(
         return belongsToSub && !retainedIds.has(item.entryId);
       })
       .map((item) => item.entryId);
-    removeEntryIdsFromCart(creatorEntryIds);
+    if (verified) removeEntryIdsFromCart(creatorEntryIds);
     selectConfirmedBatch(res.batch);
     const postLoadPeerRetry =
       !options.allowPeerDuplicate && skippedPeers.length > 0
@@ -2015,6 +2035,7 @@ async function enqueueWholeCreatorToStaging(
         : '') +
       formatAmbiguousSkipNote(res.skippedAmbiguousTargetCount, res.skippedAmbiguousTargets) +
       '）。';
+    if (!verified) notice.value += ' 无法核对跨站跳过明细，请先查看批次。';
     if (res.createdCount > 0) lastEnqueuedBatchId.value = res.batch.id;
     await Promise.all([loadAll(), loadStagingBatchesQuiet()]);
     if (postLoadPeerRetry) recordPeerSkip(skippedPeers, postLoadPeerRetry);
@@ -2024,9 +2045,8 @@ async function enqueueWholeCreatorToStaging(
     const conflict = !options.allowPeerDuplicate && readPeerConflict(cause);
     if (conflict) {
       // A subscription retry cannot be narrowed to the trustworthy subset of a partial receipt.
-      const { entries, count } = conflict;
-      if (!entries.length || count !== entries.length || !entries.every(item => matchesPeerTarget(item, resolvedTarget)) ||
-          new Set(entries.map(item => item.entryId)).size !== entries.length) {
+      const entries = verifiedPeerSkips(conflict, () => resolvedTarget);
+      if (!entries?.length) {
         error.value += ' 无法核对跨站跳过明细，请重新读取后再提交。';
         return;
       }
