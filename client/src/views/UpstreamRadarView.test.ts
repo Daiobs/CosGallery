@@ -1969,6 +1969,7 @@ describe('UpstreamRadarView', () => {
       expect(notice).toContain(receipt.batch.id);
       expect(notice).toContain('1 条待补新图加入批次');
       expect(notice).toMatch(/跳过.*上游暂缺占位.*2 条/);
+      expect(notice).toContain('跳过不符合条件的条目（如上游暂缺占位、已忽略或已核销）共 2 条');
     } finally {
       wrapper.unmount();
     }

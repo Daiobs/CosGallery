@@ -1791,7 +1791,8 @@ function formatAmbiguousSkipNote(
 
 function formatIneligibleSkipNote(count: number | undefined, automatic = false): string {
   if (!count || count <= 0) return '';
-  return `，跳过${automatic ? '上游暂缺占位、' : ''}已忽略或已核销的条目共 ${count} 条`;
+  const examples = automatic ? '上游暂缺占位、已忽略或已核销' : '已忽略或已核销';
+  return `，跳过不符合条件的条目（如${examples}）共 ${count} 条`;
 }
 
 function formatPeerSkipEntriesSummary(entries: readonly SkippedPeerInFlightEntry[]): string {
