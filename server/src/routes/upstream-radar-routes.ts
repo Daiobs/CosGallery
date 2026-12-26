@@ -365,6 +365,11 @@ export function createUpstreamRadarRouter(
 
   // Safe multi-source archive unpack console & write-only password vault routes
   const unpackJobStatusFilter = z.enum(['queued', 'unpacking', 'unpacked', 'ingested', 'failed', 'cancelled']);
+  const unpackJobsLimit = z.coerce.number().int().min(1).max(200);
+  const cleanupQuery = z.discriminatedUnion('cleanupFailures', [
+    z.object({ cleanupFailures: z.literal('include'), limit: z.string().pipe(unpackJobsLimit).optional() }).strict(),
+    z.object({ cleanupFailures: z.literal('only'), beforeId: z.string().regex(/^[1-9]\d*$/).pipe(positiveId.safe()).optional() }).strict()
+  ]);
 
   router.get('/unpack/settings', settingsRead, (_req, res) => {
     res.json(currentUnpacker().getSettings());
@@ -518,6 +523,18 @@ export function createUpstreamRadarRouter(
   );
 
   router.get('/unpack/jobs', settingsRead, (req, res) => {
+    if (req.query.cleanupFailures !== undefined || req.query.beforeId !== undefined) {
+      const query = cleanupQuery.parse(req.query);
+      const unpacker = currentUnpacker();
+      if (query.cleanupFailures === 'only') {
+        res.json(unpacker.listFailedCleanups(query.beforeId));
+        return;
+      }
+      const limit = query.limit ?? 50;
+      const jobs = unpacker.listJobs({ limit });
+      res.json({ jobs, cleanupFailures: unpacker.listFailedCleanups(undefined, jobs.length < limit ? jobs : undefined) });
+      return;
+    }
     const status =
       typeof req.query.status === 'string' && req.query.status.trim()
         ? (unpackJobStatusFilter.parse(req.query.status.trim()) as UpstreamUnpackJobStatus)
@@ -528,7 +545,7 @@ export function createUpstreamRadarRouter(
         : undefined;
     const limit =
       typeof req.query.limit === 'string' && req.query.limit.trim()
-        ? z.coerce.number().int().min(1).max(200).parse(req.query.limit)
+        ? unpackJobsLimit.parse(req.query.limit)
         : 50;
     res.json({ jobs: currentUnpacker().listJobs({ status, creatorId, limit }) });
   });

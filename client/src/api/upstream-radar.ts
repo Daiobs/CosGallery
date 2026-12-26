@@ -1187,17 +1187,37 @@ export async function executeUpstreamUnpackBatch(
   });
 }
 
+export interface CleanupFailurePage {
+  jobs: UpstreamUnpackJobView[];
+  total: number;
+  hasMore: boolean;
+}
+
 export async function fetchUpstreamUnpackJobs(options?: {
   status?: string;
   creatorId?: number;
   limit?: number;
-}): Promise<{ jobs: UpstreamUnpackJobView[] }> {
+  includeCleanupFailures?: boolean;
+}): Promise<{ jobs: UpstreamUnpackJobView[]; cleanupFailures?: CleanupFailurePage }> {
   const params = new URLSearchParams();
   if (options?.status) params.set('status', options.status);
   if (options?.creatorId) params.set('creatorId', String(options.creatorId));
   if (options?.limit) params.set('limit', String(options.limit));
+  if (options?.includeCleanupFailures) params.set('cleanupFailures', 'include');
   const qs = params.toString() ? `?${params.toString()}` : '';
-  return requestJson<{ jobs: UpstreamUnpackJobView[] }>(`/api/admin/upstream-radar/unpack/jobs${qs}`);
+  return requestJson(`/api/admin/upstream-radar/unpack/jobs${qs}`);
+}
+
+export async function fetchUpstreamCleanupFailures(beforeId?: number): Promise<CleanupFailurePage> {
+  const params = new URLSearchParams({ cleanupFailures: 'only' });
+  if (beforeId !== undefined) params.set('beforeId', String(beforeId));
+  const page = await requestJson<CleanupFailurePage>(`/api/admin/upstream-radar/unpack/jobs?${params}`);
+  // A previous server can ignore the filter and return recent history instead.
+  if (!Number.isSafeInteger(page.total) || typeof page.hasMore !== 'boolean' ||
+      !page.jobs.every(job => job.status === 'ingested' && job.cleanupStatus === 'failed')) {
+    throw new Error('回收失败列表未更新，请刷新状态。');
+  }
+  return page;
 }
 
 export async function retryUpstreamUnpackCleanup(jobId: number): Promise<{ job: UpstreamUnpackJobView }> {

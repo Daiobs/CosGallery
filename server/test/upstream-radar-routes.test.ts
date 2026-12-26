@@ -27,6 +27,63 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
     }
   });
 
+  it('pages failed cleanups before the history limit, keeps the read gate and never updates jobs', async () => {
+    const db = new DatabaseSync(':memory:');
+    const app = express();
+    db.exec(schemaSql);
+    db.exec(`
+      INSERT INTO archive_catalog_creators(id, canonical_name, normalized_name, seed_source, seed_source_creator_id)
+      VALUES (1, 'Demo', 'demo', 'fixture', 'd1');
+      WITH RECURSIVE ids(id) AS (VALUES(1) UNION ALL SELECT id + 1 FROM ids WHERE id < 201)
+      INSERT INTO upstream_unpack_jobs(id, creator_id, source, source_archive_path, source_archive_name,
+        source_archive_size, source_archive_mtime, source_archive_sha256, status, cleanup_status)
+      SELECT id, 1, 'ecytt', 'demo/' || id, 'demo-' || id, 1, 42, '', 'ingested',
+        CASE WHEN id = 1 THEN 'failed' ELSE 'recycled' END FROM ids;
+    `);
+    app.use('/radar', createUpstreamRadarRouter(undefined, { db }));
+    const { server, baseUrl } = await startServer(app);
+    servers.push(server);
+    const get = (params: string) => fetch(`${baseUrl}/radar/unpack/jobs?${params}`);
+    const auth = vi.spyOn(authService, 'isAuthenticatedRequest').mockReturnValue(true);
+    const permission = vi.spyOn(authService, 'hasCapability').mockImplementation((_req, key) => key === 'canAccessSettings');
+    try {
+      const original = await (await get('limit=200')).json() as { jobs: {id: number}[] };
+      expect(Object.keys(original)).toEqual(['jobs']);
+      expect(original.jobs).toHaveLength(200);
+      expect(original.jobs.at(-1)?.id).toBe(2);
+      const combined = await (await get('limit=200&cleanupFailures=include')).json();
+      expect(combined).toEqual({
+        ...original, cleanupFailures: { total: 1, hasMore: false, jobs: [expect.objectContaining({ id: 1 })] }
+      });
+      db.exec("UPDATE upstream_unpack_jobs SET cleanup_status='failed'; UPDATE upstream_unpack_jobs SET status='failed' WHERE id=201");
+      const first = await (await get('cleanupFailures=only')).json() as { jobs: {id: number}[] };
+      expect(first).toMatchObject({ total: 200, hasMore: true });
+      expect(first.jobs[0]?.id).toBe(200);
+      expect(first.jobs.at(-1)?.id).toBe(181);
+
+      // Another client resolves a row ahead of the cursor. No skipped, duplicated, or non-ingested failures.
+      db.exec("UPDATE upstream_unpack_jobs SET cleanup_status='recycled' WHERE id=200; PRAGMA query_only=ON");
+      const next = await (await get('cleanupFailures=only&beforeId=181')).json() as { jobs: {id: number}[] };
+      expect(next).toMatchObject({ total: 199, hasMore: true });
+      expect(next.jobs[0]?.id).toBe(180);
+      expect(await (await get('cleanupFailures=only&beforeId=2')).json()).toEqual({
+        total: 199, hasMore: false, jobs: [expect.objectContaining({ id: 1 })]
+      });
+      for (const query of ['cleanupFailures=bad', 'cleanupFailures=include&beforeId=9', 'cleanupFailures=only&beforeId=0',
+        'cleanupFailures=only&beforeId=2&beforeId=3', 'beforeId=2', 'cleanupFailures=include&creatorId=1', 'cleanupFailures=only&status=failed']) {
+        expect((await get(query)).status, query).toBe(400);
+      }
+      permission.mockReturnValue(false);
+      expect((await get('cleanupFailures=only')).status).toBe(403);
+      auth.mockReturnValue(false);
+      expect((await get('cleanupFailures=include')).status).toBe(401);
+    } finally {
+      auth.mockRestore();
+      permission.mockRestore();
+      db.close();
+    }
+  });
+
   it('serves summary/sources, rejects SSRF domains with 400, and enforces capabilities when auth is enabled', async () => {
     const db = new DatabaseSync(':memory:');
     db.exec(schemaSql);

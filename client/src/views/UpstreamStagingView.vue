@@ -79,7 +79,7 @@
         data-test="failed-cleanup-alert-banner"
       >
         <div class="font-semibold">
-          原压缩包回收失败（{{ failedCleanupJobs.length }} 项）：已入库作品不受影响，可随时点击重试回收原包。
+          原压缩包回收失败（{{ cleanupPage?.total ?? failedCleanupJobs.length }} 项）：已入库作品不受影响，可随时点击重试回收原包。
         </div>
         <div
           v-for="job in failedCleanupJobs"
@@ -96,7 +96,7 @@
             <button
               type="button"
               class="btn-ghost px-2 py-0.5 text-xs font-semibold text-amber-800 dark:text-amber-200"
-              :disabled="working"
+              :disabled="working || loading || cleanupLoading"
               :data-test="`alert-retry-cleanup-job-${job.id}`"
               @click="handleRetryCleanup(job.id)"
             >
@@ -105,7 +105,7 @@
             <button
               type="button"
               class="btn-ghost px-2 py-0.5 text-xs text-muted hover:text-foreground"
-              :disabled="working"
+              :disabled="working || loading || cleanupLoading"
               title="若已手工移动、删除或打算保留原压缩包，可关闭此告警（不操作磁盘文件）"
               :data-test="`alert-ack-cleanup-job-${job.id}`"
               @click="handleAcknowledgeCleanup(job.id)"
@@ -113,6 +113,20 @@
               确认已手工处理
             </button>
           </div>
+        </div>
+        <div v-if="cleanupPage?.hasMore || cleanupCursors.length" class="flex flex-wrap items-center gap-2">
+          <span role="status">{{ cleanupLoading ? '读取中…' : `第 ${cleanupCursors.length + 1} 页` }}</span>
+          <button
+            v-if="cleanupCursors.length" type="button" class="btn-ghost text-xs"
+            :disabled="working || loading || cleanupLoading" data-test="cleanup-failures-reload"
+            @click="loadCleanupPage('previous')"
+          >上一页</button>
+          <button
+            v-if="cleanupPage?.hasMore" type="button" class="btn-ghost text-xs"
+            :disabled="working || loading || cleanupLoading" data-test="cleanup-failures-more"
+            @click="loadCleanupPage('next')"
+          >下一页</button>
+          <span v-if="cleanupError">翻页失败，已保留当前页。{{ cleanupError }}</span>
         </div>
       </div>
 
@@ -251,6 +265,7 @@ import {
   cancelUpstreamStagingTasks,
   dismissStaleUpstreamUnpackJob,
   executeUpstreamUnpackItem,
+  fetchUpstreamCleanupFailures,
   fetchUpstreamDeliveries,
   fetchUpstreamOverview,
   fetchUpstreamSources,
@@ -267,6 +282,7 @@ import {
   scanUpstreamUnpackInbox,
   validateUpstreamUnpackEnv,
   type CancelUpstreamStagingBatchResult,
+  type CleanupFailurePage,
   type RetryUpstreamStagingTasksResult,
   type ScannedManualArchiveItem,
   type ScannedStagingArchiveItem,
@@ -289,7 +305,8 @@ import { useAdmissionRoute } from '../utils/admission-route';
 import {
   getAdmissionPipelineDirtyVersion,
   notifyAdmissionPipelineUpdated,
-  sharedAdmissionPipelineState
+  sharedAdmissionPipelineState,
+  UPSTREAM_RADAR_UPDATED_EVENT
 } from '../utils/admission-pipeline-events';
 import {
   formatJobFailureReason,
@@ -399,9 +416,55 @@ function handleDocumentKeydown(event: KeyboardEvent) {
   }
 }
 
-const failedCleanupJobs = computed(() =>
-  jobs.value.filter((job) => job.status === 'ingested' && job.cleanupStatus === 'failed')
-);
+const cleanupPage = ref<CleanupFailurePage>();
+const cleanupCursors = ref<number[]>([]);
+const cleanupLoading = ref(false);
+const cleanupError = ref('');
+let cleanupSeq = 0;
+let historySeq = 0;
+const failedCleanupJobs = computed(() => cleanupPage.value?.jobs ??
+  jobs.value.filter(job => job.status === 'ingested' && job.cleanupStatus === 'failed'));
+
+function invalidateCleanupRead() {
+  cleanupSeq++;
+  cleanupLoading.value = false;
+  cleanupError.value = '';
+}
+
+function acceptCleanupPage(page: CleanupFailurePage | undefined, cursors: number[] = []) {
+  cleanupPage.value = page;
+  cleanupCursors.value = cursors;
+  // A second tab may have resolved a failure. Refresh badges only, never rescan the inbox on pagination.
+  if (page && !working.value && routeCurrent.value && sharedAdmissionPipelineState.hasSummary &&
+      sharedAdmissionPipelineState.recycleFailedCount !== page.total) {
+    window.dispatchEvent(new CustomEvent(UPSTREAM_RADAR_UPDATED_EVENT));
+  }
+}
+
+async function loadCleanupPage(direction: 'previous' | 'next') {
+  if (cleanupLoading.value || loading.value || working.value) return;
+  const last = failedCleanupJobs.value.at(-1);
+  if (!last) return;
+  const cursors = direction === 'next' ? [...cleanupCursors.value, last.id] : cleanupCursors.value.slice(0, -1);
+  const seq = ++cleanupSeq;
+  cleanupLoading.value = true;
+  cleanupError.value = '';
+  try {
+    const next = await fetchUpstreamCleanupFailures(cursors.at(-1));
+    if (unmounted || seq !== cleanupSeq) return;
+    if (cursors.length && next.total && !next.jobs.length) {
+      // The requested page disappeared since the previous read. Re-anchor at the newest failure.
+      const first = await fetchUpstreamCleanupFailures();
+      if (!unmounted && seq === cleanupSeq) acceptCleanupPage(first);
+    } else {
+      acceptCleanupPage(next, cursors);
+    }
+  } catch (err) {
+    if (!unmounted && seq === cleanupSeq) cleanupError.value = formatError(err);
+  } finally {
+    if (!unmounted && seq === cleanupSeq) cleanupLoading.value = false;
+  }
+}
 
 const latestJobByStagingTaskId = computed(() => {
   const map = new Map<number, UpstreamUnpackJobView>();
@@ -590,6 +653,8 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
     options && typeof options === 'object' && 'skipManualCandidateReset' in options && options.skipManualCandidateReset
   );
   const seq = ++refreshSeq;
+  const historyRequest = ++historySeq;
+  invalidateCleanupRead();
   const shouldRefreshScan = scanResult.value !== null;
   const settingsAtStart = settings.value;
   loading.value = true;
@@ -602,7 +667,7 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
       fetchUpstreamDeliveries(),
       fetchUpstreamUnpackSettings(),
       fetchUpstreamUnpackPasswords(),
-      fetchUpstreamUnpackJobs({ limit: 200 }),
+      fetchUpstreamUnpackJobs({ limit: 200, includeCleanupFailures: true }),
       typeof fetchUpstreamSources === 'function'
         ? fetchUpstreamSources().catch(() => ({ sources: [] }))
         : Promise.resolve({ sources: [] }),
@@ -620,7 +685,10 @@ async function refreshAll(options?: { preserveMessages?: boolean; skipManualCand
       settings.value = settingsRes;
     }
     passwords.value = passwordRes.items;
-    jobs.value = jobsRes.jobs;
+    if (historyRequest === historySeq) {
+      jobs.value = jobsRes.jobs;
+      acceptCleanupPage(jobsRes.cleanupFailures);
+    }
     if (sourcesRes && Array.isArray(sourcesRes.sources)) {
       registeredSources.value = sourcesRes.sources.map((s) => s.source);
     }
@@ -949,6 +1017,8 @@ async function handleInvalidateDelivery(subscriptionId: number) {
 async function handleScanInbox() {
   if (working.value) return;
   const seq = ++scanRequestSeq;
+  const historyRequest = ++historySeq;
+  invalidateCleanupRead();
   working.value = true;
   scanning.value = true;
   error.value = '';
@@ -956,12 +1026,13 @@ async function handleScanInbox() {
   try {
     const [scanned, jobsRes] = await Promise.all([
       scanUpstreamUnpackInbox(),
-      fetchUpstreamUnpackJobs({ limit: 200 }).catch(() => null)
+      fetchUpstreamUnpackJobs({ limit: 200, includeCleanupFailures: true }).catch(() => null)
     ]);
     if (unmounted || seq !== scanRequestSeq) return;
     if (!acceptInboxScan(scanned)) return;
-    if (jobsRes) {
+    if (jobsRes && historyRequest === historySeq) {
       jobs.value = jobsRes.jobs;
+      acceptCleanupPage(jobsRes.cleanupFailures);
     }
     const ambiguousCount = scanned.manualItems.filter((item) => item.ambiguousTarget).length;
     notice.value =
@@ -1366,6 +1437,7 @@ onActivated(() => {
 });
 
 onDeactivated(() => {
+  invalidateCleanupRead();
   showMoreMenu.value = false;
 });
 

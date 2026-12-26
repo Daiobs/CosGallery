@@ -29,6 +29,7 @@ const apiMocks = vi.hoisted(() => ({
   executeUpstreamUnpackItem: vi.fn(),
   executeUpstreamUnpackBatch: vi.fn(),
   fetchUpstreamUnpackJobs: vi.fn(),
+  fetchUpstreamCleanupFailures: vi.fn(),
   retryUpstreamUnpackCleanup: vi.fn(),
   dismissStaleUpstreamUnpackJob: vi.fn(),
   acknowledgeUpstreamCleanupFailure: vi.fn()
@@ -524,6 +525,84 @@ describe('UpstreamStagingView', () => {
     } finally {
       wrapper.unmount();
       resetAdmissionPipelineStateForTest();
+    }
+  });
+
+  it('pages older failed cleanups independently, retains the page on error, and drops stale responses', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [] });
+    const jobs = Array.from({ length: 200 }, (_, i) => ({
+      id: 500 - i, status: 'ingested', cleanupStatus: 'recycled', sourceArchivePath: `R:/old/${i}.7z`
+    }));
+    const failed = (id: number) => ({
+      id, status: 'ingested', cleanupStatus: 'failed', sourceArchiveName: `failed-${id}.7z`, creatorId: 1
+    });
+    const first = { jobs: Array.from({ length: 20 }, (_, i) => failed(21 - i)), total: 21, hasMore: true };
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({ jobs, cleanupFailures: first });
+    const { wrapper } = await mountStagingView();
+    const find = (name: string) => wrapper.find(`[data-test="${name}"]`);
+    try {
+      expect(find('alert-retry-cleanup-job-21').exists()).toBe(true);
+      expect(find('failed-cleanup-alert-banner').text()).toContain('21 项');
+      expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledWith({ limit: 200, includeCleanupFailures: true });
+      apiMocks.fetchUpstreamCleanupFailures.mockRejectedValueOnce(new Error('禁止访问'));
+      await find('cleanup-failures-more').trigger('click');
+      await flushPromises();
+      expect(find('failed-cleanup-alert-banner').text()).toContain('禁止访问');
+      expect(find('alert-ack-cleanup-job-21').exists()).toBe(true);
+
+      apiMocks.fetchUpstreamCleanupFailures.mockResolvedValueOnce({ jobs: [failed(1)], total: 20, hasMore: false });
+      await find('cleanup-failures-more').trigger('click');
+      await flushPromises();
+      expect(apiMocks.fetchUpstreamCleanupFailures).toHaveBeenLastCalledWith(2);
+      expect(find('alert-retry-cleanup-job-1').exists()).toBe(true);
+      expect(find('alert-retry-cleanup-job-21').exists()).toBe(false);
+      expect(find('cleanup-failures-more').exists()).toBe(false);
+      expect(find('unpack-history-details').text()).toContain('最近 200 条执行记录 · 已入库 200');
+      expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledTimes(1);
+      expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(1);
+
+      let late!: () => void;
+      apiMocks.fetchUpstreamCleanupFailures.mockImplementationOnce(() => new Promise(resolve => {
+        late = () => resolve(first);
+      }));
+      await find('cleanup-failures-reload').trigger('click');
+      apiMocks.fetchUpstreamUnpackJobs.mockResolvedValueOnce({ jobs, cleanupFailures: { jobs: [], total: 0, hasMore: false } });
+      await find('staging-refresh-btn').trigger('click');
+      await flushPromises();
+      late();
+      await flushPromises();
+      expect(find('failed-cleanup-alert-banner').exists()).toBe(false);
+      expect(apiMocks.scanUpstreamUnpackInbox).not.toHaveBeenCalled();
+      expect(apiMocks.retryUpstreamUnpackCleanup).not.toHaveBeenCalled();
+      expect(apiMocks.acknowledgeUpstreamCleanupFailure).not.toHaveBeenCalled();
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('reanchors at the latest cleanup failures when another tab resolves the last page', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [] });
+    const jobs = Array.from({ length: 21 }, (_, i) => ({
+      id: 21 - i, status: 'ingested', cleanupStatus: 'failed',
+      sourceArchiveName: `failed-${i}.7z`, sourceArchivePath: `R:/failed-${i}.7z`
+    }));
+    apiMocks.fetchUpstreamUnpackJobs.mockResolvedValue({
+      jobs, cleanupFailures: { jobs: jobs.slice(0, 20), total: 21, hasMore: true }
+    });
+    const { wrapper } = await mountStagingView();
+    try {
+      apiMocks.fetchUpstreamCleanupFailures
+        .mockResolvedValueOnce({ jobs: [], total: 1, hasMore: false })
+        .mockResolvedValueOnce({ jobs: [jobs[0]], total: 1, hasMore: false });
+      await wrapper.get('[data-test="cleanup-failures-more"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.fetchUpstreamCleanupFailures.mock.calls).toEqual([[2], []]);
+      expect(wrapper.get('[data-test="failed-cleanup-alert-banner"]').text()).toContain('1 项');
+      expect(wrapper.find('[data-test="cleanup-failures-more"]').exists()).toBe(false);
+      expect(apiMocks.scanUpstreamUnpackInbox).not.toHaveBeenCalled();
+      expect(apiMocks.fetchUpstreamUnpackJobs).toHaveBeenCalledTimes(1);
+    } finally {
+      wrapper.unmount();
     }
   });
 

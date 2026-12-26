@@ -1752,6 +1752,9 @@ function validateStoredSourceArchiveIdentity(row: UnpackJobRow): ValidatedSource
   };
 }
 
+const FAILED_CLEANUP_SQL = "j.status = 'ingested' AND j.cleanup_status = 'failed'";
+const CLEANUP_PAGE_SIZE = 20;
+
 function mapUnpackJobRow(row: UnpackJobRow): UpstreamUnpackJobView {
   const cleanupView = deriveCleanupView(row.cleanup_status, row.cleanup_error);
   const marker = parseCleanupProgressMarker(row.cleanup_error);
@@ -4012,9 +4015,36 @@ export class SafeArchiveUnpacker {
   }
 
   listJobs(options: { status?: UpstreamUnpackJobStatus; creatorId?: number; limit?: number } = {}): UpstreamUnpackJobView[] {
+    return this.queryJobs(options);
+  }
+
+  // The alert covers every failed cleanup, even when the history window contains only successes.
+  listFailedCleanups(beforeId?: number, completeHistory?: UpstreamUnpackJobView[]) {
+    const rows = completeHistory
+      ? completeHistory.filter(job => job.status === 'ingested' && job.cleanupStatus === 'failed')
+      : this.queryJobs({ failedCleanup: true, beforeId, limit: CLEANUP_PAGE_SIZE + 1 });
+    const hasMore = rows.length > CLEANUP_PAGE_SIZE;
+    const total = !completeHistory && (beforeId !== undefined || hasMore) && tableExists(this.db, 'upstream_unpack_jobs')
+      ? Number(this.db.prepare(`SELECT COUNT(*) AS n FROM upstream_unpack_jobs j WHERE ${FAILED_CLEANUP_SQL}`).get()!.n)
+      : rows.length;
+    return { jobs: rows.slice(0, CLEANUP_PAGE_SIZE), total, hasMore };
+  }
+
+  private queryJobs(options: {
+    status?: UpstreamUnpackJobStatus;
+    creatorId?: number;
+    limit?: number;
+    failedCleanup?: boolean;
+    beforeId?: number;
+  }): UpstreamUnpackJobView[] {
     if (!tableExists(this.db, 'upstream_unpack_jobs')) return [];
     const conditions: string[] = [];
     const params: Array<string | number> = [];
+    if (options.failedCleanup) conditions.push(FAILED_CLEANUP_SQL);
+    if (options.beforeId !== undefined) {
+      conditions.push('j.id < ?');
+      params.push(options.beforeId);
+    }
     if (options.status) {
       conditions.push('j.status = ?');
       params.push(options.status);
