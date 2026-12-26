@@ -501,11 +501,13 @@ watch(
   }
 );
 
-watch(isPublicShareRoute, (publicShare) => {
+watch(isPublicShareRoute, async (publicShare) => {
   if (publicShare) {
     appStore.stopStatsPolling();
   } else {
-    refreshVisibleScanStatus();
+    // Let Home start its foreground status read so a failure still offers a manual retry.
+    await nextTick();
+    if (!isUnmounted) refreshVisibleScanStatus();
   }
 });
 

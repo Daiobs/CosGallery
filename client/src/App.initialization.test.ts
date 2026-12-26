@@ -53,6 +53,7 @@ describe('protected initial hydration versus business invalidation', () => {
   enableAutoUnmount(afterEach);
   beforeEach(() => {
     setActivePinia(createPinia());
+    window.localStorage.removeItem('cosgallery-home-feed-mode');
     vi.mocked(fetchFolders).mockReset();
     vi.mocked(fetchAuthStatus).mockReset();
     useAuthStore().ready = true;
@@ -64,17 +65,18 @@ describe('protected initial hydration versus business invalidation', () => {
     vi.restoreAllMocks();
   });
 
-  async function mountAfterStatusFailure(page: Component = { template: '<div data-test="current-page" />' }) {
+  async function mountAfterStatusFailure(page: Component = { template: '<div data-test="current-page" />' }, initialStatus?: Promise<AppStatus>) {
     const auth = useAuthStore();
     auth.ready = false;
     vi.mocked(fetchAuthStatus).mockRejectedValueOnce(new Error('503 private details'));
     await expect(auth.initialize()).rejects.toThrow('503');
     const getStatus = vi.spyOn(galleryApi, 'fetchStats').mockResolvedValue(stats());
+    if (initialStatus) getStatus.mockReturnValueOnce(initialStatus);
     const getProgress = vi.spyOn(galleryApi, 'fetchScanProgress').mockResolvedValue(stats().scan);
     vi.mocked(fetchFolders).mockResolvedValue([]);
     const router = createRouter({ history: createMemoryHistory(), routes: [
       { path: '/', component: page },
-      { path: '/share', component: page, meta: { publicShare: true } },
+      { path: '/share', component: { template: '<div data-test="share-page" />' }, meta: { publicShare: true } },
       { path: '/reels', component: page, meta: { shell: 'reels' } }
     ] });
     await router.push('/');
@@ -169,6 +171,68 @@ describe('protected initial hydration versus business invalidation', () => {
     const ready = { requests: 1, folders: 0, skeleton: false, ready: true };
     expect({ afterResponse, beforePoll, afterPoll: snapshot() }).toEqual({ afterResponse: ready, beforePoll: ready, afterPoll: ready });
     expect(getProgress).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])('loads the public feed while the former status is still pending (remembered mode: %s)', async remembered => {
+    if (remembered) window.localStorage.setItem('cosgallery-home-feed-mode', 'recent');
+    const feed = vi.spyOn(galleryApi, 'fetchFeed').mockResolvedValue({ items: [], page: 1, limit: 18, total: 0, hasMore: false });
+    const old = deferred<AppStatus>();
+    const { wrapper, getStatus } = await mountAfterStatusFailure(HomeView, old.promise);
+    expect(feed).toHaveBeenCalledTimes(remembered ? 1 : 0);
+    feed.mockClear();
+    getStatus.mockResolvedValueOnce(stats(0));
+    vi.mocked(fetchAuthStatus).mockResolvedValueOnce(accessStatus('public'));
+    await wrapper.get('[data-test=access-status-retry]').trigger('click');
+    await flushPromises();
+    expect(getStatus).toHaveBeenCalledTimes(2);
+    expect(useAppStore().stats?.folders).toBe(0);
+    const beforeOldResponse = {
+      skeleton: wrapper.findComponent(SkeletonCard).exists(), ready: wrapper.text().includes('No folders found yet'),
+      requests: feed.mock.calls.length
+    };
+    old.resolve(stats(99));
+    await flushPromises();
+    expect(beforeOldResponse).toEqual({ skeleton: false, ready: true, requests: 1 });
+    expect(useAppStore().stats?.folders).toBe(0);
+    expect(feed).toHaveBeenCalledTimes(1);
+    expect(feed).toHaveBeenCalledWith(1, 18, 'random', expect.any(Number));
+    expect(wrapper.text()).toContain('No folders found yet');
+  });
+
+  it.each(['success', 'failure'])('shares one status read on return from a public share to home (%s)', async response => {
+    vi.spyOn(galleryApi, 'fetchFeed').mockResolvedValue({ items: [], page: 1, limit: 18, total: 0, hasMore: false });
+    const { wrapper, router, getStatus, getProgress } = await mountAfterStatusFailure(HomeView);
+    getStatus.mockRejectedValueOnce(new Error('offline'));
+    vi.mocked(fetchAuthStatus).mockResolvedValueOnce(accessStatus('public'));
+    await wrapper.get('[data-test=access-status-retry]').trigger('click');
+    await flushPromises();
+    expect(useAppStore().stats).toBeNull();
+    await router.push('/share');
+    await flushPromises();
+    expect(wrapper.find('[data-test=share-page]').exists()).toBe(true);
+    expect(useAppStore().stats).toBeNull();
+    const first = deferred<void>();
+    getStatus.mockClear().mockImplementationOnce(async () => {
+      await first.promise;
+      if (response === 'failure') throw new Error('offline');
+      return stats(0);
+    }).mockRejectedValueOnce(new Error('duplicate request failed'));
+    await router.push('/');
+    await flushPromises();
+    first.resolve();
+    await flushPromises();
+    expect(getStatus).toHaveBeenCalledTimes(1);
+    if (response === 'failure') {
+      expect(getProgress).not.toHaveBeenCalled();
+      expect(wrapper.text()).toContain('Could not load library status');
+      getStatus.mockReset().mockResolvedValue(stats(0));
+      await wrapper.get('.home-layout .btn-primary').trigger('click');
+      await flushPromises();
+      expect(getStatus).toHaveBeenCalledTimes(1);
+    } else {
+      expect(getProgress).toHaveBeenCalledTimes(1);
+    }
+    expect(wrapper.text()).toContain('No folders found yet');
   });
 
   it('retries a failed public status on the next poll and leaves the page mounted', async () => {

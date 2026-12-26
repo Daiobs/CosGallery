@@ -627,6 +627,7 @@ onMounted(async () => {
     }
 
     await statusPromise;
+    if (!awaitingInitialStatus) return;
     awaitingInitialStatus = false;
 
     if (!homeActive) {
@@ -765,7 +766,15 @@ watch(
   }
 );
 
-watch(homeAccessKey, async () => { cancelHomeWork(); firstFeedSettled.value = false; initialFeedReady.value = false; await initializeHomeFeed(); });
+watch(homeAccessKey, async () => {
+  // The new role's status may arrive before the original mount request settles.
+  awaitingInitialStatus = false;
+  speculativeMode = null;
+  cancelHomeWork();
+  firstFeedSettled.value = false;
+  initialFeedReady.value = false;
+  await initializeHomeFeed();
+});
 
 onUnmounted(() => {
   homeActive = false;
