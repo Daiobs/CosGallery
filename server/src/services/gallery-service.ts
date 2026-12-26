@@ -76,6 +76,7 @@ import {
   parseExcludedFolderRulesFromSetting,
   serializeExcludedFolderRulesForSetting
 } from '../utils/excluded-folder-rules.js';
+import { normalizeCreatorIdentity } from '../utils/creator-identity.js';
 import { deserializeImageExifData } from '../utils/exif-utils.js';
 import { buildMonthDayKey, countFeedBursts, diversifyFeedCandidates, groupFeedBursts, listMonthDayKeysAroundDate } from '../utils/feed-utils.js';
 import { shouldPreferMomentRail, type FeedRailKind } from '../utils/feed-rail-utils.js';
@@ -1916,6 +1917,7 @@ export const galleryService = {
     }
 
     const normalizedQuery = query?.trim().toLocaleLowerCase() ?? '';
+    const identityTerm = normalizeCreatorIdentity(query ?? '');
     // A gallery label replaces even legacy lifecycle/rating query values.
     if (label) contentRating = undefined;
     if (!includePreference) preference = undefined;
@@ -1944,8 +1946,12 @@ export const galleryService = {
         if ((contentRating === 'R15' || contentRating === 'R18') && creator.contentRating !== contentRating) return false;
       }
       if (!normalizedQuery) return true;
-      return [creator.name, creator.canonicalName, ...creator.aliases, ...creator.folderNames]
-        .some(value => value?.toLocaleLowerCase().includes(normalizedQuery));
+      if ([creator.name, creator.canonicalName, ...creator.aliases, ...creator.folderNames]
+        .some(value => value?.toLocaleLowerCase().includes(normalizedQuery))) return true;
+      // Match the same name variants as Explore. A physical folder name is not an alias.
+      if (!identityTerm || !creator.canonicalName) return false;
+      return [creator.canonicalName, ...creator.aliases]
+        .some(value => normalizeCreatorIdentity(value).includes(identityTerm));
     });
     const offset = (page - 1) * limit;
     const pageSlice = hydrateCosGalleryCreatorCovers(filtered.slice(offset, offset + limit));
