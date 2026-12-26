@@ -1011,6 +1011,8 @@ async function openCollection(id:string,previous?:RepreviewEntry[],prefetched?:A
   saveDraft();resetProgress();const current=++generation;busy.value=false;previewing.value=false;stopPoll();collection.value=null;editingScope.value=false;pending.value=null;showConfirm.value=false;showResume.value=false;confirmed.value=false;adsConfirmed.value=false;error.value='';notice.value='';page.value=1;group.value='all';issueFilter.value='all';sortMode.value='triage';reviewFilter.value='pending';reviewSearch.value='';for(const key of Object.keys(contexts))delete contexts[key];for(const key of Object.keys(choices))delete choices[key];
   try {
     const result=prefetched??await api.fetchAdmissionCollection(id);if(current!==generation||disposed)return;
+    // A superseded waiting-area read must not keep this batch's next-step shortcut locked.
+    loading.value=false;
     collection.value=result;activeBatchId.value='all';
     await readAllItems(result.batches,current);if(current!==generation||disposed)return;
     if(result.state==='draft'){

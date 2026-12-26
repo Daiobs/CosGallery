@@ -2273,6 +2273,41 @@ describe('independent multi-creator admission workspace',()=>{
     expect(api.fetchAdmissionWorkspace).toHaveBeenLastCalledWith(1);
   });
 
+  it('releases the next unpacked batch shortcut when history supersedes a slow waiting-area read', async () => {
+    updateSharedAdmissionPipelineState({
+      unscheduledOwnedNetMissing: 0, stagingInFlightCount: 0, stagingFailedCount: 0, recycleFailedCount: 0, unpackedReadyCount: 1
+    });
+    let finishFirst!: (value: AdmissionWorkspace) => void;
+    let finishNext!: (value: AdmissionWorkspace) => void;
+    vi.mocked(api.fetchAdmissionWorkspace)
+      .mockReturnValueOnce(new Promise(resolve => { finishFirst = resolve; }))
+      .mockReturnValueOnce(new Promise(resolve => { finishNext = resolve; }));
+    const completed = collection('completed');
+    vi.mocked(api.fetchAdmissionCollections).mockResolvedValueOnce({ items: [completed], page: 1, pageSize: 20, total: 1 });
+    let finishHistory!: (value: AdmissionCollection) => void;
+    vi.mocked(api.fetchAdmissionCollection).mockReturnValueOnce(new Promise(resolve => { finishHistory = resolve; }));
+    const { wrapper } = await render('', false);
+    expect(wrapper.text()).toContain('读取等待区…');
+    await wrapper.get('[data-test=admission-history-open]').trigger('click');
+    await wrapper.get('[data-test=admission-history-dialog] li button').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test=admission-save-waiting-root]').attributes('disabled')).toBeDefined();
+    finishHistory(completed);
+    await flushPromises();
+    const next = wrapper.get('[data-test=step3-start-new-unpacked-btn]');
+    expect(next.attributes('disabled')).toBeUndefined();
+    await next.trigger('click');
+    await flushPromises();
+    expect(api.fetchAdmissionWorkspace).toHaveBeenCalledTimes(2);
+    finishFirst({ ...workspace, items: [] });
+    await flushPromises();
+    expect(wrapper.find('[data-test=workspace-loading]').exists()).toBe(true);
+    finishNext(workspace);
+    await flushPromises();
+    expect(wrapper.find('[data-folder="甲别名"]').exists()).toBe(true);
+    expect(api.executeAdmissionCollection).not.toHaveBeenCalled();
+  });
+
   it('Phase 2: shows Step 3 upstream fulfillment receipt & unpacked shortcut, broadcasts pipeline events on completion, and refreshes KeepAlive Step 1 only when dirty', async () => {
     const pipelineSpy = vi.fn();
     const legacyRadarSpy = vi.fn();
