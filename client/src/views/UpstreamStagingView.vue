@@ -637,8 +637,8 @@ function matchesInboxRoot(root: string) {
 function acceptInboxScan(scanned: UpstreamUnpackScanResult, skipManualCandidateReset = false) {
   if (!matchesInboxRoot(scanned.unpackInboxRoot)) return false;
   scanResult.value = scanned;
+  if (!skipManualCandidateReset || scanWarning.value) manualCacheResetToken.value++;
   scanWarning.value = '';
-  if (!skipManualCandidateReset) manualCacheResetToken.value++;
   return true;
 }
 

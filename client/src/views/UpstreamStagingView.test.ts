@@ -849,6 +849,20 @@ describe('UpstreamStagingView', () => {
     return { get, scan, select: () => get('manual-entry-select'), submit: () => get('unpack-manual-btn') };
   }
 
+  it('revalidates manual matches after a failed scan even if a staging batch completes next', async () => {
+    const { get, scan, select, submit } = await manualDrop();
+    expect((select().element as HTMLSelectElement).value).toBe('9291');
+    apiMocks.scanUpstreamUnpackInbox.mockRejectedValueOnce(new Error('offline'));
+    await scan();
+    expect(submit().attributes('disabled')).toBeDefined();
+    apiMocks.fetchCreatorReconciliation.mockResolvedValue({ buckets: { netMissing: [] } });
+    await get('unpack-all-staging-btn').trigger('click');
+    await flushPromises();
+    expect(apiMocks.executeUpstreamUnpackItem).toHaveBeenCalledTimes(1);
+    expect(submit().attributes('disabled')).toBeDefined();
+    expect(get('manual-entry-review').text()).toContain('重新选择');
+  });
+
   it('manual binding keeps an explicit unbound choice after a rescan', async () => {
     const { select, scan, submit } = await manualDrop();
     expect((select().element as HTMLSelectElement).value).toBe('9291');
