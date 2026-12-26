@@ -2251,6 +2251,34 @@ describe('UpstreamRadarView', () => {
     }
   });
 
+  it.each(['overview', 'feed'])('keeps confirmation opt-outs after a failed %s reread unmounts the detail panel', async failure => {
+    const rec = await apiMocks.fetchCreatorReconciliation.getMockImplementation()!(11, 'ecytt');
+    const first = rec.buckets.likelyOwnedUnaccepted[0];
+    rec.buckets.likelyOwnedUnaccepted.push({ ...first, entryId: 42, sourceOrder: 42, recommendedLocalWorkId: 142 });
+    rec.counts.likelyOwnedConfirmable = rec.counts.likelyOwnedUnaccepted = 2;
+    const { wrapper } = await mountRadar();
+    try {
+      await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
+      await wrapper.get('[data-test="confirm-select-1"]').setValue(false);
+      const request = failure === 'overview' ? apiMocks.fetchUpstreamOverview : apiMocks.fetchUpstreamPendingFeed;
+      request.mockRejectedValueOnce(new Error('读取失败'));
+      await wrapper.get('[data-test="radar-maintenance-menu-btn"]').trigger('click');
+      await wrapper.get('[data-test="feed-refresh-btn"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-test="tab-likely-owned"]').exists()).toBe(false);
+      await wrapper.get('[data-test="creators-stale-retry-btn"]').trigger('click');
+      await flushPromises();
+      await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
+      expect(wrapper.get<HTMLInputElement>('[data-test="confirm-select-1"]').element.checked).toBe(false);
+      expect(wrapper.get<HTMLInputElement>('[data-test="confirm-select-42"]').element.checked).toBe(true);
+      await wrapper.get('[data-test="confirm-all-legacy-btn"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[0]![1].items).toEqual([{ entryId: 42, localWorkId: 142 }]);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
   it('resets manual approvals on every reread and scopes exclusions to one creator, site and subscription', async () => {
     const rec = await apiMocks.fetchCreatorReconciliation.getMockImplementation()!(11, 'ecytt');
     const item = rec.buckets.likelyOwnedUnaccepted[0];
@@ -2260,12 +2288,14 @@ describe('UpstreamRadarView', () => {
     });
     const wrapper = mount(RadarCreatorDetailPanel, { props: {
       reconciliation: rec, hasConfiguredDomain: true, busy: false, openStagingBatches: [], targetStagingBatchId: '',
+      initialConfirmExclusions: { creatorId: rec.creatorId, source: rec.source, subscriptionId: 99, entryIds: [1] },
       confirmingRemoveSubId: null, confirmingIgnoreAllMissing: false
     } });
     try {
       await wrapper.get('[data-test="tab-likely-owned"]').trigger('click');
       const exact = wrapper.get<HTMLInputElement>('[data-test="confirm-select-1"]');
       const manual = wrapper.get<HTMLInputElement>('[data-test="manual-select-40"]');
+      expect(exact.element.checked).toBe(true);
       await exact.setValue(false);
       await manual.setValue(true);
       await wrapper.setProps({ reconciliation: { ...rec } });

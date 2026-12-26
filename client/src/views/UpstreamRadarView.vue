@@ -434,6 +434,8 @@
 
         <RadarCreatorDetailPanel
           :reconciliation="reconciliation"
+          :initial-confirm-exclusions="confirmExclusions"
+          @remember-confirm-exclusions="confirmExclusions = $event"
           :creator-subscriptions="selectedCreatorSubscriptions"
           :has-configured-domain="hasConfiguredDomain"
           :source-has-configured-domain="reconciliationSourceHasDomain"
@@ -592,7 +594,7 @@ import {
 } from '../api/upstream-radar';
 import RadarBacklogModal, { type SelectedGlobalManualGroup } from '../components/upstream/RadarBacklogModal.vue';
 import RadarColdStartModal, { type ColdStartBindingSubmission } from '../components/upstream/RadarColdStartModal.vue';
-import RadarCreatorDetailPanel from '../components/upstream/RadarCreatorDetailPanel.vue';
+import RadarCreatorDetailPanel, { type RadarConfirmExclusions } from '../components/upstream/RadarCreatorDetailPanel.vue';
 import RadarCreatorSidebar, { type CreatorGroupMode, type CreatorSortMode } from '../components/upstream/RadarCreatorSidebar.vue';
 import RadarPendingFeedView, { type RadarFeedControls } from '../components/upstream/RadarPendingFeedView.vue';
 import RadarSourceConfigModal from '../components/upstream/RadarSourceConfigModal.vue';
@@ -646,6 +648,7 @@ function emitRadarUpdated(actionableBadgeCount?: number) {
 const viewMode = ref<RadarViewMode>(readStoredRadarViewMode());
 const radarRoot = ref<HTMLElement | null>(null);
 const feedControls = ref<RadarFeedControls>();
+const confirmExclusions = shallowRef<RadarConfirmExclusions>();
 let returnToSubscription: number | undefined;
 const selectedSourceFilter = ref<string>('all');
 const loadedSourceFilter = ref<string>('all');

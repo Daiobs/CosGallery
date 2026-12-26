@@ -910,9 +910,14 @@ import {
   type RadarCartItem
 } from '../../utils/upstream-radar-formatters';
 
+export type RadarConfirmExclusions = Pick<CreatorReconciliationResult, 'creatorId' | 'source' | 'subscriptionId'> & {
+  entryIds: number[];
+};
+
 const props = withDefaults(
   defineProps<{
     reconciliation: CreatorReconciliationResult | null;
+    initialConfirmExclusions?: RadarConfirmExclusions;
     creatorSubscriptions?: UpstreamRadarOverviewItem[];
     hasConfiguredDomain: boolean;
     sourceHasConfiguredDomain?: boolean;
@@ -941,6 +946,7 @@ const effectiveSourceHasDomain = computed(() =>
 );
 
 const emit = defineEmits<{
+  (e: 'remember-confirm-exclusions', value: RadarConfirmExclusions | undefined): void;
   (e: 'retry-detail'): void;
   (e: 'sync-creator', payload: { creatorId: number; source: string; subscriptionId: number }): void;
   (e: 'select-subscription', payload: { creatorId: number; source: string; subscriptionId: number }): void;
@@ -1234,9 +1240,13 @@ watch(
     showNetMissingMoreMenu.value = false;
     openEntryMenuId.value = null;
     // A background reread must not reselect a row the user excluded on another page.
-    if (!rec || !previous || rec.creatorId !== previous.creatorId ||
-        rec.source !== previous.source || rec.subscriptionId !== previous.subscriptionId) {
+    const saved = previous === undefined ? props.initialConfirmExclusions : undefined;
+    const prior = previous ?? saved;
+    if (!rec || !prior || rec.creatorId !== prior.creatorId ||
+        rec.source !== prior.source || rec.subscriptionId !== prior.subscriptionId) {
       for (const k of Object.keys(confirmSelectedIds)) delete confirmSelectedIds[Number(k)];
+    } else if (saved) {
+      for (const id of saved.entryIds) confirmSelectedIds[id] = false;
     }
     for (const k of Object.keys(manualSelectedIds)) delete manualSelectedIds[Number(k)];
     for (const k of Object.keys(stagingSelectedIds)) delete stagingSelectedIds[Number(k)];
@@ -1330,6 +1340,12 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  // A failed site read removes the panel. Carry over only explicit opt-outs, never approvals.
+  const rec = props.reconciliation;
+  const entryIds = Object.keys(confirmSelectedIds).map(Number).filter(id => confirmSelectedIds[id] === false);
+  emit('remember-confirm-exclusions', rec && entryIds.length
+    ? { creatorId: rec.creatorId, source: rec.source, subscriptionId: rec.subscriptionId, entryIds }
+    : undefined);
   if (typeof document !== 'undefined') {
     document.removeEventListener('click', handleDocumentClick);
     document.removeEventListener('keydown', handleDocumentKeydown);
