@@ -32,7 +32,7 @@
             data-test="cart-target-batch-select"
             @change="$emit('update:targetStagingBatchId', ($event.target as HTMLSelectElement).value)"
           >
-            <option value="">自动新建今日批次（每批最多 50 位博主）</option>
+            <option value="">今日新批次（最多 50 位博主）</option>
             <option v-for="b in openStagingBatches" :key="b.id" :value="b.id">
               追加到 {{ b.id }}（{{ b.creatorCount }}/{{ b.maxCreators }} 博主）
             </option>
