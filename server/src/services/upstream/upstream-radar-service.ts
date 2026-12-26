@@ -520,6 +520,8 @@ export interface UpstreamRadarOverviewItem {
   lastModifiedGmt: string | null;
   lastUpdateNote: string | null;
   lastSyncedAt: string | null;
+  /** From the last parse attempt, even when the circuit breaker kept the previous entries. */
+  lastUnparsedLineCount?: number;
   circuitBreakerTripped: boolean;
   circuitBreakerReason: string | null;
   counts: CreatorReconciliationResult['counts'];
@@ -5818,6 +5820,7 @@ export class UpstreamRadarService {
         lastModifiedGmt: sub.last_modified_gmt,
         lastUpdateNote: sub.last_update_note,
         lastSyncedAt: sub.last_synced_at,
+        ...(sub.last_unparsed_line_count > 0 ? { lastUnparsedLineCount: sub.last_unparsed_line_count } : {}),
         circuitBreakerTripped: sub.circuit_breaker_tripped === 1,
         circuitBreakerReason: sub.circuit_breaker_reason,
         counts: reconciled.counts

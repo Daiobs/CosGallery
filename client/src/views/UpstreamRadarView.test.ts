@@ -345,6 +345,8 @@ describe('UpstreamRadarView', () => {
     expect(wrapper.get('[data-test="active-domain-pill"]').text()).toContain('upstream-wp.example');
     expect(wrapper.get('[data-test="metric-net-missing"]').text()).toContain('2');
     expect(wrapper.get('[data-test="radar-stat-strip"]').text()).toContain('待补来源 2 条');
+    expect(wrapper.find('[data-test="radar-unparsed-total"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="radar-unparsed-details"]').exists()).toBe(false);
     expect(wrapper.get('[data-test="open-upstream-post-link"]').attributes('href')).toBe('https://upstream-wp.example/7001.html');
 
     // Switch to Likely Owned tab -> verify transparent Costuan co-migration notice & execute 1-click confirm
@@ -356,6 +358,57 @@ describe('UpstreamRadarView', () => {
     expect(apiMocks.confirmLegacyLocalCoverage).toHaveBeenCalledTimes(1);
     expect(apiMocks.confirmLegacyLocalCoverage.mock.calls[0]![0]).toBe(11);
     expect(wrapper.get('[data-test="radar-notice"]').text()).toContain('协同迁移 1 条');
+    wrapper.unmount();
+  });
+
+  it('reports unparsed lines per subscription in the selected source without counting them as missing works', async () => {
+    localStorage.removeItem('cosgallery:radar-view-mode');
+    const first = (await apiMocks.fetchUpstreamSources.getMockImplementation()!()).sources[0];
+    apiMocks.fetchUpstreamSources.mockResolvedValue({ sources: [first, { ...first, source: 'synth-beta' }] });
+    const row = (await apiMocks.fetchUpstreamOverview.getMockImplementation()!()).items[0];
+    const items = [
+      { ...row, lastUnparsedLineCount: 2 },
+      { ...row, subscriptionId: 2, sourceCollectionId: 'post:7002', collectionUrl: null, lastUnparsedLineCount: 1 },
+      {
+        ...row, subscriptionId: 3, source: 'synth-beta', collectionUrl: 'javascript:void(0)',
+        lastUnparsedLineCount: 6, circuitBreakerTripped: true, counts: { ...row.counts, totalActiveEntries: 0, netMissing: 0 }
+      },
+      { ...row, subscriptionId: 4, sourceCollectionId: 'post:7004', lastUnparsedLineCount: 0 }
+    ];
+    apiMocks.fetchUpstreamOverview.mockImplementation(async (source?: string) => ({
+      items: items.filter((item) => !source || item.source === source)
+    }));
+
+    const { wrapper } = await mountRadar();
+    const total = '[data-test="radar-unparsed-total"]';
+    const details = '[data-test="radar-unparsed-details"]';
+    expect(wrapper.get(total).text()).toContain('上次解析有 9 行未识别（3 个订阅）');
+    expect(wrapper.get('[data-test="metric-net-missing"]').text()).toBe('6');
+    expect(wrapper.get('[data-test="circuit-open-pill"]').text()).toContain('涉及 1 位博主，相关订阅本次未更新条目');
+    await wrapper.get('[data-test="radar-stat-strip"] summary').trigger('click');
+    const rows = wrapper.get(details).findAll('li');
+    expect(rows).toHaveLength(3);
+    expect(rows[0]!.text()).toContain('SynthAlpha · ecytt · post:7001');
+    expect(rows[0]!.text()).toContain('2 行未识别');
+    expect(rows[0]!.text()).not.toContain('熔断');
+    expect(rows[1]!.text()).toContain('ecytt · post:7002');
+    expect(rows[2]!.text()).toContain('synth-beta · post:7001');
+    expect(rows[2]!.text()).toContain('解析熔断，本次未更新条目');
+    expect(wrapper.text()).not.toContain('保留旧快照');
+    expect(wrapper.get(details).findAll('a').map((link) => link.attributes('href'))).toEqual([row.collectionUrl]);
+    expect(apiMocks.fetchUpstreamOverview).toHaveBeenCalledTimes(1);
+    expect(apiMocks.fetchCreatorReconciliation).not.toHaveBeenCalled();
+    expect(apiMocks.triggerUpstreamSync).not.toHaveBeenCalled();
+
+    await wrapper.get('[data-test="radar-source-filter-ecytt"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get(total).text()).toContain('3 行未识别（2 个订阅）');
+    expect(wrapper.get(details).text()).not.toContain('synth-beta');
+    apiMocks.fetchUpstreamOverview.mockRejectedValueOnce(new Error('offline'));
+    await wrapper.get('[data-test="radar-source-filter-synth-beta"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find(total).exists()).toBe(false);
+    expect(wrapper.find(details).exists()).toBe(false);
     wrapper.unmount();
   });
 

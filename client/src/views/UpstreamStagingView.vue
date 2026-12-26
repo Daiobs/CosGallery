@@ -196,7 +196,6 @@
         @release-stuck-batch="handleReleaseStuckBatch"
         @cancel-batch="handleCancelBatch"
         @cancel-task="handleCancelTask"
-        @resolve-intent-task="handleResolveIntentTask"
         @resolve-intent-tasks="handleResolveIntentTasks"
         @scan-inbox="handleScanInbox"
         @unpack-all="handleUnpackAllStaging"
@@ -265,6 +264,7 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, 
 import { useUpstreamActionMenu } from '../composables/useUpstreamActionMenu';
 import { RouterLink, useRouter } from 'vue-router';
 
+import { RequestError } from '../api/http';
 import {
   acknowledgeUpstreamCleanupFailure,
   addUpstreamUnpackPassword,
@@ -296,7 +296,9 @@ import {
   type UnresolvedIntentResolution,
   type UpstreamDeliveryCacheView,
   type UpstreamPasswordEntryView,
+  type UpstreamStagingAttentionTask,
   type UpstreamStagingBatchView,
+  type UpstreamStagingTaskSelection,
   type UpstreamUnpackJobView,
   type UpstreamUnpackScanResult,
   type UpstreamUnpackSettingsView,
@@ -746,7 +748,7 @@ async function checkPluginReceipts() {
     receiptWarning.value = '';
     const changed = next.length !== batches.value.length || next.some((b, i) => {
       const old = batches.value[i];
-      return !old || old.id !== b.id || old.status !== b.status || old.updatedAt !== b.updatedAt ||
+      return !old || old.id !== b.id || old.status !== b.status || old.updatedAt !== b.updatedAt || old.cancelVersion !== b.cancelVersion ||
         JSON.stringify(old.counts) !== JSON.stringify(b.counts);
     });
     if (changed) {
@@ -904,10 +906,31 @@ async function handleReleaseStuckBatch(batchId: string) {
   }
 }
 
-async function handleCancelBatch(batchId: string) {
+// Bind the decision to the rows on the clicked card, before opening a confirmation.
+function taskSelection(tasks: UpstreamStagingAttentionTask[]): UpstreamStagingTaskSelection {
+  const expectedTasks: UpstreamStagingTaskSelection['expectedTasks'] = {};
+  for (const { taskId, status, attemptCount, intentAt, updatedAt, failureStage } of tasks) {
+    expectedTasks[taskId] = { status, attemptCount, intentAt: intentAt ?? null, updatedAt, failureStage };
+  }
+  return { taskIds: tasks.map(task => task.taskId), expectedTasks };
+}
+
+async function handleSelectionError(err: unknown) {
+  if (unmounted) return;
+  error.value = formatError(err);
+  if (err instanceof RequestError && (err.status === 409 || err.status === 404)) {
+    await refreshAll({ preserveMessages: true });
+  }
+}
+
+async function handleCancelBatch(targetBatch: UpstreamStagingBatchView) {
   if (working.value) return;
-  const targetBatch = batches.value.find((b) => b.id === batchId);
-  if (!targetBatch) return;
+  const { id: batchId, cancelVersion } = targetBatch;
+  if (!cancelVersion) {
+    notice.value = '';
+    error.value = '页面缺少批次核对信息，未取消任务。请刷新页面后重新核对并确认。';
+    return;
+  }
   const stagedOrDownloaded = transferredCancellationCount(targetBatch);
   if (stagedOrDownloaded > 0 && typeof window !== 'undefined' && typeof window.confirm === 'function') {
     const confirmed = window.confirm(
@@ -919,15 +942,13 @@ async function handleCancelBatch(batchId: string) {
   error.value = '';
   notice.value = '';
   try {
-    const res = await cancelUpstreamStagingBatch(batchId);
+    const res = await cancelUpstreamStagingBatch(batchId, cancelVersion);
     if (unmounted) return;
     notice.value = formatCancelBatchNotice(batchId, res);
     await refreshAll({ preserveMessages: true });
     emitRadarChanged();
   } catch (err) {
-    if (!unmounted) {
-      error.value = formatError(err);
-    }
+    await handleSelectionError(err);
   } finally {
     if (!unmounted) {
       working.value = false;
@@ -935,25 +956,22 @@ async function handleCancelBatch(batchId: string) {
   }
 }
 
-async function handleCancelTask(taskId: number) {
-  if (working.value) return;
-  const task = batches.value.flatMap(batch => batch.attentionTasks ?? []).find(t => t.taskId === taskId);
-  if (task?.failureStage === 'publish_review') return;
-  if (task?.failureStage === 'after_transfer' &&
+async function handleCancelTask(task: UpstreamStagingAttentionTask) {
+  if (working.value || task.status === 'claimed' || task.hasUnresolvedSaveIntent || task.failureStage === 'publish_review') return;
+  const selection = taskSelection([task]);
+  if (task.failureStage === 'after_transfer' &&
       !window.confirm('此项已转存。移出批次不会删除网盘或本地文件，对应条目将回到追更雷达。确认移出吗？')) return;
   working.value = true;
   error.value = '';
   notice.value = '';
   try {
-    const res = await cancelUpstreamStagingTasks({ taskIds: [taskId] });
+    const res = await cancelUpstreamStagingTasks(selection);
     if (unmounted) return;
     notice.value = `已移出 ${res.cancelledCount} 条任务。`;
     await refreshAll({ preserveMessages: true });
     emitRadarChanged('staging-task-cancelled');
   } catch (err) {
-    if (!unmounted) {
-      error.value = formatError(err);
-    }
+    await handleSelectionError(err);
   } finally {
     if (!unmounted) {
       working.value = false;
@@ -961,13 +979,10 @@ async function handleCancelTask(taskId: number) {
   }
 }
 
-async function handleResolveIntentTask(payload: { taskId: number; resolution: UnresolvedIntentResolution }) {
-  await handleResolveIntentTasks({ taskIds: [payload.taskId], resolution: payload.resolution });
-}
-
-async function handleResolveIntentTasks(payload: { taskIds: number[]; resolution: UnresolvedIntentResolution }) {
-  if (working.value || payload.taskIds.length === 0) return;
-  const { taskIds, resolution } = payload;
+async function handleResolveIntentTasks(payload: { tasks: UpstreamStagingAttentionTask[]; resolution: UnresolvedIntentResolution }) {
+  if (working.value || !payload.tasks.length || payload.tasks.some(task => !task.hasUnresolvedSaveIntent)) return;
+  const { resolution } = payload;
+  const { taskIds, expectedTasks } = taskSelection(payload.tasks);
   const targetDesc = taskIds.length === 1 ? `任务 #${taskIds[0]}` : `这 ${taskIds.length} 条任务`;
   const confirmPrompt =
     resolution === 'mark_staged'
@@ -982,7 +997,7 @@ async function handleResolveIntentTasks(payload: { taskIds: number[]; resolution
   error.value = '';
   notice.value = '';
   try {
-    const res = await resolveUpstreamStagingIntentTasks({ taskIds, resolution });
+    const res = await resolveUpstreamStagingIntentTasks({ taskIds, expectedTasks, resolution });
     if (unmounted) return;
     const countLabel = taskIds.length === 1 ? `任务 #${taskIds[0]}` : `${res.resolvedCount} 条任务`;
     if ((res.skippedConflictCount ?? 0) > 0 && res.resolvedCount === 0) {
@@ -997,9 +1012,7 @@ async function handleResolveIntentTasks(payload: { taskIds: number[]; resolution
     await refreshAll({ preserveMessages: true });
     emitRadarChanged('staging-intent-resolved');
   } catch (err) {
-    if (!unmounted) {
-      error.value = formatError(err);
-    }
+    await handleSelectionError(err);
   } finally {
     if (!unmounted) {
       working.value = false;

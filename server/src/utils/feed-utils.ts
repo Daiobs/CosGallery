@@ -81,6 +81,25 @@ export function countFeedBursts<T extends FeedOrderingItem>(items: T[], options:
   return groupFeedBursts(items, options).length;
 }
 
+// Keep burst membership independent of the requested page. Mixing a growing
+// prefix on each request moves earlier posts into later pages (and vice versa).
+const REDISCOVER_WINDOW = 720;
+
+export function listRediscoverPage<T extends FeedOrderingItem>(
+  offset: number,
+  limit: number,
+  read: (start: number, size: number) => T[]
+): T[] {
+  const page: T[] = [];
+  const end = offset + limit;
+  for (let start = offset - offset % REDISCOVER_WINDOW; start < end; start += REDISCOVER_WINDOW) {
+    const window = read(start, REDISCOVER_WINDOW);
+    page.push(...diversifyFeedCandidates(window).slice(Math.max(0, offset - start), end - start));
+    if (window.length < REDISCOVER_WINDOW) break;
+  }
+  return page;
+}
+
 export function diversifyFeedCandidates<T extends FeedOrderingItem>(
   items: T[],
   {

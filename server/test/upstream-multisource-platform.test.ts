@@ -595,7 +595,7 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
     expect(findEntry(betaRecDuringStaging, 5).hasInFlightPeerStaging).toBe(true);
 
     // Cancelling the ecytt batch returns unscheduledOwnedNetMissing back to 13 and clears hasInFlightPeerStaging
-    staging.cancelBatch(created.batch.id);
+    staging.cancelBatch(created.batch.id, { expectedVersion: created.batch.cancelVersion });
     const summaryAfterCancel = radar.getSummary();
     expect(summaryAfterCancel.pipeline?.unscheduledOwnedNetMissing).toBe(13);
     expect(findEntry(radar.getCreatorReconciliation(creatorId, 'synth-beta'), 5).hasInFlightPeerStaging).toBe(false);
@@ -621,12 +621,12 @@ describe.sequential('Phase 3A: Peer multi-source platform, cross-site dedup & Br
       }));
     }
     expect(radar.getSummary().pipeline?.stagingInFlightCount).toBe(1);
-    staging.cancelBatch(peerBatch.batch.id);
+    staging.cancelBatch(peerBatch.batch.id, { expectedVersion: peerBatch.batch.cancelVersion });
     expect(radar.getSummary().pipeline?.unscheduledOwnedNetMissing).toBe(13);
     expect(sameTitleFeed().map((entry) => entry.hasInFlightPeerStaging)).toEqual([false, false]);
     const recovered = staging.createOrAppendBatch({ entryIds: sameTitle });
     expect(recovered.createdCount).toBe(2);
-    staging.cancelBatch(recovered.batch.id);
+    staging.cancelBatch(recovered.batch.id, { expectedVersion: recovered.batch.cancelVersion });
 
     // 6. Once source A (ecytt#12) is confirmed/fulfilled locally:
     //    - the sites advance their own reliableHighWaterMark independently.

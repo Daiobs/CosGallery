@@ -3,6 +3,7 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router';
 import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
+import { RequestError } from '../api/http';
 import { useAuthStore } from '../stores/auth';
 import { pinia } from '../stores/pinia';
 import { notifyAdmissionPipelineUpdated, resetAdmissionPipelineStateForTest, sharedAdmissionPipelineState } from '../utils/admission-pipeline-events';
@@ -1928,12 +1929,116 @@ describe('UpstreamStagingView', () => {
     wrapper.unmount();
   });
 
+  it('W16-B: reloads a changed intention without replaying the old decision or announcing success', async () => {
+    const batch = (attemptCount: number, intentAt: string) => ({
+      id: 'w16', cancelVersion: `batch-${attemptCount}`, status: 'staging', maxCreators: 50, creatorCount: 1, creators: [],
+      counts: { total: 1, pending: 0, claimed: 1, staged: 0, downloaded: 0, unpacking: 0, unpacked: 0, ingested: 0,
+        failed: 0, cancelled: 0, unresolvedIntent: 1 },
+      attentionTasks: [{ taskId: 21, status: 'claimed', attemptCount, intentAt, updatedAt: intentAt, hasUnresolvedSaveIntent: true,
+        expectedRemoteFilename: '021', claimedBy: 'worker', title: '合成任务' }]
+    });
+    const timeA = '2026-12-26T09:10:00.000Z';
+    const timeB = '2026-12-26T09:12:00.000Z';
+    apiMocks.fetchUpstreamStagingBatches
+      .mockResolvedValueOnce({ batches: [batch(1, timeA)] })
+      .mockResolvedValue({ batches: [batch(2, timeB)] });
+    apiMocks.resolveUpstreamStagingIntentTasks.mockRejectedValueOnce(
+      new RequestError('转存意图已变化，请刷新页面后重新核对并确认。', 409, { code: 'STAGING_SELECTION_CHANGED' })
+    );
+    const { wrapper } = await mountStagingView();
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    try {
+      const click = () => wrapper.get('[data-test="resolve-intent-staged-21"]').trigger('click');
+      await click();
+      await flushPromises();
+      expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenCalledTimes(1);
+      expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenCalledWith({
+        taskIds: [21], expectedTasks: { 21: { status: 'claimed', attemptCount: 1, intentAt: timeA, updatedAt: timeA } },
+        resolution: 'mark_staged'
+      });
+      expect(wrapper.get('[data-test="staging-drawer-error"]').text()).toContain('重新核对并确认');
+      expect(wrapper.find('[data-test="staging-drawer-notice"]').exists()).toBe(false);
+      expect(wrapper.get('[data-test="attention-task-intent-meta-21"]').text()).toContain('领取次数 2');
+      confirm.mockReturnValueOnce(false);
+      await click();
+      expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenCalledTimes(1);
+      await click();
+      await flushPromises();
+      expect(confirm).toHaveBeenCalledTimes(3);
+      expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenLastCalledWith({
+        taskIds: [21], expectedTasks: { 21: { status: 'claimed', attemptCount: 2, intentAt: timeB, updatedAt: timeB } },
+        resolution: 'mark_staged'
+      });
+    } finally {
+      confirm.mockRestore();
+      wrapper.unmount();
+    }
+  });
+
+  it('W16-B: keeps both the conflict and a failed re-read visible without replaying cancellation', async () => {
+    apiMocks.fetchUpstreamStagingBatches.mockResolvedValueOnce({ batches: [{
+      id: 'delayed', status: 'open', creatorCount: 1, creators: [],
+      counts: { total: 1, pending: 1, claimed: 0, staged: 0, downloaded: 0, unpacking: 0, unpacked: 0, ingested: 0,
+        failed: 0, cancelled: 0 },
+      attentionTasks: [{ taskId: 32, status: 'pending', attemptCount: 0, updatedAt: '2026-12-26T09:15:00.000Z' }]
+    }] }).mockRejectedValueOnce(new Error('offline'));
+    apiMocks.cancelUpstreamStagingTasks.mockRejectedValueOnce(new RequestError('请重新核对并确认。', 409));
+    const { wrapper } = await mountStagingView();
+    try {
+      await wrapper.get('[data-test="cancel-task-32"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.cancelUpstreamStagingTasks).toHaveBeenCalledTimes(1);
+      expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(2);
+      expect(wrapper.get('[data-test="staging-drawer-error"]').text()).toContain('重新核对并确认');
+      expect(wrapper.get('[data-test="staging-refresh-warning"]').text()).toContain('请刷新状态');
+      expect(wrapper.find('[data-test="staging-drawer-notice"]').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('W16-B: refreshes stale item and batch cancellations, then requires the transfer warning', async () => {
+    const batch = {
+      id: 'late', cancelVersion: 'pending', status: 'open', maxCreators: 50, creatorCount: 1, creators: [],
+      counts: { total: 1, pending: 1, claimed: 0, staged: 0, downloaded: 0, unpacking: 0, unpacked: 0, ingested: 0,
+        failed: 0, cancelled: 0 },
+      attentionTasks: [{ taskId: 31, status: 'pending', attemptCount: 0, updatedAt: '2026-12-26T09:16:00.000Z' }]
+    };
+    const staged = { ...batch, cancelVersion: 'staged', status: 'staged', attentionTasks: [],
+      counts: { ...batch.counts, pending: 0, staged: 1 } };
+    apiMocks.fetchUpstreamStagingBatches
+      .mockResolvedValueOnce({ batches: [batch] })
+      .mockResolvedValueOnce({ batches: [{ ...batch, cancelVersion: 'retried' }] })
+      .mockResolvedValue({ batches: [staged] });
+    const conflict = new RequestError('任务已变化，请刷新页面后重新核对并确认。', 409);
+    apiMocks.cancelUpstreamStagingTasks.mockRejectedValueOnce(conflict);
+    apiMocks.cancelUpstreamStagingBatch.mockRejectedValueOnce(conflict);
+    const { wrapper } = await mountStagingView();
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    try {
+      await wrapper.get('[data-test="cancel-task-31"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.cancelUpstreamStagingTasks).toHaveBeenCalledTimes(1);
+      await wrapper.get('[data-test="cancel-batch-late"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.cancelUpstreamStagingBatch).toHaveBeenCalledWith('late', 'retried');
+      expect(wrapper.find('[data-test="cancel-task-31"]').exists()).toBe(false);
+      expect(wrapper.get('[data-test="staging-drawer-error"]').text()).toContain('重新核对并确认');
+      await wrapper.get('[data-test="cancel-batch-late"]').trigger('click');
+      expect(confirm.mock.calls[0]?.[0]).toContain('包含 1 条');
+      expect(apiMocks.cancelUpstreamStagingBatch).toHaveBeenCalledTimes(1);
+    } finally {
+      confirm.mockRestore();
+      wrapper.unmount();
+    }
+  });
+
   it('warns before removing an already transferred failure, even with pending and claimed peers', async () => {
     apiMocks.fetchUpstreamStagingBatches.mockResolvedValue({ batches: [{
-      id: 'mixed', status: 'open', maxCreators: 50, creatorCount: 1, creators: [],
+      id: 'mixed', cancelVersion: 'mixed-1', status: 'open', maxCreators: 50, creatorCount: 1, creators: [],
       counts: { total: 4, pending: 1, claimed: 1, staged: 0, downloaded: 0, unpacking: 0, unpacked: 0, ingested: 0,
         failed: 2, cancelled: 0, retryableFailed: 0, postTransferFailed: 1, publishReviewFailed: 1 },
-      attentionTasks: [{ taskId: 1, status: 'failed', failureStage: 'after_transfer' },
+      attentionTasks: [{ taskId: 1, status: 'failed', attemptCount: 1, updatedAt: '2026-12-26T09:17:00.000Z', failureStage: 'after_transfer' },
         { taskId: 2, status: 'failed', failureStage: 'publish_review' }]
     }] });
     const { wrapper } = await mountStagingView();
@@ -1948,6 +2053,15 @@ describe('UpstreamStagingView', () => {
       expect(wrapper.find('[data-test="cancel-task-2"]').exists()).toBe(false);
       expect(apiMocks.cancelUpstreamStagingBatch).not.toHaveBeenCalled();
       expect(apiMocks.cancelUpstreamStagingTasks).not.toHaveBeenCalled();
+      confirm.mockReturnValueOnce(true);
+      await wrapper.get('[data-test="cancel-task-1"]').trigger('click');
+      await flushPromises();
+      expect(apiMocks.cancelUpstreamStagingTasks).toHaveBeenCalledWith({
+        taskIds: [1],
+        expectedTasks: { 1: {
+          status: 'failed', attemptCount: 1, intentAt: null, updatedAt: '2026-12-26T09:17:00.000Z', failureStage: 'after_transfer'
+        } }
+      });
     } finally {
       confirm.mockRestore();
       wrapper.unmount();
@@ -2140,7 +2254,9 @@ describe('UpstreamStagingView', () => {
       // 3. Clicking '移出此项' calls cancelUpstreamStagingTasks and emits pipeline event
       await wrapper.get('[data-test="cancel-task-991"]').trigger('click');
       await flushPromises();
-      expect(apiMocks.cancelUpstreamStagingTasks).toHaveBeenCalledWith({ taskIds: [991] });
+      expect(apiMocks.cancelUpstreamStagingTasks).toHaveBeenCalledWith({
+        taskIds: [991], expectedTasks: { 991: { status: 'failed', attemptCount: 2, intentAt: null, updatedAt: '2026-12-11T10:15:00.000Z' } }
+      });
       expect(pipelineSpy).toHaveBeenCalled();
 
       wrapper.unmount();
@@ -2248,13 +2364,17 @@ describe('UpstreamStagingView', () => {
     expect((failedCancelBtn.element as HTMLButtonElement).disabled).toBe(false);
     await failedCancelBtn.trigger('click');
     await flushPromises();
-    expect(apiMocks.cancelUpstreamStagingTasks).toHaveBeenCalledWith({ taskIds: [8001] });
+    expect(apiMocks.cancelUpstreamStagingTasks).toHaveBeenCalledWith({
+      taskIds: [8001], expectedTasks: { 8001: { status: 'failed', attemptCount: 2, intentAt: null, updatedAt: attentionTasks[0]!.updatedAt } }
+    });
 
     const pendingCancelBtn = wrapper.get('[data-test="cancel-task-8003"]');
     expect((pendingCancelBtn.element as HTMLButtonElement).disabled).toBe(false);
     await pendingCancelBtn.trigger('click');
     await flushPromises();
-    expect(apiMocks.cancelUpstreamStagingTasks).toHaveBeenLastCalledWith({ taskIds: [8003] });
+    expect(apiMocks.cancelUpstreamStagingTasks).toHaveBeenLastCalledWith({
+      taskIds: [8003], expectedTasks: { 8003: { status: 'pending', attemptCount: 0, intentAt: null, updatedAt: attentionTasks[2]!.updatedAt } }
+    });
 
     wrapper.unmount();
   });
@@ -2374,6 +2494,7 @@ describe('UpstreamStagingView', () => {
       batches: [
         {
           id: '2026-12-12-mixed',
+          cancelVersion: 'mixed-2',
           cloudRootPath: '/cos待入库总汇',
           topologyMode: 'batch_flat_source',
           localUnpackInboxRoot: 'R:\\cos原始压缩包',
@@ -2515,7 +2636,7 @@ describe('UpstreamStagingView', () => {
     const cancelClick2 = cancelBtn.trigger('click');
     await flushPromises();
     expect(apiMocks.cancelUpstreamStagingBatch).toHaveBeenCalledTimes(1);
-    expect(apiMocks.cancelUpstreamStagingBatch).toHaveBeenCalledWith('2026-12-12-mixed');
+    expect(apiMocks.cancelUpstreamStagingBatch).toHaveBeenCalledWith('2026-12-12-mixed', 'mixed-2');
 
     resolveCancel({
       batch: { status: 'staging' },
@@ -2538,6 +2659,9 @@ describe('UpstreamStagingView', () => {
     expect(cancelNotice).toContain('保留 2 条含未决云端转存意图任务（未清除租约与证据，未撤回外部云端操作）');
 
     // 4. Audited unresolved-intent resolution requires explicit confirmation, aborts when declined, and executes all 3 actions cleanly
+    const expectedTasks = { 9102: {
+      status: 'claimed', attemptCount: 1, intentAt: '2026-12-12T09:58:00.000Z', updatedAt: '2026-12-12T10:00:00.000Z'
+    } };
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValueOnce(false);
     try {
       await wrapper.get('[data-test="resolve-intent-staged-9102"]').trigger('click');
@@ -2550,6 +2674,7 @@ describe('UpstreamStagingView', () => {
       await flushPromises();
       expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenLastCalledWith({
         taskIds: [9102],
+        expectedTasks,
         resolution: 'mark_staged'
       });
       expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('标为已暂存');
@@ -2565,6 +2690,7 @@ describe('UpstreamStagingView', () => {
       await flushPromises();
       expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenLastCalledWith({
         taskIds: [9102],
+        expectedTasks,
         resolution: 'confirm_not_saved_requeue'
       });
       expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('重排为待转存');
@@ -2580,6 +2706,7 @@ describe('UpstreamStagingView', () => {
       await flushPromises();
       expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenLastCalledWith({
         taskIds: [9102],
+        expectedTasks,
         resolution: 'confirm_cancel'
       });
       expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toContain('保留原意图审计记录');
@@ -2595,6 +2722,7 @@ describe('UpstreamStagingView', () => {
       batches: [
         {
           id: '2026-12-12-staged-warn',
+          cancelVersion: 'staged-1',
           cloudRootPath: '/cos待入库总汇',
           topologyMode: 'batch_flat_source',
           localUnpackInboxRoot: 'R:\\cos原始压缩包',
@@ -2639,7 +2767,7 @@ describe('UpstreamStagingView', () => {
       confirmSpy.mockReturnValueOnce(true);
       await cancelBtn.trigger('click');
       await flushPromises();
-      expect(apiMocks.cancelUpstreamStagingBatch).toHaveBeenCalledWith('2026-12-12-staged-warn');
+      expect(apiMocks.cancelUpstreamStagingBatch).toHaveBeenCalledWith('2026-12-12-staged-warn', 'staged-1');
     } finally {
       confirmSpy.mockRestore();
     }
@@ -3084,6 +3212,10 @@ describe('UpstreamStagingView', () => {
       await flushPromises();
       expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenCalledWith({
         taskIds: [8801, 8802],
+        expectedTasks: {
+          8801: { status: 'failed', attemptCount: 1, intentAt: '2026-12-13T09:00:00.000Z', updatedAt: '2026-12-13T09:05:00.000Z' },
+          8802: { status: 'failed', attemptCount: 1, intentAt: '2026-12-13T09:01:00.000Z', updatedAt: '2026-12-13T09:05:00.000Z' }
+        },
         resolution: 'mark_staged'
       });
     } finally {

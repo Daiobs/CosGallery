@@ -508,10 +508,11 @@ describe.sequential('§4.3: same-order dual-work remote filename collision guard
       batchId: '2026-12-12-cancel-free',
       entryIds: [entry263A]
     });
-    const taskA = manager.connection
-      .prepare('SELECT id FROM upstream_staging_tasks WHERE entry_id = ?')
-      .get(entry263A) as { id: number };
-    staging.cancelTasks({ taskIds: [Number(taskA.id)] });
+    const taskA = batchA.batch.attentionTasks!.find(task => task.entryId === entry263A)!;
+    staging.cancelTasks({
+      taskIds: [taskA.taskId],
+      expectedTasks: { [taskA.taskId]: { status: 'pending', attemptCount: 0, intentAt: null, updatedAt: taskA.updatedAt } }
+    });
 
     // Batch status became 'cancelled' because it was the only task; test non-cancelled batch with sibling task so batch remains open
     const { entryIds: extra } = seedSubscriptionWithEntries({
@@ -529,10 +530,11 @@ describe.sequential('§4.3: same-order dual-work remote filename collision guard
       batchId: '2026-12-12-cancel-open',
       entryIds: [e263A, e264]
     });
-    const t263A = manager.connection
-      .prepare('SELECT id FROM upstream_staging_tasks WHERE batch_id = ? AND entry_id = ?')
-      .get(openBatch.batch.id, e263A) as { id: number };
-    staging.cancelTasks({ taskIds: [Number(t263A.id)] });
+    const t263A = openBatch.batch.attentionTasks!.find(task => task.entryId === e263A)!;
+    staging.cancelTasks({
+      taskIds: [t263A.taskId],
+      expectedTasks: { [t263A.taskId]: { status: 'pending', attemptCount: 0, intentAt: null, updatedAt: t263A.updatedAt } }
+    });
 
     // Now appending NO.263 (#2) to openBatch succeeds cleanly!
     const appended = staging.createOrAppendBatch({

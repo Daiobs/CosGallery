@@ -115,12 +115,15 @@
         class="text-xs font-semibold text-amber-700 dark:text-amber-300"
         data-test="circuit-open-pill"
       >
-        熔断告警：{{ summary.circuitOpenCount }} 位博主已保留旧快照
+        解析熔断涉及 {{ summary.circuitOpenCount }} 位博主，相关订阅本次未更新条目
       </div>
       <details v-if="summary && !sourceMismatch" class="text-xs text-muted" data-test="radar-stat-strip">
         <summary class="cursor-pointer leading-5">
           待补来源 <strong class="text-foreground" data-test="metric-net-missing">{{ summary.ownedNetMissing }}</strong> 条
           · {{ summary.ownedCreatorsWithNetMissing }} 位博主
+          <span v-if="unparsed.lineCount" data-test="radar-unparsed-total">
+            · 上次解析有 {{ unparsed.lineCount }} 行未识别（{{ unparsed.subscriptions.length }} 个订阅）
+          </span>
           <span class="ml-1 text-accent">详情</span>
         </summary>
         <div class="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 leading-5">
@@ -136,6 +139,28 @@
             class="break-all"
             :data-test="index === 0 ? 'active-domain-pill' : `active-domain-pill-${src.source}`"
           >{{ src.source }} · {{ src.activeDomain || '未配置镜像域名' }}</span>
+        </div>
+        <div v-if="unparsed.lineCount" class="mt-2 space-y-1 leading-5" data-test="radar-unparsed-details">
+          <p class="m-0">未识别的行可能是说明文字，行数不代表缺少的作品数。</p>
+          <ul class="m-0 max-h-48 list-none overflow-y-auto p-0">
+            <li
+              v-for="sub in unparsed.subscriptions"
+              :key="sub.subscriptionId"
+              class="flex flex-wrap items-center gap-x-2 py-0.5"
+            >
+              <span class="break-all text-foreground">{{ sub.creatorName }} · {{ sub.source }} · {{ sub.sourceCollectionId }}</span>
+              <span>{{ sub.lastUnparsedLineCount }} 行未识别</span>
+              <span v-if="sub.circuitBreakerTripped" class="text-amber-700 dark:text-amber-300">解析熔断，本次未更新条目</span>
+              <a
+                v-if="sub.collectionUrl?.startsWith('https://')"
+                :href="sub.collectionUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-accent hover:underline"
+                :aria-label="`查看 ${sub.creatorName} · ${sub.source} · ${sub.sourceCollectionId} 的原帖`"
+              >查看原帖 ↗</a>
+            </li>
+          </ul>
         </div>
       </details>
 
@@ -850,6 +875,11 @@ const detailActionsBlocked = computed(() => busy.value || detailStale.value);
 
 const ownedOverviewItems = computed(() => overview.value.filter((item) => isOwnedItem(item)));
 const rosterOnlyOverviewItems = computed(() => overview.value.filter((item) => !isOwnedItem(item)));
+const unparsed = computed(() => {
+  const subscriptions = overview.value.filter((item) => (item.lastUnparsedLineCount ?? 0) > 0);
+  const lineCount = subscriptions.reduce((sum, item) => sum + (item.lastUnparsedLineCount ?? 0), 0);
+  return { subscriptions, lineCount };
+});
 const rosterScopeBreakdown = computed(() => {
   const counts = new Map<string, number>();
   for (const item of rosterOnlyOverviewItems.value) {

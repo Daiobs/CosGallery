@@ -180,7 +180,6 @@ interface StoryRailPayload {
 
 const REDISCOVER_MIN_AGE_MS = 1000 * 60 * 60 * 24 * 180;
 const DIVERSIFIED_FETCH_BATCH_SIZE = 72;
-const MAX_DIVERSIFIED_CANDIDATES = 2400;
 const THIS_WEEK_RADIUS_DAYS = 7;
 const LAST_YEAR_RADIUS_DAYS = 45;
 const HIGHLIGHT_BATCH_CANDIDATE_LIMIT = 180;
@@ -1520,37 +1519,18 @@ function buildStaticCapsuleDefinition(
   };
 }
 
-function listDiversifiedModeItems<T extends FeedImage>(
-  total: number,
-  page: number,
-  limit: number,
-  loadBatch: (offset: number, limit: number) => T[]
-): T[] {
-  if (total === 0) {
-    return [];
-  }
-
-  const targetCount = Math.min(total, page * limit);
-  const candidateLimit = Math.min(total, Math.max(targetCount * 12, 720), MAX_DIVERSIFIED_CANDIDATES);
-  const candidates: T[] = [];
-  let offset = 0;
-
-  while (offset < candidateLimit) {
-    const batch = loadBatch(offset, Math.min(DIVERSIFIED_FETCH_BATCH_SIZE, candidateLimit - offset));
-    if (batch.length === 0) {
-      break;
-    }
-
+// Highlights only need the first few bursts. Preserve their small, bounded
+// sample independently of the stable windows used by the paginated feed.
+function listRediscoverHighlights(cutoffTimestamp: number, limit: number): FeedPost[] {
+  const candidates: FeedPost[] = [];
+  const candidateLimit = Math.min(imageRepository.countRediscover(cutoffTimestamp), 720);
+  while (candidates.length < candidateLimit) {
+    const size = Math.min(DIVERSIFIED_FETCH_BATCH_SIZE, candidateLimit - candidates.length);
+    const batch = imageRepository.listRediscoverCandidates(candidates.length, size, cutoffTimestamp, { hydrateMedia: false });
     candidates.push(...batch);
-    offset += batch.length;
-
-    if (countFeedBursts(candidates) >= targetCount || batch.length < DIVERSIFIED_FETCH_BATCH_SIZE) {
-      break;
-    }
+    if (batch.length < size || countFeedBursts(candidates) >= limit) break;
   }
-
-  const diversified = diversifyFeedCandidates(candidates);
-  return diversified.slice((page - 1) * limit, page * limit);
+  return diversifyFeedCandidates(candidates).slice(0, limit);
 }
 
 function createDailySeed(now = new Date()): number {
@@ -1669,9 +1649,7 @@ function buildHighlightRailDefinition(now = new Date()): FeedRailDefinition {
     excludedImageIds
   );
   const deepCutItems = limitHighlightItems(
-    listDiversifiedModeItems(imageRepository.countRediscover(rediscoverCutoff), 1, highlightFetchLimit, (offset, batchLimit) =>
-      imageRepository.listRediscoverCandidates(offset, batchLimit, rediscoverCutoff, { hydrateMedia: false })
-    ),
+    listRediscoverHighlights(rediscoverCutoff, highlightFetchLimit),
     1,
     excludedImageIds
   );
@@ -2221,8 +2199,9 @@ export const galleryService = {
     if (mode === 'rediscover') {
       const cutoffTimestamp = Date.now() - REDISCOVER_MIN_AGE_MS;
       const total = imageRepository.countRediscover(cutoffTimestamp);
-      const rawItems = listDiversifiedModeItems(total, page, limit, (offset, batchLimit) =>
-        imageRepository.listRediscoverCandidates(offset, batchLimit, cutoffTimestamp, { hydrateMedia: false })
+      const offset = (page - 1) * limit;
+      const rawItems = offset >= total ? [] : imageRepository.listRediscoverCandidates(
+        offset, limit, cutoffTimestamp, { hydrateMedia: false, diversify: true }
       );
       const items = postRepository.hydratePostItems(
         rawItems,

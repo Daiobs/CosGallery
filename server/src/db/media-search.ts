@@ -442,10 +442,34 @@ function* candidateTerms(database: DatabaseSync, tokens: string[]) {
   yield* broad;
 }
 
+// Full-query plus token weights from computeBestImageRankStreamingSql, for one exact token.
+const SINGLE_FILENAME_SCORE_SQL = `CASE INSTR(LOWER(i.filename), ?)
+  WHEN 0 THEN 0
+  WHEN 1 THEN CASE WHEN LOWER(i.filename) = ? THEN 258 ELSE 198 END
+  ELSE 158 END`;
+
+function isDenseFilenameToken(database: DatabaseSync, token: string): boolean {
+  // Only advance an ASCII final character to form an exact binary prefix range.
+  if (token.charCodeAt(token.length - 1) >= 0x7f) return false;
+  // A bounded sample chooses the plan only. Old dictionary names and prefix
+  // hits (which would still need scoring) are poor predictors of early exits.
+  const sample = database.prepare(`
+    SELECT AVG(INSTR(LOWER(i.filename), ?) > 1) AS share
+    FROM (
+      SELECT id FROM posts WHERE is_deleted = 0 AND is_trashed = 0
+      ORDER BY sort_timestamp DESC, id DESC LIMIT 256
+    ) AS p
+    CROSS JOIN post_items AS pi ON pi.post_id = p.id AND pi.position = 1
+    CROSS JOIN images AS i ON i.id = pi.image_id
+    WHERE i.is_deleted = 0 AND i.is_trashed = 0
+  `).get(token) as { share: number | null };
+  return (sample.share ?? 0) >= 2 / 3;
+}
+
 interface TokenImageMatchResult {
   matchedPostIds: Set<number>;
   hasExifMatch: boolean;
-  singlePassFilenameRankByPost: Map<number, number> | null;
+  singlePassImageRankByPost: Map<number, number> | null;
 }
 
 function findImageMatchedPostIdsForToken(
@@ -458,6 +482,11 @@ function findImageMatchedPostIdsForToken(
   } = {}
 ): TokenImageMatchResult {
   const matchedPostIds = new Set<number>();
+  const { filenames, truncated } = filenameMatch;
+  const scope = options.restrictToPostIds;
+  const limited = truncated && scope && scope.size <= SCOPED_IMAGE_POST_LIMIT;
+  const single = options.singleTokenQuery;
+  const singlePassImageRankByPost = single === undefined ? null : new Map<number, number>();
 
   // The dictionary is already lowercased. Use the same literal search as scoring:
   // LIKE stops at embedded NULs that can survive EXIF import.
@@ -476,7 +505,28 @@ function findImageMatchedPostIdsForToken(
     .all(token, token, token) as Array<{ id: number }>;
 
   const hasExifMatch = matchingExifDictRows.length > 0;
-  if (hasExifMatch) {
+  if (hasExifMatch && singlePassImageRankByPost && truncated && !scope) {
+    // The filename pass below sees every visible filename hit. Only EXIF hits
+    // can improve that maximum. Score both fields on the SAME member here.
+    const matches = database.prepare(`
+      WITH weighted AS MATERIALIZED (
+        SELECT id, (INSTR(camera_make, ?) > 0) * 26 + (INSTR(camera_model, ?) > 0) * 26
+                 + (INSTR(lens_model, ?) > 0) * 24 AS bonus
+        FROM search_exif_dict
+      )
+      SELECT DISTINCT pi.post_id AS postId, d.bonus + ${SINGLE_FILENAME_SCORE_SQL} AS rank
+      FROM weighted AS d
+      CROSS JOIN image_search_exif AS e ON e.exif_dict_id = d.id
+      CROSS JOIN post_items AS pi ON pi.image_id = e.image_id
+      CROSS JOIN images AS i ON i.id = pi.image_id
+      WHERE d.bonus > 0 AND i.is_deleted = 0 AND i.is_trashed = 0
+    `);
+    for (const row of matches.iterate(token, token, token, token, token) as Iterable<{ postId: number; rank: number }>) {
+      if (row.rank > (singlePassImageRankByPost.get(row.postId) ?? 0)) {
+        singlePassImageRankByPost.set(row.postId, row.rank);
+      }
+    }
+  } else if (hasExifMatch) {
     const exifDictIds = matchingExifDictRows.map((row) => row.id);
     if (options.restrictToPostIds && options.restrictToPostIds.size <= SCOPED_IMAGE_POST_LIMIT) {
       if (options.restrictToPostIds.size > 0) {
@@ -522,12 +572,6 @@ function findImageMatchedPostIdsForToken(
   }
 
   // 2. Bounded dictionary/FTS5 filename lookup with broad-token covering-index fallback.
-  const { filenames, truncated } = filenameMatch;
-  const scope = options.restrictToPostIds;
-  const limited = truncated && scope && scope.size <= SCOPED_IMAGE_POST_LIMIT;
-  const single = options.singleTokenQuery;
-  const singlePassFilenameRankByPost = single === undefined ? null : new Map<number, number>();
-
   if (limited && single === undefined) {
     // For multi-token queries the same-image check still runs later. Stop at the first hit here.
     const restricted = database.prepare(`
@@ -547,47 +591,60 @@ function findImageMatchedPostIdsForToken(
     }
   } else if (truncated || filenames.length > 0) {
     // Preserve selective dictionary lookup and avoid a full index scan for small filtered sets.
-    let from: string;
-    const params: string[] = single === undefined ? [] : [single, single];
+    const rank = single === undefined ? '' : `, ${SINGLE_FILENAME_SCORE_SQL} AS rank`;
+    const select = `SELECT DISTINCT pi.post_id AS postId${rank}`;
+    let sql: string;
+    let params: string[] = single === undefined ? [] : [single, single];
     if (!truncated) {
-      from = `FROM json_each(?) AS fn
+      sql = `${select} FROM json_each(?) AS fn
         CROSS JOIN images AS i INDEXED BY idx_images_filename_lc_visible
           ON LOWER(i.filename) = fn.value AND i.is_deleted = 0 AND i.is_trashed = 0
         CROSS JOIN post_items AS pi ON pi.image_id = i.id`;
       params.push(JSON.stringify(filenames));
     } else if (limited) {
-      from = `FROM json_each(?) AS p
+      sql = `${select} FROM json_each(?) AS p
         CROSS JOIN post_items AS pi ON pi.post_id = CAST(p.value AS INTEGER)
         CROSS JOIN images AS i ON i.id = pi.image_id
         WHERE i.is_deleted = 0 AND i.is_trashed = 0 AND INSTR(LOWER(i.filename), ?) > 0`;
       params.push(JSON.stringify([...scope]), token);
+    } else if (single !== undefined && !scope && isDenseFilenameToken(database, token)) {
+      // One visible containment hit per post suffices for the base score. Only
+      // exact/prefix hits can beat it, and those use an indexed prefix range.
+      sql = `
+        SELECT p.id AS postId, 158 AS rank FROM posts AS p WHERE EXISTS (
+          SELECT 1 FROM post_items AS pi
+          CROSS JOIN images AS i ON i.id = pi.image_id
+          WHERE pi.post_id = p.id AND i.is_deleted = 0 AND i.is_trashed = 0
+            AND INSTR(LOWER(i.filename), ?) > 0
+        )
+        UNION ALL
+        ${select} FROM images AS i INDEXED BY idx_images_filename_lc_visible
+        CROSS JOIN post_items AS pi ON pi.image_id = i.id
+        WHERE i.is_deleted = 0 AND i.is_trashed = 0 AND LOWER(i.filename) >= ? AND LOWER(i.filename) < ?`;
+      // Explicit bounds keep the expression index usable for numeric prefixes too.
+      const end = token.slice(0, -1) + String.fromCharCode(token.charCodeAt(token.length - 1) + 1);
+      params = [token, single, single, token, end];
     } else {
-      from = `FROM images AS i INDEXED BY idx_images_filename_lc_visible
+      sql = `${select} FROM images AS i INDEXED BY idx_images_filename_lc_visible
         CROSS JOIN post_items AS pi ON pi.image_id = i.id
         WHERE i.is_deleted = 0 AND i.is_trashed = 0 AND INSTR(LOWER(i.filename), ?) > 0`;
       params.push(token);
     }
 
-    // A single keyword has at most three filename scores per post. Only EXIF hits require
-    // rescoring the images together, since both contributions must come from the same image.
-    const rank = single === undefined ? '' : `,
-      CASE WHEN LOWER(i.filename) = ? THEN 258
-           WHEN INSTR(LOWER(i.filename), ?) = 1 THEN 198
-           ELSE 158 END AS rank`;
-    const matches = database.prepare(`SELECT DISTINCT pi.post_id AS postId${rank} ${from}`);
+    const matches = database.prepare(sql);
     for (const row of matches.iterate(...params) as Iterable<{ postId: number; rank?: number }>) {
       if ((scope && !scope.has(row.postId)) || matchedPostIds.has(row.postId)) continue;
-      if (!singlePassFilenameRankByPost || row.rank === undefined) {
+      if (!singlePassImageRankByPost || row.rank === undefined) {
         matchedPostIds.add(row.postId);
-      } else if (row.rank > (singlePassFilenameRankByPost.get(row.postId) ?? 0)) {
-        singlePassFilenameRankByPost.set(row.postId, row.rank);
+      } else if (row.rank > (singlePassImageRankByPost.get(row.postId) ?? 0)) {
+        singlePassImageRankByPost.set(row.postId, row.rank);
       }
     }
-    if (singlePassFilenameRankByPost) {
-      for (const id of singlePassFilenameRankByPost.keys()) matchedPostIds.add(id);
+    if (singlePassImageRankByPost) {
+      for (const id of singlePassImageRankByPost.keys()) matchedPostIds.add(id);
     }
   }
-  return { matchedPostIds, hasExifMatch, singlePassFilenameRankByPost };
+  return { matchedPostIds, hasExifMatch, singlePassImageRankByPost };
 }
 
 function computeBestImageRankStreamingSql(
@@ -946,7 +1003,7 @@ export function searchVisiblePostMatches(
   let candidatePostIds: Set<number> | null = restrictToPostIds ? new Set(restrictToPostIds) : null;
   const anyImageMatchedPostIds = new Set<number>();
   const exifMatchedTokenIndices = new Set<number>();
-  let singlePassFilenameRankByPost: Map<number, number> | null = null;
+  let singlePassImageRankByPost: Map<number, number> | null = null;
   // SQLite LIKE can truncate a pattern at NUL. Keep the full INSTR verification in that case.
   const isSingleExactTokenQuery =
     normalizedTokens.length === 1 && normalizedQuery === normalizedTokens[0] && !normalizedQuery.includes('\0');
@@ -1029,8 +1086,8 @@ export function searchVisiblePostMatches(
     if (imageMatchResult.hasExifMatch) {
       exifMatchedTokenIndices.add(i);
     }
-    if (imageMatchResult.singlePassFilenameRankByPost) {
-      singlePassFilenameRankByPost = imageMatchResult.singlePassFilenameRankByPost;
+    if (imageMatchResult.singlePassImageRankByPost) {
+      singlePassImageRankByPost = imageMatchResult.singlePassImageRankByPost;
     }
     for (const postId of imageMatchResult.matchedPostIds) {
       tokenPostIds.add(postId);
@@ -1251,7 +1308,7 @@ export function searchVisiblePostMatches(
       unmatchedTokensAtPostLevel,
       needsImageInspection
     });
-    if (needsImageInspection && !singlePassFilenameRankByPost?.has(row.postId)) {
+    if (needsImageInspection && !singlePassImageRankByPost?.has(row.postId)) {
       postsNeedingImageScan.push(row.postId);
     }
   }
@@ -1268,7 +1325,7 @@ export function searchVisiblePostMatches(
   const matches: MediaSearchMatch[] = [];
   for (const [postId, state] of postState) {
     if (state.needsImageInspection) {
-      const bestImageRank = singlePassFilenameRankByPost?.get(postId) ?? bestImageRankByPost.get(postId);
+      const bestImageRank = singlePassImageRankByPost?.get(postId) ?? bestImageRankByPost.get(postId);
       if (bestImageRank === undefined) {
         // Multi-token mismatch: no single image row satisfied the unmatched tokens,
         // or the post had 0 post_items.

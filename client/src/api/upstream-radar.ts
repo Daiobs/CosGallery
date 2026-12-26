@@ -419,6 +419,7 @@ export interface UpstreamRadarOverviewItem {
   lastModifiedGmt: string | null;
   lastUpdateNote: string | null;
   lastSyncedAt: string | null;
+  lastUnparsedLineCount?: number;
   circuitBreakerTripped: boolean;
   circuitBreakerReason: string | null;
   counts: CreatorReconciliationCounts;
@@ -789,6 +790,7 @@ export interface RetryUpstreamStagingTasksResult {
 
 export interface UpstreamStagingBatchView {
   id: string;
+  cancelVersion?: string;
   cloudRootPath: string;
   topologyMode: 'batch_flat_source' | 'batch_nested_source' | 'flat_per_source';
   localUnpackInboxRoot: string;
@@ -1042,12 +1044,13 @@ export async function createOrAppendUpstreamStagingBatch(payload: {
 }
 
 export async function cancelUpstreamStagingBatch(
-  batchId: string
+  batchId: string,
+  expectedVersion: string
 ): Promise<CancelUpstreamStagingBatchResult> {
   return requestJson(`/api/admin/upstream-radar/staging/batches/${encodeURIComponent(batchId)}/cancel`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: '{}'
+    body: JSON.stringify({ expectedVersion })
   });
 }
 
@@ -1064,9 +1067,14 @@ export async function retryUpstreamStagingTasks(payload: {
   });
 }
 
-export async function cancelUpstreamStagingTasks(payload: {
+export interface UpstreamStagingTaskSelection {
   taskIds: number[];
-}): Promise<{ cancelledCount: number; batchIds: string[] }> {
+  expectedTasks: Record<number, Pick<UpstreamStagingAttentionTask, 'status' | 'attemptCount' | 'updatedAt' | 'failureStage'> & {
+    intentAt: string | null;
+  }>;
+}
+
+export async function cancelUpstreamStagingTasks(payload: UpstreamStagingTaskSelection): Promise<{ cancelledCount: number; batchIds: string[] }> {
   return requestJson('/api/admin/upstream-radar/staging/tasks/cancel', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1074,8 +1082,7 @@ export async function cancelUpstreamStagingTasks(payload: {
   });
 }
 
-export async function resolveUpstreamStagingIntentTasks(payload: {
-  taskIds: number[];
+export async function resolveUpstreamStagingIntentTasks(payload: UpstreamStagingTaskSelection & {
   resolution: UnresolvedIntentResolution;
   note?: string;
 }): Promise<ResolveUnresolvedIntentTasksResult> {

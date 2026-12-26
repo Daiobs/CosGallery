@@ -1,8 +1,27 @@
 import { describe, expect, it } from 'vitest';
 
-import { countFeedBursts, diversifyFeedCandidates, listMonthDayKeysAroundDate } from '../src/utils/feed-utils.js';
+import { countFeedBursts, diversifyFeedCandidates, listMonthDayKeysAroundDate, listRediscoverPage } from '../src/utils/feed-utils.js';
 
 describe('feed diversification', () => {
+  it('keeps one rediscover order across window boundaries, page sizes and the old 2400-item cap', () => {
+    const source = Array.from({ length: 2507 }, (_, id) => ({
+      id, folderId: Math.floor(id / 7) % 9, sortTimestamp: 5000 - id, takenAt: null
+    }));
+    const read = (start: number, size: number) => source.slice(start, start + size);
+    const all = listRediscoverPage(0, source.length, read);
+    expect(new Set(all.map(item => item.id))).toEqual(new Set(source.map(item => item.id)));
+    expect(all.slice(0, 2).map(item => item.folderId)).toEqual([0, 1]);
+    for (const size of [17, 18, 50]) {
+      const ids: number[] = [];
+      for (let offset = 0; offset < source.length; offset += size) {
+        ids.push(...listRediscoverPage(offset, size, read).map(item => item.id));
+      }
+      expect(ids).toEqual(all.map(item => item.id));
+    }
+    expect(listRediscoverPage(2507, 18, read)).toEqual([]);
+    expect(listRediscoverPage(0, 18, () => [])).toEqual([]);
+  });
+
   it('spreads bursty runs from the same folder across the feed', () => {
     const items = [
       { id: 1, folderId: 10, sortTimestamp: 600_000, takenAt: 600_000 },

@@ -430,7 +430,7 @@ export function evaluateParseCircuitBreaker(
   if (totalLines >= 5 && unparsedRate > 0.1) {
     return {
       tripped: true,
-      reason: `解析熔断：未解析行占比 ${(unparsedRate * 100).toFixed(1)}%（${unparsedCount}/${totalLines} > 10%），已拒写并保留旧快照。`,
+      reason: `解析熔断：未解析行占比 ${(unparsedRate * 100).toFixed(1)}%（${unparsedCount}/${totalLines} > 10%），本次未更新条目。`,
       unparsedRate,
       dropRatio
     };

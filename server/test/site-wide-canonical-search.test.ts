@@ -1117,21 +1117,90 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
       database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL
     });
     const expected = [[filenameOnly, 258], [combined, 234], [separate, 198], [exifOnly, 76]];
-    expect(search().map(row => [row.postId, row.searchRank])).toEqual(expected);
-
-    // Repeat through the broad filename fallback. No additional media is required.
-    database.exec(`
-      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
-      INSERT INTO search_filename_dict(filename_lc) SELECT 'photon-' || i FROM n
-    `);
     const { rescanned, spy } = traceImageRescans(database);
     try {
       expect(search().map(row => [row.postId, row.searchRank])).toEqual(expected);
       expect(rescanned).not.toContain(filenameOnly);
       expect(rescanned.sort()).toEqual([separate, combined, exifOnly].sort());
+      rescanned.length = 0;
+
+      // Repeat through the broad filename fallback. No additional media is required.
+      database.exec(`
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
+        INSERT INTO search_filename_dict(filename_lc) SELECT 'photon-' || i FROM n
+      `);
+      expect(search().map(row => [row.postId, row.searchRank])).toEqual(expected);
+      expect(rescanned).toEqual([]);
+      // A hidden member cannot contribute either score, even when its EXIF still matches.
+      database.prepare("UPDATE images SET is_trashed=1 WHERE filename='frame-photon-two.jpg'").run();
+      expect(search().find(row => row.postId === combined)?.searchRank).toBe(198);
+      expect(rescanned).toEqual([]);
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('keeps exact, prefix and inner scores when many current filenames contain the literal', async () => {
+    const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
+    const folder = repositories.folderRepository.upsert({ name: 'Lab', slug: 'lab', folderPath: 'Lab' });
+    const add = (id: number, filenames: string[]) => insertCarouselPost({
+      folderId: folder.id, sourcePath: 'Lab/' + id, filenames
+    });
+    const inner = add(1, ['img-zylith.jpg', 'other.jpg']);
+    const start = add(2, ['img-zylith2.jpg', 'ZYLITH-name.jpg']);
+    const exact = add(3, ['img-zylith3.png', 'zylith']);
+    add(4, ['img-ordinary.jpg', 'zylith-hidden.jpg']);
+    const database = db.connection;
+    database.prepare("UPDATE images SET is_deleted=1 WHERE filename='zylith-hidden.jpg'").run();
+    const search = (query: string) => searchVisiblePostMatches(query, {
+      database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL
+    }).map(row => [row.postId, row.searchRank]);
+    const expected = [[exact, 258], [start, 198], [inner, 158]];
+    expect(search('ZYLITH')).toEqual(expected);
+    database.exec(`
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
+      INSERT INTO search_filename_dict(filename_lc)
+      SELECT 'img-' || i || '-zylith-zylith*-zylith?-zylith[ab]-oldname' FROM n
+    `);
+    const spy = vi.spyOn(database, 'prepare');
+    try {
+      expect(search('zylith')).toEqual(expected);
+      expect(spy.mock.calls.some(([sql]) => sql.includes('LOWER(i.filename) >= ? AND LOWER(i.filename) < ?'))).toBe(true);
+      spy.mockClear();
+      // Neither old dictionary entries nor a common prefix justify the containment plan.
+      expect(search('img')).toHaveLength(4);
+      expect(search('oldname')).toEqual([]);
+      expect(spy.mock.calls.some(([sql]) => sql.includes('LOWER(i.filename) >= ? AND LOWER(i.filename) < ?'))).toBe(false);
+      // Pattern metacharacters are literal in a binary range.
+      database.exec("UPDATE images SET filename = filename || '-zylith*-zylith?-zylith[ab]' WHERE filename LIKE 'img-%'");
+      add(5, ['zylitha', 'plain.jpg']);
+      for (const literal of ['zylith*', 'zylith?', 'zylith[ab]']) {
+        const result = search(literal);
+        expect(result).toHaveLength(4);
+        expect(result.every(([, rank]) => rank === 158)).toBe(true);
+      }
+      expect(spy.mock.calls.some(([sql]) => sql.includes('LOWER(i.filename) >= ? AND LOWER(i.filename) < ?'))).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('bounds dense numeric prefixes without including the next number or hiding Unicode tails', async () => {
+    const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
+    const folder = repositories.folderRepository.upsert({ name: 'Lab', slug: 'lab', folderPath: 'Lab' });
+    const add = (label: string, tail: string) => insertCarouselPost({
+      folderId: folder.id, sourcePath: 'Lab/' + label, filenames: [label + '-series1.jpg', tail]
+    });
+    const exact = add('First', '1');
+    const prefix = add('Second', '1夏.jpg');
+    const inner = add('Third', '2');
+    const database = db.connection;
+    database.exec(`
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
+      INSERT INTO search_filename_dict(filename_lc) SELECT 'series1-' || i FROM n
+    `);
+    const result = searchVisiblePostMatches('1', { database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL });
+    expect(result.map(row => [row.postId, row.searchRank])).toEqual([[exact, 258], [prefix, 198], [inner, 158]]);
   });
 
   it('scores EXIF text past an embedded NUL consistently with filename and metadata-only matches', async () => {
@@ -1149,12 +1218,16 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     update.run(JSON.stringify({ cameraMake: 'x\0sony' }), 'sony-a.jpg');
     update.run(JSON.stringify({ cameraMake: 'sony' }), 'frame.jpg');
     update.run(JSON.stringify({ cameraMake: 'x\0sony' }), 'other.jpg');
-    const results = searchVisiblePostMatches('sony', {
+    const search = () => searchVisiblePostMatches('sony', {
       database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL
-    });
-    expect(results.map(row => [row.postId, row.searchRank])).toEqual([
-      [combined, 224], [filenameOnly, 198], [hiddenSuffix, 26], [exifOnly, 26]
-    ]);
+    }).map(row => [row.postId, row.searchRank]);
+    const expected = [[combined, 224], [filenameOnly, 198], [hiddenSuffix, 26], [exifOnly, 26]];
+    expect(search()).toEqual(expected);
+    database.exec(`
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
+      INSERT INTO search_filename_dict(filename_lc) SELECT 'sony-' || i FROM n
+    `);
+    expect(search()).toEqual(expected);
   });
 
   it('narrows a broad leading filename term without changing phrase scores or matched member positions', async () => {

@@ -213,6 +213,25 @@ describe.sequential('feed media preview trimming and on-demand post media hydrat
     expect(trashedRes.status).toBe(404);
   });
 
+  it('does not repeat or lose posts when a later rediscover page reaches another folder', () => {
+    const other = repos.folderRepository.upsert({ slug: 'bravo', name: 'Bravo', folderPath: 'bravo' });
+    const start = Date.UTC(2020, 0, 1);
+    const expected = Array.from({ length: 144 }, (_, i) => createCarouselPost(1, {
+      folderId: i < 72 ? ownerFolderId : other.id,
+      timestamp: start - Math.floor(i / 4) * 3_600_000 - i
+    }).id);
+    const readPage = (page: number) => gallery.getFeed(page, 18, 'rediscover');
+    const second = readPage(2).items.map(item => item.id);
+    const pages = Array.from({ length: 8 }, (_, i) => readPage(i + 1));
+    expect(pages.map(p => p.hasMore)).toEqual([true, true, true, true, true, true, true, false]);
+    expect(pages[1]!.items.map(item => item.id)).toEqual(second);
+    const ids = pages.flatMap(page => page.items.map(item => item.id));
+    expect(ids).toHaveLength(144);
+    expect(new Set(ids).size).toBe(144);
+    expect(new Set(ids)).toEqual(new Set(expected));
+    expect(readPage(9)).toMatchObject({ items: [], hasMore: false, total: 144 });
+  });
+
   it('does not hydrate discarded candidates in rediscover mode', () => {
     const oldBase = Date.now() - 240 * 24 * 60 * 60 * 1000;
     for (let i = 0; i < 15; i += 1) {
@@ -228,7 +247,7 @@ describe.sequential('feed media preview trimming and on-demand post media hydrat
 
     expect(candidateSpy).toHaveBeenCalled();
     for (const call of candidateSpy.mock.calls) {
-      expect(call[3]).toEqual({ hydrateMedia: false });
+      expect(call[3]).toEqual({ hydrateMedia: false, diversify: true });
     }
 
     // hydratePostItems called ONCE, strictly on the final 5-item page slice with maxItemsPerPost: 3

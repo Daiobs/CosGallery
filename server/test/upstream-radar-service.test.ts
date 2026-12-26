@@ -348,9 +348,12 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
 
       // 6. Circuit breaker: sudden HTML break (>30% drop) preserves all 5 snapshot entries intact!
       currentModifiedGmt = '2026-12-09T10:00:00';
-      currentPostHtml = '<p>NO.001 仅剩1条 [10P 10MB]</p>';
+      currentPostHtml = '<p>NO.001 仅剩1条 [10P 10MB]</p><p>新版排版说明</p>';
       const syncBroken = await service.syncSource('ecytt');
       expect(syncBroken.circuitOpenCount).toBe(1);
+      expect(service.getOverview('ecytt')[0]).toMatchObject({
+        lastUnparsedLineCount: 1, circuitBreakerTripped: true, counts: { totalActiveEntries: 5 }
+      });
       const snapshotCountAfterCircuit = (
         db.prepare('SELECT COUNT(*) AS n FROM upstream_catalog_entries WHERE is_active=1').get() as { n: number }
       ).n;
@@ -1008,7 +1011,7 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
         if (url.includes('include=')) {
           const ownedHtml =
             syncPhase === 1
-              ? '<p>NO.001 樱花和服 [20P]</p><p>NO.002 summer beach [20P]</p><p>NO.003 真正缺失老套 [30P]</p>'
+              ? '<p>NO.001 樱花和服 [20P]</p><p>NO.002 summer beach [20P]</p><p>NO.003 真正缺失老套 [30P]</p><p>排版说明</p>'
               : '<p>NO.001 樱花和服 [20P]</p><p>NO.002 summer beach [20P]</p><p>NO.003 真正缺失老套 [30P]</p><p>NO.004 今日全新发布 [40P 1V]</p>';
           return new Response(
             JSON.stringify([
@@ -1082,6 +1085,9 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
 
       // 3. Loose title recall moves embedded-NO ("Prefix NO.001 樱花和服") & case-variant ("Summer Beach" vs "summer beach")
       //    out of netMissing into likelyOwnedUnaccepted (manual review, canOneClickConfirm=false, canAssignDirectly=true)!
+      expect(service.getOverview().find((sub) => sub.creatorId === 1)).toMatchObject({
+        lastUnparsedLineCount: 1, circuitBreakerTripped: false, counts: { totalActiveEntries: 3, netMissing: 1 }
+      });
       const rec = service.getCreatorReconciliation(1, 'ecytt');
       expect(rec.localWorkCount).toBe(2);
       expect(rec.trackingGroup).toBe('owned');
@@ -1118,6 +1124,7 @@ describe('MVP-1A upstream radar: migration 000039, delayed Work invariant, legac
 
       syncPhase = 2;
       await service.syncSource('ecytt', { creatorId: 1, force: true });
+      expect(service.getOverview().find((sub) => sub.creatorId === 1)).not.toHaveProperty('lastUnparsedLineCount');
       const recAfterSync = service.getCreatorReconciliation(1, 'ecytt');
       // Old ignored NO.003 stays ignored; ONLY brand-new NO.004 is netMissing!
       expect(recAfterSync.counts.ignored).toBe(1);

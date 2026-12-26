@@ -317,7 +317,7 @@ export function createUpstreamRadarRouter(
     guardPersistentWrite('cancel upstream staging batch'),
     (req, res) => {
       const batchId = batchIdParam.parse(req.params.id);
-      res.json(currentStaging().cancelBatch(batchId));
+      res.json(currentStaging().cancelBatch(batchId, req.body));
     }
   );
 

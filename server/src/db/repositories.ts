@@ -14,6 +14,7 @@ import {
   canUseLegacyWorkVisibilitySql
 } from './work-visibility-predicate.js';
 import { getReelOriginalVersion, clearReelSourceVersionCache } from '../utils/reel-source-version.js';
+import { listRediscoverPage, type FeedOrderingItem } from '../utils/feed-utils.js';
 import type { ReelsOrientation } from '../utils/reels-utils.js';
 import { derivativeVersion, derivativeSourceVersion } from '../utils/derivative-version.js';
 import { tableExists, tableHasColumn } from './schema-compat.js';
@@ -83,6 +84,8 @@ export interface FeedReadOptions {
   hydrateMedia?: boolean;
   mediaPreviewLimit?: number;
 }
+
+type RediscoverReadOptions = FeedReadOptions & { diversify?: boolean };
 
 const boundDatabaseMethodCache = new WeakMap<DatabaseSync, Map<PropertyKey, { raw: unknown; bound: unknown }>>();
 
@@ -2540,14 +2543,14 @@ export const postRepository = {
     );
   },
 
-  listRediscoverCandidates(offset: number, limit: number, cutoffTimestamp: number, options: FeedReadOptions = {}): FeedPost[] {
+  listRediscoverCandidates(offset: number, limit: number, cutoffTimestamp: number, options: RediscoverReadOptions = {}): FeedPost[] {
     // Liked posts always precede unliked posts, each ordered by effective time DESC.
     // Querying the small likes table first lets the unliked slice stream directly
     // from idx_posts_visible_effective_time with zero temp B-tree sort.
     const excluded = buildNotInIntegerClause('posts.id', getExcludedFeedPostIds());
-    const likedIdRows = database.prepare(
+    const likedRows = database.prepare(
       `
-      SELECT posts.id
+      SELECT posts.id, posts.folder_id AS folderId, posts.sort_timestamp AS sortTimestamp, posts.taken_at AS takenAt
       FROM likes
       CROSS JOIN posts ON posts.id = likes.post_id
       CROSS JOIN folders ON folders.id = posts.folder_id
@@ -2555,18 +2558,15 @@ export const postRepository = {
         AND ${EFFECTIVE_FEED_TIME_SQL} <= ?
       ORDER BY ${EFFECTIVE_FEED_TIME_SQL} DESC, posts.sort_timestamp DESC, posts.id DESC
       `
-    ).all(...excluded.params, cutoffTimestamp) as Array<{ id: number }>;
-    const pickedIds: number[] = [];
-    if (offset < likedIdRows.length) {
-      const likedSlice = likedIdRows.slice(offset, offset + limit);
-      for (const row of likedSlice) pickedIds.push(row.id);
-    }
-    const remaining = limit - pickedIds.length;
-    if (remaining > 0) {
-      const unlikedOffset = Math.max(0, offset - likedIdRows.length);
+    ).all(...excluded.params, cutoffTimestamp) as unknown as FeedOrderingItem[];
+    const readWindow = (start: number, size: number) => {
+      const picked = likedRows.slice(start, start + size);
+      const remaining = size - picked.length;
+      if (remaining === 0) return picked;
+      const unlikedOffset = Math.max(0, start - likedRows.length);
       const unlikedRows = database.prepare(
         `
-        SELECT posts.id
+        SELECT posts.id, posts.folder_id AS folderId, posts.sort_timestamp AS sortTimestamp, posts.taken_at AS takenAt
         FROM posts
         CROSS JOIN folders ON folders.id = posts.folder_id
         WHERE posts.is_deleted = 0 AND posts.is_trashed = 0 AND ${NORMAL_FOLDER_ROLE_SQL}${excluded.sql}
@@ -2575,10 +2575,11 @@ export const postRepository = {
         ORDER BY ${EFFECTIVE_FEED_TIME_SQL} DESC, posts.sort_timestamp DESC, posts.id DESC
         LIMIT ? OFFSET ?
         `
-      ).all(...excluded.params, cutoffTimestamp, remaining, unlikedOffset) as Array<{ id: number }>;
-      for (const row of unlikedRows) pickedIds.push(row.id);
-    }
-    const posts = loadFeedPostsByOrderedIds(pickedIds);
+      ).all(...excluded.params, cutoffTimestamp, remaining, unlikedOffset) as unknown as FeedOrderingItem[];
+      return picked.concat(unlikedRows);
+    };
+    const rows = options.diversify ? listRediscoverPage(offset, limit, readWindow) : readWindow(offset, limit);
+    const posts = loadFeedPostsByOrderedIds(rows.map(row => row.id));
 
     return options.hydrateMedia === false
       ? posts.map((post) => ({ ...post, mediaItems: [] }))
@@ -4470,7 +4471,7 @@ export const imageRepository = {
     return postRepository.countRediscover(cutoffTimestamp);
   },
 
-  listRediscoverCandidates(offset: number, limit: number, cutoffTimestamp: number, options: FeedReadOptions = {}): FeedPost[] {
+  listRediscoverCandidates(offset: number, limit: number, cutoffTimestamp: number, options: RediscoverReadOptions = {}): FeedPost[] {
     return postRepository.listRediscoverCandidates(offset, limit, cutoffTimestamp, options);
   },
 

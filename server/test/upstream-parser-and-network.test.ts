@@ -453,6 +453,8 @@ describe('ecytt-parser: empirical 9-class edge cases & circuit breaker', () => {
     );
     expect(highUnparsed.tripped).toBe(true);
     expect(highUnparsed.unparsedRate).toBeCloseTo(0.2);
+    expect(highUnparsed.reason).toContain('本次未更新条目');
+    expect(highUnparsed.reason).not.toContain('保留旧快照');
   });
 });
 
