@@ -230,14 +230,14 @@ export function createUpstreamRadarRouter(
         : undefined;
     const refresh = req.query.refresh === undefined ? false : booleanQueryParam.parse(req.query.refresh);
     const radar = current();
-    const prepared = await radar.prepareRadarRead({ source: src, refresh });
+    await radar.prepareRadarRead({ source: src, refresh });
     res.json(
       radar.getPendingFeed({
         source: src,
         onlyNew,
         recentDays,
         refresh,
-        refreshPrepared: refresh && prepared,
+        refreshStarted: refresh,
         excludeInFlight
       })
     );

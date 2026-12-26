@@ -195,6 +195,18 @@ describe('upstream-radar HTTP routes: validation, error mapping & summary/config
         }
         expect(read).toHaveBeenCalledTimes(1);
 
+        // A newer generation can replace the one started by this HTTP refresh.
+        // Even when preparation gives up, the final read must not rotate it again.
+        const prepare = service.prepareRadarRead.bind(service);
+        vi.spyOn(service, 'prepareRadarRead').mockImplementationOnce(async options => {
+          await prepare(options);
+          return false;
+        });
+        const load = vi.spyOn(service as unknown as { loadRadarInputs(): unknown }, 'loadRadarInputs');
+        const replaced = await fetch(`${baseUrl}/api/admin/upstream-radar/pending-feed?source=ecytt&refresh=1`);
+        expect(replaced.status).toBe(200);
+        expect(load).toHaveBeenCalledTimes(1);
+
         const badCancelRes = await fetch(`${baseUrl}/api/admin/upstream-radar/staging/tasks/cancel`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

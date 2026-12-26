@@ -5583,13 +5583,17 @@ export class UpstreamRadarService {
     const scope = refresh ? undefined : validated;
     const ttl = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS;
     const managed = databaseManager.getOpenConnectionOrNull() === this.db;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const cache = getRadarReadCache(this.db, ttl, refresh && attempt === 0);
-      if (!cache || !tableExists(this.db, 'upstream_subscriptions')) return false;
+    let generation = getRadarReadCache(this.db, ttl, refresh);
+    let invalidations = 0;
+    while (generation && invalidations < 2) {
+      const cache = generation;
+      if (!tableExists(this.db, 'upstream_subscriptions')) return false;
       if (view === 'summary' && freshValue(cache.summary, Date.now())) return true;
-      if (cachedRadarSnapshot(cache, scope, Date.now())) return true;
-      if (!cache.loading) {
-        const loading = this.fillRadarCache(cache, ttl, scope, !scope || view === 'feed').finally(() => {
+      const existing = cachedRadarSnapshot(cache, scope, Date.now());
+      if (existing && (view !== 'feed' || existing.pendingCreators)) return true;
+      const joined = cache.loading;
+      if (!joined) {
+        const loading = this.fillRadarCache(cache, ttl, scope, !scope || view === 'feed', existing).finally(() => {
           delete cache.loading;
           UpstreamRadarService.activeOperations.delete(loading);
         });
@@ -5600,24 +5604,39 @@ export class UpstreamRadarService {
       if (this.db.isOpen === false || (managed && databaseManager.getOpenConnectionOrNull() !== this.db) || this.db.isTransaction) {
         throw new UpstreamRadarError('图库连接已变化，请重新加载。', 'DATABASE_UNAVAILABLE', 503);
       }
-      if (getRadarReadCache(this.db, ttl) === cache && cachedRadarSnapshot(cache, scope, Date.now())) return true;
+      // Waiting for another scope does not consume a retry. Only a write or
+      // refresh can discard work. A fill that outlives its TTL must not loop.
+      generation = getRadarReadCache(this.db, ttl);
+      if (generation !== cache) invalidations++;
+      else if (!joined) return Boolean(cachedRadarSnapshot(cache, scope, Date.now()));
     }
     // Sustained writes: let the normal synchronous reader compute from scratch.
     return false;
   }
 
   private async fillRadarCache(
-    cache: UpstreamDbReadCache, ttl: number, scope: string | undefined, withFeed: boolean
+    cache: UpstreamDbReadCache, ttl: number, scope: string | undefined, withFeed: boolean, existing?: RadarSnapshot
   ): Promise<void> {
     const expiresAt = Date.now() + ttl;
     let since = performance.now();
-    const { activeSubs, configBySource } = this.loadRadarInputs(scope);
+    const inputs = existing ? this.loadPendingInputs(existing.items) : this.loadRadarInputs(scope);
+    if (!inputs) {
+      if (existing) existing.pendingCreators = [];
+      return;
+    }
+    const { activeSubs, configBySource } = inputs;
     const steps = this.reconciliationSteps(activeSubs, configBySource, { view: withFeed ? 'feed' : 'overview' }, true);
     for (;;) {
       const step = steps.next();
       if (step.done) {
-        const value = this.buildRadarSnapshot(activeSubs, step.value, withFeed);
-        if (getRadarReadCache(this.db, ttl) === cache) this.cacheRadarSnapshot(cache, scope, { expiresAt, value });
+        if (existing) {
+          // Fill only the missing projection without extending the overview TTL.
+          const pending = this.buildBasePendingFeedCreators(activeSubs, step.value, this.loadScheduledStagingTaskMap());
+          if (getRadarReadCache(this.db, ttl) === cache) existing.pendingCreators = pending;
+        } else {
+          const value = this.buildRadarSnapshot(activeSubs, step.value, withFeed);
+          if (getRadarReadCache(this.db, ttl) === cache) this.cacheRadarSnapshot(cache, scope, { expiresAt, value });
+        }
         return;
       }
       if (performance.now() - since < 10) continue;
@@ -5705,11 +5724,11 @@ export class UpstreamRadarService {
 
   // A scoped overview may already be warm. Limit any follow-up to owned
   // subscriptions with pending entries, including their peers during matching.
-  private buildPendingFromOverview(items: UpstreamRadarOverviewItem[]): UpstreamPendingFeedCreatorGroup[] {
+  private loadPendingInputs(items: UpstreamRadarOverviewItem[]) {
     const targetSubIds = items
       .filter((item) => item.trackingGroup === 'owned' && item.counts.netMissing > 0)
       .map((item) => item.subscriptionId);
-    if (!targetSubIds.length) return [];
+    if (!targetSubIds.length) return;
     const configBySource = new Map(this.listSources().map((s) => [s.source, s]));
     const targetSubs: SubscriptionRow[] = [];
     for (const chunk of chunkArray(targetSubIds, SQLITE_IN_CHUNK_SIZE)) {
@@ -5725,11 +5744,14 @@ export class UpstreamRadarService {
         .all(...chunk) as unknown as SubscriptionRow[];
       targetSubs.push(...rows);
     }
-    const activeTargetSubs = targetSubs.filter((sub) => Boolean(getUpstreamAdapter(sub.source)));
-    const batchResults = this.reconcileSubscriptionsBatch(activeTargetSubs, configBySource, {
-      view: 'feed'
-    });
-    return this.buildBasePendingFeedCreators(activeTargetSubs, batchResults, this.loadScheduledStagingTaskMap());
+    return { activeSubs: targetSubs.filter((sub) => Boolean(getUpstreamAdapter(sub.source))), configBySource };
+  }
+
+  private buildPendingFromOverview(items: UpstreamRadarOverviewItem[]): UpstreamPendingFeedCreatorGroup[] {
+    const inputs = this.loadPendingInputs(items);
+    if (!inputs) return [];
+    const batchResults = this.reconcileSubscriptionsBatch(inputs.activeSubs, inputs.configBySource, { view: 'feed' });
+    return this.buildBasePendingFeedCreators(inputs.activeSubs, batchResults, this.loadScheduledStagingTaskMap());
   }
 
   private hasOtherSourceActiveSubscriptions(excludeSource: string): boolean {
@@ -6036,7 +6058,7 @@ export class UpstreamRadarService {
    * Shares the all-site reconciliation with getOverview() and getSummary().
    */
   getPendingFeed(
-    options: UpstreamPendingFeedOptions & { refreshPrepared?: boolean } = {},
+    options: UpstreamPendingFeedOptions & { refreshStarted?: boolean } = {},
     ttlMs = DEFAULT_UPSTREAM_SUMMARY_CACHE_TTL_MS
   ): UpstreamPendingFeedResult {
     if (!tableExists(this.db, 'upstream_subscriptions')) {
@@ -6063,7 +6085,7 @@ export class UpstreamRadarService {
     const nowMs = Date.now();
     // An HTTP reread may have already rotated the cache before yielding. Keep
     // its all-site scope and recheck the current version without rotating twice.
-    const cache = getRadarReadCache(this.db, ttlMs, options.refresh && !options.refreshPrepared);
+    const cache = getRadarReadCache(this.db, ttlMs, options.refresh && !options.refreshStarted);
     const snapshot = this.readRadarSnapshot(readSource, ttlMs, cache, true); // Request the pending projection on a miss.
     snapshot.pendingCreators ??= this.buildPendingFromOverview(snapshot.items);
     return this.filterPendingFeedCreators(snapshot.pendingCreators, {
