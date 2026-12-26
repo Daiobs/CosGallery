@@ -1229,17 +1229,21 @@ const manualDuplicateLocalWorkConflicts = computed(() => {
 
 watch(
   () => props.reconciliation,
-  (rec) => {
+  (rec, previous) => {
     showCreatorActionsMenu.value = false;
     showNetMissingMoreMenu.value = false;
     openEntryMenuId.value = null;
-    for (const k of Object.keys(confirmSelectedIds)) delete confirmSelectedIds[Number(k)];
+    // A background reread must not reselect a row the user excluded on another page.
+    if (!rec || !previous || rec.creatorId !== previous.creatorId ||
+        rec.source !== previous.source || rec.subscriptionId !== previous.subscriptionId) {
+      for (const k of Object.keys(confirmSelectedIds)) delete confirmSelectedIds[Number(k)];
+    }
     for (const k of Object.keys(manualSelectedIds)) delete manualSelectedIds[Number(k)];
     for (const k of Object.keys(stagingSelectedIds)) delete stagingSelectedIds[Number(k)];
     if (!rec) return;
     for (const item of rec.buckets.likelyOwnedUnaccepted) {
       if (item.canOneClickConfirm && item.recommendedLocalWorkId !== null) {
-        confirmSelectedIds[item.entryId] = true;
+        confirmSelectedIds[item.entryId] ??= true;
       }
     }
   },
