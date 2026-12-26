@@ -549,69 +549,39 @@ function findImageMatchedPostIdsForToken(
   }
 
   // 2. Bounded dictionary/FTS5 filename lookup with broad-token covering-index fallback.
-  // When this is a single-token query with zero EXIF matches, compute both matched post IDs
-  // and exact MAX(filenameRank) in one pass over idx_images_filename_lc_visible (no table heap fetch).
   const { filenames, truncated } = findMatchingFilenames(database, token);
-  const canSinglePassFilenameRank =
-    options.singleTokenQuery !== undefined &&
-    !hasExifMatch &&
-    !options.restrictToPostIds;
-
-  if (canSinglePassFilenameRank) {
+  if (options.singleTokenQuery !== undefined && !options.restrictToPostIds) {
+    // Only posts already matched by EXIF need per-image scoring. A filename and
+    // EXIF on different images must never contribute to one combined score.
     const singlePassFilenameRankByPost = new Map<number, number>();
-    const q = options.singleTokenQuery!;
-    if (!truncated && filenames.length > 0) {
-      const rankStmt = database.prepare(
-        `
-        SELECT
-          pi.post_id AS postId,
-          MAX(
-            CASE
-              WHEN LOWER(i.filename) = ? THEN 258
-              WHEN INSTR(LOWER(i.filename), ?) = 1 THEN 198
-              ELSE 158
-            END
-          ) AS bestRank
-        FROM json_each(?) AS fn
-        CROSS JOIN images AS i INDEXED BY idx_images_filename_lc_visible
-          ON LOWER(i.filename) = fn.value AND i.is_deleted = 0 AND i.is_trashed = 0
-        CROSS JOIN post_items AS pi ON pi.image_id = i.id
-        GROUP BY pi.post_id
-        `
-      );
-      for (const row of rankStmt.iterate(q, q, JSON.stringify(filenames)) as Iterable<{
-        postId: number;
-        bestRank: number;
-      }>) {
-        matchedPostIds.add(row.postId);
-        singlePassFilenameRankByPost.set(row.postId, row.bestRank);
+    if (truncated || filenames.length > 0) {
+      const from = truncated
+        ? `FROM images AS i INDEXED BY idx_images_filename_lc_visible
+           CROSS JOIN post_items AS pi ON pi.image_id = i.id
+           WHERE i.is_deleted = 0 AND i.is_trashed = 0 AND INSTR(LOWER(i.filename), ?) > 0`
+        : `FROM json_each(?) AS fn
+           CROSS JOIN images AS i INDEXED BY idx_images_filename_lc_visible
+             ON LOWER(i.filename) = fn.value AND i.is_deleted = 0 AND i.is_trashed = 0
+           CROSS JOIN post_items AS pi ON pi.image_id = i.id`;
+      // At most three tiers per post. Avoid sorting every matching media row for GROUP BY.
+      const ranks = database.prepare(`
+        SELECT DISTINCT pi.post_id AS postId,
+          CASE
+            WHEN LOWER(i.filename) = ? THEN 258
+            WHEN INSTR(LOWER(i.filename), ?) = 1 THEN 198
+            ELSE 158
+          END AS rank
+        ${from}
+      `);
+      const query = options.singleTokenQuery;
+      const keys = truncated ? token : JSON.stringify(filenames);
+      for (const row of ranks.iterate(query, query, keys) as Iterable<{ postId: number; rank: number }>) {
+        if (matchedPostIds.has(row.postId)) continue;
+        if (row.rank > (singlePassFilenameRankByPost.get(row.postId) ?? 0)) {
+          singlePassFilenameRankByPost.set(row.postId, row.rank);
+        }
       }
-    } else if (truncated) {
-      const rankStmt = database.prepare(
-        `
-        SELECT
-          pi.post_id AS postId,
-          MAX(
-            CASE
-              WHEN LOWER(i.filename) = ? THEN 258
-              WHEN INSTR(LOWER(i.filename), ?) = 1 THEN 198
-              ELSE 158
-            END
-          ) AS bestRank
-        FROM images AS i INDEXED BY idx_images_filename_lc_visible
-        CROSS JOIN post_items AS pi ON pi.image_id = i.id
-        WHERE i.is_deleted = 0 AND i.is_trashed = 0
-          AND INSTR(LOWER(i.filename), ?) > 0
-        GROUP BY pi.post_id
-        `
-      );
-      for (const row of rankStmt.iterate(q, q, token) as Iterable<{
-        postId: number;
-        bestRank: number;
-      }>) {
-        matchedPostIds.add(row.postId);
-        singlePassFilenameRankByPost.set(row.postId, row.bestRank);
-      }
+      for (const id of singlePassFilenameRankByPost.keys()) matchedPostIds.add(id);
     }
     return { matchedPostIds, hasExifMatch, singlePassFilenameRankByPost };
   }
@@ -1331,26 +1301,24 @@ export function searchVisiblePostMatches(
       unmatchedTokensAtPostLevel,
       needsImageInspection
     });
-    if (needsImageInspection) {
+    if (needsImageInspection && !singlePassFilenameRankByPost?.has(row.postId)) {
       postsNeedingImageScan.push(row.postId);
     }
   }
 
-  const bestImageRankByPost = singlePassFilenameRankByPost
-    ? singlePassFilenameRankByPost
-    : computeBestImageRankStreamingSql(
-        database,
-        postsNeedingImageScan,
-        postState,
-        normalizedQuery,
-        normalizedTokens,
-        exifMatchedTokenIndices
-      );
+  const bestImageRankByPost = computeBestImageRankStreamingSql(
+    database,
+    postsNeedingImageScan,
+    postState,
+    normalizedQuery,
+    normalizedTokens,
+    exifMatchedTokenIndices
+  );
 
   const matches: MediaSearchMatch[] = [];
   for (const [postId, state] of postState) {
     if (state.needsImageInspection) {
-      const bestImageRank = bestImageRankByPost.get(postId);
+      const bestImageRank = singlePassFilenameRankByPost?.get(postId) ?? bestImageRankByPost.get(postId);
       if (bestImageRank === undefined) {
         // Multi-token mismatch: no single image row satisfied the unmatched tokens,
         // or the post had 0 post_items.

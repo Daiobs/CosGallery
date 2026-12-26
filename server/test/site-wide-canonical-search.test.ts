@@ -947,6 +947,52 @@ describe.sequential('site-wide canonical creator, alias, and display_title searc
     }
   });
 
+  it('ranks single-token hits on the same image without rescanning filename-only posts for unrelated EXIF', async () => {
+    const { searchVisiblePostMatches } = await import('../src/db/media-search.js');
+    const folder = repositories.folderRepository.upsert({ name: 'Lab', slug: 'lab', folderPath: 'Lab' });
+    const add = (sourcePath: string, filenames: string[]) =>
+      insertCarouselPost({ folderId: folder.id, sourcePath, filenames });
+    const filenameOnly = add('Lab/File', ['frame-photon.jpg', 'photon-front.jpg', 'photon']);
+    const separate = add('Lab/Split', ['photon-side.jpg', 'body.jpg']);
+    const combined = add('Lab/Pair', ['photon-other.jpg', 'frame-photon-two.jpg']);
+    const exifOnly = add('Lab/Device', ['last.jpg', 'device.jpg']);
+    const database = db.connection;
+    database.prepare("UPDATE images SET exif_json = ? WHERE filename IN ('body.jpg','device.jpg','frame-photon-two.jpg')")
+      .run(JSON.stringify({ cameraMake: 'Photon', cameraModel: 'Photon X', lensModel: 'Photon' }));
+    const search = () => searchVisiblePostMatches('photon', {
+      database, visiblePostWhereSql: repositories.VISIBLE_POST_WHERE_SQL
+    });
+    const expected = [[filenameOnly, 258], [combined, 234], [separate, 198], [exifOnly, 76]];
+    expect(search().map(row => [row.postId, row.searchRank])).toEqual(expected);
+
+    // Repeat through the broad filename fallback. No additional media is required.
+    database.exec(`
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2001)
+      INSERT INTO search_filename_dict(filename_lc) SELECT 'photon-' || i FROM n
+    `);
+    const prepare = database.prepare.bind(database);
+    const rescanned: number[] = [];
+    const spy = vi.spyOn(database, 'prepare').mockImplementation(sql => {
+      const statement = prepare(sql);
+      if (sql.includes('LEFT JOIN image_search_exif') && sql.includes('AS bestRank')) {
+        const iterate = statement.iterate.bind(statement);
+        vi.spyOn(statement, 'iterate').mockImplementation((...params) => {
+          const ids = params.find(value => typeof value === 'string' && value.startsWith('['));
+          if (typeof ids === 'string') rescanned.push(...JSON.parse(ids));
+          return iterate(...params);
+        });
+      }
+      return statement;
+    });
+    try {
+      expect(search().map(row => [row.postId, row.searchRank])).toEqual(expected);
+      expect(rescanned).not.toContain(filenameOnly);
+      expect(rescanned.sort()).toEqual([separate, combined, exifOnly].sort());
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('[PR52-P2-2] pushes restrictToPostIds down into EXIF SQL lookup for multi-token creator + EXIF queries', async () => {
     const targetFolder = repositories.folderRepository.upsert({
       name: 'AlphaExifCreator',
