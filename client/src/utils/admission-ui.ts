@@ -2,6 +2,15 @@ import type { AdmissionAction, AdmissionActionKind, AdmissionItem, AdmissionWork
 
 export interface AdmissionEntry { item:AdmissionItem; action:AdmissionAction; batchId?:string }
 
+export function focusAdmissionPeer(scope: HTMLElement | null) {
+  const row = scope?.querySelector<HTMLElement>('.review-row.focused-peer');
+  if (!row?.isConnected) return;
+  if (row instanceof HTMLDetailsElement) row.open = true;
+  const target = row instanceof HTMLDetailsElement ? row.querySelector('summary') : row;
+  target?.focus({ preventScroll: true });
+  row.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+}
+
 // A restored action or pending receipt can differ from the preview suggestion.
 // The cache supplies display details only, never the user's choice.
 export function admissionWorkTarget(item: AdmissionItem, action: AdmissionAction, cached?: AdmissionWork) {

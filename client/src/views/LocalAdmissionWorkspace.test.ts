@@ -1516,12 +1516,20 @@ describe('independent multi-creator admission workspace',()=>{
     // Mark dup-p1 new so it moves out of 'pending' (where dup-p2 stays on Page 1),
     // and in the 'all' tab dup-p1 sits at index 22 -> Page 2!
     await wrapper.get('[data-test=admission-item-dup-p1] select').setValue('new');
-    // Jump from Page 1 of 'pending' tab to dup-p1 (Page 2 of 'all' tab)
-    await wrapper.get('[data-item-key="dup-p2"] [data-test=jump-peer]').trigger('click');
-    await flushPromises();
-    expect(wrapper.find('[data-item-key="dup-p1"]').exists()).toBe(true);
-    expect(wrapper.get('[data-item-key="dup-p1"]').classes()).toContain('focused-peer');
-    expect(wrapper.get('.pagination').text()).toContain('第 2 / 2 页');
+    const host = wrapper.element;
+    document.body.appendChild(host);
+    try {
+      // Jump from Page 1 of 'pending' tab to dup-p1 (Page 2 of 'all' tab)
+      await wrapper.get('[data-item-key="dup-p2"] [data-test=jump-peer]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-item-key="dup-p1"]').exists()).toBe(true);
+      expect(wrapper.get('[data-item-key="dup-p1"]').classes()).toContain('focused-peer');
+      expect(wrapper.get('.pagination').text()).toContain('第 2 / 2 页');
+      expect(document.activeElement).toBe(wrapper.get('[data-item-key="dup-p1"]').element);
+      expect(vi.mocked(api.executeAdmissionCollection)).not.toHaveBeenCalled();
+    } finally {
+      host.remove();
+    }
   });
 
   it('PR-B B1 + RSI #2: discovers suspected ads in-flow, adds rule, refreshes draft without rescan, preserves manual choices on unchanged items, and resets ads-only item to defer', async () => {

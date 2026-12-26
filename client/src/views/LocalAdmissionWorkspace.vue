@@ -241,7 +241,7 @@
         <div class="review-statuses" role="group" aria-label="按处理状态筛选">
           <button v-for="status in reviewStatuses" :key="status.value" :data-test="`review-status-${status.value}`" :aria-pressed="reviewFilter===status.value" @click="reviewFilter=status.value">{{ status.label }} <span>{{ itemsLoading?'…':status.count }}</span></button>
         </div>
-        <div><div class="toolbar review-filters"><label>博主<select v-model="activeBatchId" data-test="review-creator"><option value="all">全部博主</option><option v-for="entry in collection.batches" :key="entry.id" :value="entry.id">{{ entry.creatorName }} · {{ pendingFor(entry.id) }} 待处理</option></select></label><label>目录类型<select v-model="group"><option value="all">全部目录</option><option v-for="(name,key) in admissionGroups" :key="key" :value="key">{{ name }}</option></select></label><label>核对原因<select v-model="issueFilter" data-test="review-issue-filter"><option v-for="(label,key) in admissionReviewIssueFilterLabels" :key="key" :value="key">{{ label }}</option></select></label><label>排序<select v-model="sortMode" data-test="review-sort-mode"><option v-for="(label,key) in admissionReviewSortLabels" :key="key" :value="key">{{ label }}</option></select></label><label>每页<select v-model.number="pageSize" data-test="review-page-size"><option :value="20">20 项</option><option :value="50">50 项</option><option :value="100">100 项</option></select></label><input v-model="reviewSearch" type="search" aria-label="搜索本批作品或博主" placeholder="搜索作品、原目录或博主" /></div>
+        <div ref="peerScope"><div class="toolbar review-filters"><label>博主<select v-model="activeBatchId" data-test="review-creator"><option value="all">全部博主</option><option v-for="entry in collection.batches" :key="entry.id" :value="entry.id">{{ entry.creatorName }} · {{ pendingFor(entry.id) }} 待处理</option></select></label><label>目录类型<select v-model="group"><option value="all">全部目录</option><option v-for="(name,key) in admissionGroups" :key="key" :value="key">{{ name }}</option></select></label><label>核对原因<select v-model="issueFilter" data-test="review-issue-filter"><option v-for="(label,key) in admissionReviewIssueFilterLabels" :key="key" :value="key">{{ label }}</option></select></label><label>排序<select v-model="sortMode" data-test="review-sort-mode"><option v-for="(label,key) in admissionReviewSortLabels" :key="key" :value="key">{{ label }}</option></select></label><label>每页<select v-model.number="pageSize" data-test="review-page-size"><option :value="20">20 项</option><option :value="50">50 项</option><option :value="100">100 项</option></select></label><input v-model="reviewSearch" type="search" aria-label="搜索本批作品或博主" placeholder="搜索作品、原目录或博主" /></div>
           <div v-if="!locked&&showBatchTriageBar" class="batch-triage-bar" data-test="batch-triage-bar" aria-label="人工批量草稿处置">
             <div class="toolbar">
               <button v-if="skipConflictCount>0" type="button" data-test="batch-skip-conflicts" @click="runBatchSkipConflicts">跳过目标路径冲突 ({{ skipConflictCount }})</button>
@@ -254,7 +254,7 @@
           </div>
           <p v-if="itemsLoading" role="status">读取目录摘要…</p>
           <p v-if="!itemsLoading&&!filteredReviewEntries.length" role="status">{{ reviewFilter==='pending'?(hasLaterCompletion?'当前筛选没有待处理项；后续已完成项目可通过上方入口查看，原历史不会再次执行。':'当前范围没有待处理项，可查看已选入库作品后统一确认。'):'没有符合筛选的目录。' }}</p>
-          <article v-for="row in visibleReviewEntries" :key="`${row.context.batch.id}:${row.item.key}`" class="review-row" :class="{'focused-peer':focusedItemKey===`${row.context.batch.id}:${row.item.key}`}" :data-item-key="row.item.key">
+          <article v-for="row in visibleReviewEntries" :key="`${row.context.batch.id}:${row.item.key}`" class="review-row" tabindex="-1" :class="{'focused-peer':focusedItemKey===`${row.context.batch.id}:${row.item.key}`}" :data-item-key="row.item.key">
             <div class="heading"><strong>{{ row.context.batch.creatorName }}</strong><span class="hint">{{ isAdmissionCompletedLater(row.item)?'后续已完成':admissionActionLabels[row.context.actions[row.item.key].action] }}</span></div>
             <AdmissionItemEditor v-model="row.context.actions[row.item.key]" :item="row.item" :creator-id="row.context.batch.creatorId" :batch-id="row.context.batch.id" :peers="entriesFor(row.context)" :selected-work="admissionWorkTarget(row.item,row.context.actions[row.item.key],row.context.works[row.item.key])?.work" :locked="locked" :accept-existing-version="acceptsExistingVersion(row.context.batch.id)" :recycle-ads="recyclesAds(row.context.batch.id)" @select-work="row.context.works[row.item.key]=$event" @change="changeReviewItem(row)" @keep-skip-peers="handleKeepSkipPeers(row)" @focus-peer="handleFocusPeer(row.context.batch.id,$event)" />
           </article>
@@ -324,7 +324,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed,onActivated,onDeactivated,onBeforeUnmount,reactive,ref,watch } from 'vue';
+import { computed,nextTick,onActivated,onDeactivated,onBeforeUnmount,reactive,ref,watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { vAdmissionDialog } from '../utils/admission-dialog';
 import { admissionScopeQuery, useAdmissionRoute } from '../utils/admission-route';
@@ -348,7 +348,7 @@ import { carryRefreshedChoices,clearAdmissionDraft,lastAdmissionCollection,remem
 import { getAdmissionPipelineDirtyVersion,notifyAdmissionPipelineUpdated,sharedAdmissionPipelineState } from '../utils/admission-pipeline-events';
 import { getAdvertisementRulesMutationStamp, subscribeAdvertisementRulesMutation } from '../utils/advertisement-rules-sync';
 import { carryRepreviewChoices,type RepreviewEntry } from '../utils/admission-repreview';
-import { admissionAction,admissionActionLabels,admissionGroups,admissionPayload,admissionWorkTarget,confirmAdmissionScope,isAdmissionCompletedLater,isAdmissionSelected,isAdmissionSafeCandidate,mediaSize,normalizeAdmissionScopeAction,validateAdmissionSelection,type AdmissionEntry } from '../utils/admission-ui';
+import { admissionAction,admissionActionLabels,admissionGroups,admissionPayload,admissionWorkTarget,confirmAdmissionScope,focusAdmissionPeer,isAdmissionCompletedLater,isAdmissionSelected,isAdmissionSafeCandidate,mediaSize,normalizeAdmissionScopeAction,validateAdmissionSelection,type AdmissionEntry } from '../utils/admission-ui';
 import {
   admissionDirectoryStatusLabels,
   admissionReviewIssueFilterLabels,
@@ -724,6 +724,7 @@ function handleKeepSkipPeers(row:ReviewRow){
   if(result.changed)invalidateConfirmation();
   notice.value=result.message;
 }
+const peerScope = ref<HTMLElement | null>(null);
 let suppressNextPageReset=false;
 function handleFocusPeer(batchId:string,peerKey:string){
   const findIdx=()=>filteredReviewEntries.value.findIndex(r=>r.context.batch.id===batchId&&r.item.key===peerKey);
@@ -741,6 +742,7 @@ function handleFocusPeer(batchId:string,peerKey:string){
   if(idx>=0){
     page.value=Math.floor(idx/pageSize.value)+1;
     focusedItemKey.value=`${batchId}:${peerKey}`;
+    void nextTick(() => focusAdmissionPeer(peerScope.value));
   }
 }
 function undoLastBatchOp(){
@@ -1408,7 +1410,7 @@ onBeforeUnmount(()=>{saveDraft();disposed=true;generation++;stopPoll();unsubscri
 .dir-filter-bar{justify-content:space-between;margin:.4rem 0}.dir-search{min-width:10rem;flex:1;max-width:18rem;font-size:.82rem;padding:.35rem .65rem}
 .dir-status{display:inline-block;margin-left:.45rem;font-size:.72rem;padding:.1rem .4rem;border-radius:.3rem;border:1px solid #8883;vertical-align:middle}.dir-status-new{border-color:#2c8a4b55;background:#2c8a4b14;color:#216b3a}.dir-status-in_gallery_disk{border-color:#8884;background:#8882;opacity:.8}.dir-status-title_exact{border-color:#aa773355;background:#eeaa1116;color:#996211}.dir-status-title_similar{border-color:#5b7fb855;background:#5b7fb814;color:#395a8f}.dir-hint{font-size:.72rem;opacity:.7}
 .batch-triage-bar{margin:.65rem 0;padding:.65rem .8rem;border:1px solid #8883;border-radius:.65rem;background:rgba(119,100,176,.05)}.batch-triage-bar .toolbar{margin:0 0 .3rem}.batch-triage-bar button{font-size:.82rem;padding:.4rem .7rem}.batch-triage-bar .undo-btn{border-color:#aa773355;color:#996211}
-.review-row.focused-peer{border-left:3px solid var(--accent,#7764b0);padding-left:.75rem;background:rgba(119,100,176,.04)}
+.review-row.focused-peer{scroll-margin-top:1rem;border-left:3px solid var(--accent,#7764b0);padding-left:.75rem;background:rgba(119,100,176,.04)}
 .waiting-settings-details{margin:.55rem 0;padding:.55rem .8rem;border:1px solid #8883;border-radius:.65rem;background:rgba(136,136,136,.03)}.waiting-settings-summary{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;font-size:.84rem;list-style:none}.waiting-settings-summary::-webkit-details-marker{display:none}.waiting-settings-summary code{font-size:.82rem;background:#8882;padding:.1rem .4rem;border-radius:.35rem;overflow-wrap:anywhere}.waiting-settings-toggle-hint{margin-left:auto;font-size:.78rem;color:var(--accent,#7764b0);font-weight:600}
 .unpacked-ready-banner{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;margin:.75rem 0;padding:.9rem 1.05rem;border:1px solid #2c8a4b55;border-left:4px solid #2c8a4b;border-radius:.75rem;background:#2c8a4b10}.unpacked-ready-banner.unpacked-ready-other-volume{border-color:#2563eb55;border-left-color:#2563eb;background:#2563eb0d}.unpacked-ready-main{display:grid;gap:.3rem;min-width:0;flex:1 1 20rem}.unpacked-ready-note{margin:.2rem 0 0;font-size:.8rem}
 .unpacked-ready-shortcut{display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex-wrap:wrap;margin:0 0 .9rem;padding:.7rem .95rem;border:1px solid #2c8a4b44;border-radius:.65rem;background:#2c8a4b10;font-size:.86rem}

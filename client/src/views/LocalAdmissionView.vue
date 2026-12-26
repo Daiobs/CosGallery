@@ -75,7 +75,7 @@
         <button type="button" :disabled="busy||itemsLoading||refreshing" @click="refreshBatch()">重新读取进度</button>
       </div>
       <p v-if="!active&&batch.parentCleanup" :class="batch.parentCleanup.status==='failed'?'error':'hint'" data-test="batch-parent-cleanup">{{ batch.parentCleanup.message }}</p>
-      <section v-if="batch.state === 'draft'" class="panel" aria-label="预览与确认">
+      <section v-if="batch.state === 'draft'" ref="peerScope" class="panel" aria-label="预览与确认">
         <h2>先处理需要判断的图集，再查看入库确认</h2><p class="selection-summary">{{ selectedCount }} 个选择入库 · {{ deferredCount }} 个本次暂缓 · {{ skippedCount }} 个本次跳过</p><details class="hint"><summary>如何核对作品边界和对应关系</summary><p>候选不是已批准关系。单博主旧入口默认暂缓，可集中选择未发现候选的作品。复杂目录只按选中目录作为一套，不自动拆合；已有人工选择不会被自动更改。</p></details>
         <p v-if="items.some(item => item.suggestedAction)" class="hint">已保留未变化项目的上次选择，仍需本次确认。发生变化或无法复用的项目暂缓，不会自动执行。</p>
         <div class="actions"><button :disabled="draftLocked || !undecidedSafeItems.length" @click="confirmNewGroup">选择未发现候选的作品</button><span v-if="undecidedSafeItems.length" class="hint" data-test="single-new-scope">本批 {{ undecidedSafeItems.length }} 项，含筛选外 {{ hiddenSafeCount }} 项</span><label>分组<select v-model="group"><option value="all">全部目录</option><option v-for="(label, key) in groups" :key="key" :value="key">{{ key }} · {{ label }}</option></select></label><label>核对原因<select v-model="issueFilter" data-test="single-issue-filter"><option v-for="(label, key) in admissionReviewIssueFilterLabels" :key="key" :value="key">{{ label }}</option></select></label><label>排序<select v-model="sortMode" data-test="single-sort-mode"><option v-for="(label, key) in admissionReviewSortLabels" :key="key" :value="key">{{ label }}</option></select></label></div>
@@ -106,7 +106,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, onBeforeUnmount, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onDeactivated, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { vAdmissionDialog } from '../utils/admission-dialog';
 import { admissionScopeQuery, useAdmissionRoute } from '../utils/admission-route';
@@ -119,7 +119,7 @@ import AdmissionBlockingBatchLink from '../components/AdmissionBlockingBatchLink
 import AdmissionErrorNotice from '../components/AdmissionErrorNotice.vue';
 import { admissionExecutionSummary, admissionItemPhase, admissionQueueNotice } from '../utils/admission-execution-display';
 
-import { admissionAction, admissionPayload, admissionWorkTarget, isAdmissionCompletedLater, isAdmissionSafeCandidate, validateAdmissionSelection } from '../utils/admission-ui';
+import { admissionAction, admissionPayload, admissionWorkTarget, focusAdmissionPeer, isAdmissionCompletedLater, isAdmissionSafeCandidate, validateAdmissionSelection } from '../utils/admission-ui';
 import { carryRefreshedChoices, type DraftEntry } from '../utils/admission-navigation';
 import { notifyAdmissionPipelineUpdated } from '../utils/admission-pipeline-events';
 import { getAdvertisementRulesMutationStamp, subscribeAdvertisementRulesMutation } from '../utils/advertisement-rules-sync';
@@ -357,6 +357,7 @@ function handleKeepSkipPeers(item: AdmissionItem) {
   if (result.changed) { confirmChecked.value = false; adsChecked.value = false; }
   notice.value = result.message;
 }
+const peerScope = ref<HTMLElement | null>(null);
 let suppressNextPageReset = false;
 function handleFocusPeer(peerKey: string) {
   let idx = filteredItems.value.findIndex(item => item.key === peerKey);
@@ -369,6 +370,7 @@ function handleFocusPeer(peerKey: string) {
   if (idx >= 0) {
     page.value = Math.floor(idx / pageSize) + 1;
     focusedItemKey.value = peerKey;
+    void nextTick(() => focusAdmissionPeer(peerScope.value));
   }
 }
 function changeReviewItem(item: AdmissionItem) {
@@ -732,6 +734,6 @@ onBeforeUnmount(()=>{disposed=true;mutationToken++;generation++;stopPoll();unsub
 .dir-filter-bar{justify-content:space-between;align-items:center}.dir-status-pills{display:flex;flex-wrap:wrap;gap:.4rem}.dir-status-pills button{font-size:.8rem;padding:.35rem .65rem;border-color:#8883;background:transparent}.dir-status-pills button[aria-pressed=true]{background:#7764b018;border-color:var(--accent,#7764b0);color:var(--accent,#7764b0)}.dir-search{min-width:10rem;flex:1;max-width:18rem;font-size:.82rem;padding:.4rem .65rem}
 .dir-status{display:inline-block;margin-left:.45rem;font-size:.72rem;padding:.1rem .4rem;border-radius:.3rem;border:1px solid #8883;vertical-align:middle}.dir-status-new{border-color:#2c8a4b55;background:#2c8a4b14;color:#216b3a}.dir-status-in_gallery_disk{border-color:#8884;background:#8882;opacity:.8}.dir-status-title_exact{border-color:#aa773355;background:#eeaa1116;color:#996211}.dir-status-title_similar{border-color:#5b7fb855;background:#5b7fb814;color:#395a8f}.dir-hint{font-size:.72rem;opacity:.7}
 .batch-triage-bar{margin:.65rem 0;padding:.65rem .8rem;border:1px solid #8883;border-radius:.65rem;background:rgba(119,100,176,.05)}.batch-triage-bar .actions{margin:0 0 .3rem}.batch-triage-bar button{font-size:.82rem;padding:.4rem .7rem}.batch-triage-bar .undo-btn{border-color:#aa773355;color:#996211}
-.review-row.focused-peer{border-left:3px solid var(--accent,#7764b0);padding-left:.75rem;background:rgba(119,100,176,.04)}
+.review-row.focused-peer{scroll-margin-top:1rem;border-left:3px solid var(--accent,#7764b0);padding-left:.75rem;background:rgba(119,100,176,.04)}
 @media(max-width:460px){.stage-actions{flex-direction:column;align-items:stretch;gap:.4rem}.stage-actions>button{width:100%}}
 </style>
