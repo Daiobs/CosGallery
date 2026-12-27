@@ -1929,6 +1929,72 @@ describe('UpstreamStagingView', () => {
     wrapper.unmount();
   });
 
+  it.each([
+    {
+      button: 'staged', resolution: 'mark_staged', resolvedCount: 2, skippedConflictCount: 1,
+      notice: '已人工核对并将2 条任务标为已暂存（保留原转存意图证据），随后可直接下载并安全解包。另跳过 1 条冲突项（对应条目已有其他活跃任务）。'
+    },
+    {
+      button: 'requeue', resolution: 'confirm_not_saved_requeue', resolvedCount: 1, skippedConflictCount: 2,
+      notice: '已确认未转存并将1 条任务重排为待转存。另跳过 2 条冲突项（对应条目已有其他活跃任务）。'
+    },
+    {
+      button: 'requeue', resolution: 'confirm_not_saved_requeue', resolvedCount: 3, skippedConflictCount: 0,
+      notice: '已确认未转存并将3 条任务重排为待转存。'
+    },
+    {
+      button: 'staged', resolution: 'mark_staged', resolvedCount: 0, skippedConflictCount: 3,
+      notice: '这 3 条任务未执行处置：对应条目已在其他活跃批次存在进行中任务（跳过 3 条冲突项）。'
+    },
+    {
+      button: 'cancel', resolution: 'confirm_cancel', resolvedCount: 3, skippedConflictCount: 0,
+      notice: '已确认未转存并将3 条任务移出本批（保留原意图审计记录），批次状态与追更红点已同步更新。'
+    }
+  ])('shows the bulk $button result after refresh ($resolvedCount resolved, $skippedConflictCount skipped)', async ({
+    button, resolution, resolvedCount, skippedConflictCount, notice
+  }) => {
+    const taskIds = [31, 32, 33];
+    const intentAt = '2026-12-27T09:10:00.000Z';
+    const selection = { status: 'failed', attemptCount: 1, intentAt, updatedAt: intentAt };
+    const batch = (ids: number[]) => ({
+      id: 'bulk', status: 'staging', maxCreators: 50, creatorCount: 1, creators: [],
+      counts: { total: ids.length, pending: 0, claimed: 0, staged: 0, downloaded: 0, unpacking: 0, unpacked: 0,
+        ingested: 0, failed: ids.length, cancelled: 0, unresolvedIntent: ids.length },
+      attentionTasks: ids.map(taskId => ({
+        ...selection, taskId, hasUnresolvedSaveIntent: true, expectedRemoteFilename: String(taskId), title: `合成任务 ${taskId}`
+      }))
+    });
+    // A new intent appears on refresh, so the number still visible is not the number skipped.
+    apiMocks.fetchUpstreamStagingBatches
+      .mockResolvedValueOnce({ batches: [batch(taskIds)] })
+      .mockResolvedValue({ batches: [batch([...taskIds.slice(resolvedCount), 34])] });
+    apiMocks.resolveUpstreamStagingIntentTasks.mockResolvedValueOnce({ resolution, resolvedCount, skippedConflictCount });
+    const { wrapper } = await mountStagingView();
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const broadcast = vi.fn();
+    window.addEventListener('cosgallery:admission-pipeline-updated', broadcast);
+    try {
+      await wrapper.get(`[data-test="resolve-intent-batch-${button}-bulk"]`).trigger('click');
+      await flushPromises();
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenCalledTimes(1);
+      expect(apiMocks.resolveUpstreamStagingIntentTasks).toHaveBeenCalledWith({
+        taskIds, expectedTasks: { 31: selection, 32: selection, 33: selection }, resolution
+      });
+      expect(apiMocks.fetchUpstreamStagingBatches).toHaveBeenCalledTimes(2);
+      expect(wrapper.find('[data-test="attention-task-intent-meta-34"]').exists()).toBe(true);
+      expect(broadcast).toHaveBeenCalledTimes(1);
+      expect(broadcast.mock.calls[0]![0].detail).toMatchObject({
+        sourceTab: 'staging', dirtyTabs: expect.arrayContaining(['radar']), reason: 'staging-intent-resolved'
+      });
+      expect(wrapper.get('[data-test="staging-drawer-notice"]').text()).toBe(notice);
+    } finally {
+      window.removeEventListener('cosgallery:admission-pipeline-updated', broadcast);
+      confirm.mockRestore();
+      wrapper.unmount();
+    }
+  });
+
   it('W16-B: reloads a changed intention without replaying the old decision or announcing success', async () => {
     const batch = (attemptCount: number, intentAt: string) => ({
       id: 'w16', cancelVersion: `batch-${attemptCount}`, status: 'staging', maxCreators: 50, creatorCount: 1, creators: [],

@@ -1000,12 +1000,16 @@ async function handleResolveIntentTasks(payload: { tasks: UpstreamStagingAttenti
     const res = await resolveUpstreamStagingIntentTasks({ taskIds, expectedTasks, resolution });
     if (unmounted) return;
     const countLabel = taskIds.length === 1 ? `任务 #${taskIds[0]}` : `${res.resolvedCount} 条任务`;
-    if ((res.skippedConflictCount ?? 0) > 0 && res.resolvedCount === 0) {
-      notice.value = `${targetDesc}未执行处置：对应条目已在其他活跃批次存在进行中任务（跳过 ${res.skippedConflictCount} 条冲突项）。`;
+    const skippedConflict = res.skippedConflictCount ?? 0;
+    const conflictNotice = taskIds.length > 1 && res.resolvedCount > 0 && skippedConflict > 0
+      ? `另跳过 ${skippedConflict} 条冲突项（对应条目已有其他活跃任务）。`
+      : '';
+    if (skippedConflict > 0 && res.resolvedCount === 0) {
+      notice.value = `${targetDesc}未执行处置：对应条目已在其他活跃批次存在进行中任务（跳过 ${skippedConflict} 条冲突项）。`;
     } else if (resolution === 'mark_staged') {
-      notice.value = `已人工核对并将${countLabel}标为已暂存（保留原转存意图证据），随后可直接下载并安全解包。`;
+      notice.value = `已人工核对并将${countLabel}标为已暂存（保留原转存意图证据），随后可直接下载并安全解包。${conflictNotice}`;
     } else if (resolution === 'confirm_not_saved_requeue') {
-      notice.value = `已确认未转存并将${countLabel}重排为待转存。`;
+      notice.value = `已确认未转存并将${countLabel}重排为待转存。${conflictNotice}`;
     } else {
       notice.value = `已确认未转存并将${countLabel}移出本批（保留原意图审计记录），批次状态与追更红点已同步更新。`;
     }

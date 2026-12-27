@@ -13,6 +13,7 @@ import {
   unsaveImage,
   updateCollection as updateCollectionRequest
 } from '../api/gallery';
+import { RequestError } from '../api/http';
 import type {
   CollectionImagesPayload,
   CollectionMembership,
@@ -62,6 +63,7 @@ interface CollectionsState {
   currentHasMore: boolean;
   loadingCollection: boolean;
   collectionError: string | null;
+  canRetryCollectionPage: boolean;
 }
 
 const LOCAL_COLLECTIONS_STORAGE_KEY = 'foldergram-local-collections-v1';
@@ -313,6 +315,19 @@ function getCollectionMode(): CollectionsMode {
   return authStore.canUseSharedCollections ? 'shared' : 'local';
 }
 
+function isTemporaryReadFailure(error: unknown): boolean {
+  if (error instanceof RequestError) {
+    const { status, payload } = error;
+    // Authentication can also fail closed with a 503.
+    if (payload && typeof payload === 'object' && 'code' in payload && payload.code === 'AUTH_CONFIG_CORRUPT') {
+      return false;
+    }
+    return status === 408 || status === 429 || status >= 500;
+  }
+  return error instanceof TypeError ||
+    ((error instanceof Error || error instanceof DOMException) && error.name === 'TimeoutError');
+}
+
 type MembershipMutationStore = Pick<CollectionsState,
   'mode' | 'initialized' | 'sessionGeneration' | 'stateGeneration' | 'items' | 'error' | 'membershipByImageId' | 'membershipRefreshRequired' | 'savedStateByImageId' | 'pendingCollectionKeys'> & {
   $state: CollectionsState;
@@ -436,7 +451,8 @@ export const useCollectionsStore = defineStore('collections', {
     currentLimit: 24,
     currentHasMore: true,
     loadingCollection: false,
-    collectionError: null
+    collectionError: null,
+    canRetryCollectionPage: false
   }),
   getters: {
     hasCustomCollections: (state) => state.items.some((collection) => !collection.isDefault),
@@ -523,6 +539,7 @@ export const useCollectionsStore = defineStore('collections', {
       this.currentHasMore = true;
       this.loadingCollection = false;
       this.collectionError = null;
+      this.canRetryCollectionPage = false;
     },
 
     clearCurrentCollection(expectedSlug?: string) {
@@ -542,6 +559,7 @@ export const useCollectionsStore = defineStore('collections', {
       this.currentHasMore = true;
       this.loadingCollection = false;
       this.collectionError = null;
+      this.canRetryCollectionPage = false;
     },
 
     async initialize(force = false) {
@@ -596,6 +614,7 @@ export const useCollectionsStore = defineStore('collections', {
         this.currentPage = 1;
         this.currentHasMore = true;
         this.collectionError = null;
+        this.canRetryCollectionPage = false;
         if (wasInitialized) {
           runtime.pendingImageOwners.clear();
           runtime.pendingKeyOwners.clear();
@@ -1024,8 +1043,10 @@ export const useCollectionsStore = defineStore('collections', {
       const page = this.currentPage;
       const limit = this.currentLimit;
       let generation = this.stateGeneration;
+      let fetchingNextPage = false;
       this.loadingCollection = true;
       this.collectionError = null;
+      this.canRetryCollectionPage = false;
 
       try {
         await this.initialize();
@@ -1038,9 +1059,11 @@ export const useCollectionsStore = defineStore('collections', {
           return;
         }
 
+        fetchingNextPage = !reset && this.mode === 'shared';
         const payload = this.mode === 'local'
           ? this.loadLocalCollection(slug, page, limit)
           : await fetchCollectionImages(slug, page, limit);
+        fetchingNextPage = false;
 
         if (
           requestToken !== this.currentCollectionRequestToken ||
@@ -1077,7 +1100,8 @@ export const useCollectionsStore = defineStore('collections', {
         if (reset) {
           this.currentCollection = null;
         }
-        this.collectionError = error instanceof Error ? error.message : 'Unable to load collection';
+        this.canRetryCollectionPage = fetchingNextPage && isTemporaryReadFailure(error);
+        this.collectionError = error instanceof Error && error.message ? error.message : 'Unable to load collection';
       } finally {
         if (requestToken === this.currentCollectionRequestToken) {
           this.loadingCollection = false;
@@ -1109,6 +1133,7 @@ export const useCollectionsStore = defineStore('collections', {
       this.currentCollectionRequestToken += 1;
       this.loadingCollection = false;
       this.collectionError = null;
+      this.canRetryCollectionPage = false;
       this.membershipByImageId = {};
       this.membershipRefreshRequired = [];
 

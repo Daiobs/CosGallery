@@ -1416,6 +1416,7 @@
       "libraryUnavailableTitle": "图库存储不可用",
       "loadErrorTitle": "无法加载合集",
       "back": "合集",
+      "loadMoreError": "加载更多失败",
       "options": "合集选项",
       "actionsLabel": "合集操作",
       "emptyTitle": "{name}为空",

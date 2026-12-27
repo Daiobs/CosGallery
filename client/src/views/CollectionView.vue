@@ -6,7 +6,7 @@
       :description="appStore.libraryUnavailableReason"
     />
     <ErrorState
-      v-else-if="visibleCollectionError"
+      v-else-if="visibleCollectionError && !showPageRetry"
       :title="t('collections.detail.loadErrorTitle')"
       :message="visibleCollectionError"
     />
@@ -45,8 +45,12 @@
         <p class="text-muted">{{ t('collections.detail.loading') }}</p>
       </div>
       <FolderGrid v-else :items="visibleImages" variant="posts" columns="three" />
+      <div v-if="showPageRetry" class="flex flex-wrap items-center justify-center gap-3 pt-5" role="alert">
+        <span class="text-muted">{{ t('collections.detail.loadMoreError') }}</span>
+        <button class="btn-secondary" type="button" @click="handleLoadMore">{{ t('common.retry') }}</button>
+      </div>
       <InfiniteLoader
-        v-if="visibleImages.length > 0"
+        v-else-if="visibleImages.length > 0"
         :loading="isLoadingCurrentCollection"
         :has-more="collectionsStore.currentHasMore"
         @load-more="handleLoadMore"
@@ -256,6 +260,10 @@ const visibleImages = computed(() =>
   matchedCollection.value ? collectionsStore.currentImages : []
 );
 
+const showPageRetry = computed(() =>
+  visibleCollectionError.value && collectionsStore.canRetryCollectionPage && visibleImages.value.length > 0
+);
+
 const collectionTitle = computed(() => {
   if (!matchedCollection.value) {
     return t('collections.detail.fallbackTitle');
@@ -277,7 +285,7 @@ const showManageMenuButton = computed(
 );
 
 const verifiedManageableCollection = computed<CollectionSummary | null>(() => {
-  if (appStore.isLibraryUnavailable || collectionsStore.loadingCollection) {
+  if (appStore.isLibraryUnavailable || collectionsStore.loadingCollection || visibleCollectionError.value) {
     return null;
   }
 
@@ -332,7 +340,7 @@ async function loadCollection() {
 }
 
 function handleLoadMore() {
-  if (!matchedCollection.value || collectionsStore.loadingCollection) {
+  if (!matchedCollection.value || collectionsStore.loadingCollection || appStore.isLibraryUnavailable) {
     return;
   }
 

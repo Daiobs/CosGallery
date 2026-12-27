@@ -2,6 +2,9 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { RequestError } from '../api/http';
+import { i18n } from '../locales';
+import { useAppStore } from '../stores/app';
 import type { CollectionSummary } from '../types/api';
 import { useAuthStore } from '../stores/auth';
 import { useCollectionsStore } from '../stores/collections';
@@ -23,8 +26,10 @@ const {
 
 vi.mock('vue-router', () => ({
   RouterLink: {
-    template: '<a><slot /></a>'
+    props: { custom: Boolean, to: Object },
+    template: '<slot v-if="custom" :href="\'/image/\' + to.params.id" /><a v-else><slot /></a>'
   },
+  useRoute: () => ({ query: {} }),
   useRouter: () => ({
     push: routerPushMock
   })
@@ -259,6 +264,141 @@ describe('CollectionView', () => {
     expect(wrapper.find('.collection-page__menu-button').exists()).toBe(false);
     expect(wrapper.find('[data-test="folder-grid"]').exists()).toBe(false);
     expect(remove).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it('keeps all 24 saved cards after automatic page 2 fails and retries only that page on demand', async () => {
+    i18n.global.locale.value = 'zh';
+    const collection = { ...createCollection('saved', 'Saved', true), itemCount: 25 };
+    const items = Array.from({ length: 25 }, (_, i) => createFeedItem(i + 1));
+    const firstPage = items.slice(0, 24);
+    let finishRetry!: (value: unknown) => void;
+    fetchCollectionsMock.mockResolvedValue({ items: [collection] });
+    fetchCollectionImagesMock
+      .mockResolvedValueOnce({ collection, items: firstPage, page: 1, limit: 24, total: 25, hasMore: true })
+      .mockRejectedValueOnce(new RequestError('Unavailable', 503))
+      .mockImplementationOnce(() => new Promise((resolve) => { finishRetry = resolve; }));
+
+    // Keep the real InfiniteLoader at the end of the grid, including its post-update recheck.
+    let intersect!: () => void;
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback) {
+        intersect = () => callback([{ isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+      }
+      observe() {}
+      disconnect() {}
+    });
+    const wrapper = mount(CollectionView, {
+      props: { slug: 'saved' },
+      global: { stubs: { ResilientImage: { inheritAttrs: false, props: ['alt'], template: '<img :alt="alt" />' } } }
+    });
+    try {
+      const cards = () => wrapper.findAll('a img').map((image) => image.attributes('alt'));
+      const names = firstPage.map((item) => item.filename);
+      await flushPromises();
+      expect(cards()).toEqual(names);
+      const firstCard = wrapper.get('a img').element;
+      intersect();
+      await flushPromises();
+      const store = useCollectionsStore();
+      expect(store.currentImages).toHaveLength(24);
+      expect(store.currentPage).toBe(2);
+      expect(fetchCollectionImagesMock.mock.calls).toEqual([['saved', 1, 24], ['saved', 2, 24]]);
+      const visible = {
+        title: wrapper.element.querySelector('h1')?.textContent ?? null,
+        back: wrapper.element.querySelector('.collection-page__back-link')?.textContent ?? null,
+        cards: cards().length,
+        retry: wrapper.element.querySelector('[role="alert"] button')?.textContent ?? null
+      };
+      expect(visible, JSON.stringify(visible)).toEqual({ title: '全部收藏', back: '合集', cards: 24, retry: '重试' });
+      expect(cards()).toEqual(names);
+      expect(wrapper.get('a img').element).toBe(firstCard);
+      expect(wrapper.get('[role="alert"]').text()).toContain('加载更多失败');
+      expect(wrapper.text()).not.toContain('你已经看到最新内容了');
+      expect(wrapper.text()).not.toContain('全部收藏为空');
+      expect(wrapper.find('.collection-page__menu-button').exists()).toBe(false);
+
+      const retry = wrapper.get('[role="alert"] button');
+      await Promise.all([retry.trigger('click'), retry.trigger('click')]);
+      await flushPromises();
+      expect(cards()).toEqual(names);
+      expect(wrapper.text()).toContain('正在加载更多');
+      expect(fetchCollectionImagesMock).toHaveBeenCalledTimes(3);
+      finishRetry({ collection, items: items.slice(24), page: 2, limit: 24, total: 25, hasMore: false });
+      await flushPromises();
+      expect(fetchCollectionImagesMock.mock.calls).toEqual([['saved', 1, 24], ['saved', 2, 24], ['saved', 2, 24]]);
+      expect(cards()).toEqual(items.map((item) => item.filename));
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+      expect(wrapper.text()).toContain('你已经看到最新内容了');
+    } finally {
+      wrapper.unmount();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    [401, undefined], [403, undefined], [404, undefined], [503, { code: 'AUTH_CONFIG_CORRUPT' }]
+  ] as const)('does not show stale cards or retry after access or collection loss (%i)', async (status, payload) => {
+    const collection = createCollection('alpha', 'Alpha');
+    fetchCollectionsMock.mockResolvedValue({ items: [collection] });
+    fetchCollectionImagesMock
+      .mockResolvedValueOnce({ collection, items: [createFeedItem(1)], hasMore: true })
+      .mockRejectedValueOnce(new RequestError('Unavailable', status, payload));
+    const wrapper = mount(CollectionView, { props: { slug: 'alpha' }, global: { stubs: createViewStubs() } });
+    await flushPromises();
+    await wrapper.get('[data-test="infinite-loader"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[data-test="error-state"]').text()).toContain('Unavailable');
+    expect(wrapper.find('[data-test="folder-grid"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('Alpha');
+    expect(wrapper.find('button').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('allows another attempt after a second failure and drops the retry when access is revoked', async () => {
+    const collection = createCollection('alpha', 'Alpha');
+    fetchCollectionsMock.mockResolvedValue({ items: [collection] });
+    fetchCollectionImagesMock
+      .mockResolvedValueOnce({ collection, items: [createFeedItem(1)], hasMore: true })
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockRejectedValueOnce(new DOMException('Timed out', 'TimeoutError'));
+    const wrapper = mount(CollectionView, { props: { slug: 'alpha' }, global: { stubs: createViewStubs() } });
+    await flushPromises();
+    await wrapper.get('[data-test="infinite-loader"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[role="alert"] button').text()).toBe('Retry');
+    await wrapper.get('[role="alert"] button').trigger('click');
+    await flushPromises();
+    expect(wrapper.get('[role="alert"] button').text()).toBe('Retry');
+    expect(wrapper.get('[data-test="folder-grid"]').attributes('data-item-ids')).toBe('1');
+    expect(fetchCollectionImagesMock.mock.calls.map(([, page]) => page)).toEqual([1, 2, 2]);
+    useAuthStore().$patch({ capabilities: { canUseSharedCollections: false, canUseLocalCollections: false } });
+    await flushPromises();
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    expect(wrapper.find('[data-test="folder-grid"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('Alpha');
+    wrapper.unmount();
+  });
+
+  it('keeps initial errors, empty collections and unavailable storage distinct from a failed next page', async () => {
+    const collection = createCollection('beta', 'Beta');
+    fetchCollectionsMock.mockResolvedValue({ items: [collection] });
+    fetchCollectionImagesMock
+      .mockRejectedValueOnce(new RequestError('Unavailable', 503))
+      .mockResolvedValueOnce({ collection, items: [], hasMore: false });
+    const wrapper = mount(CollectionView, { props: { slug: 'alpha' }, global: { stubs: createViewStubs() } });
+    await flushPromises();
+    expect(wrapper.get('[data-test="error-state"]').text()).toContain('Unavailable');
+    expect(wrapper.find('[data-test="empty-state"]').exists()).toBe(false);
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    await wrapper.setProps({ slug: 'beta' });
+    await flushPromises();
+    expect(wrapper.get('[data-test="empty-state"]').text()).toContain('Beta is empty');
+    expect(wrapper.find('[data-test="error-state"]').exists()).toBe(false);
+    useAppStore().$patch({ stats: { storage: { available: false, reason: 'Offline disk' } } });
+    await flushPromises();
+    expect(wrapper.get('[data-test="empty-state"]').text()).toContain('Offline disk');
+    expect(wrapper.find('button').exists()).toBe(false);
     wrapper.unmount();
   });
 
