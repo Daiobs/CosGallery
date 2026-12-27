@@ -667,7 +667,11 @@ watch(router.currentRoute, (to, from) => {
   } else if (from.name === 'explore' && from.fullPath === appStore.imageModalBackgroundPath &&
       back === from.fullPath && exploreStore.searchItems.length > 0) {
     searchEntry = { path: from.fullPath, position: position - 1 };
-  } else if (searchEntry && (position <= searchEntry.position || searchEntry.path !== appStore.imageModalBackgroundPath)) {
+  } else if (searchEntry && (position <= searchEntry.position ||
+      position - searchEntry.position >= window.history.length ||
+      searchEntry.path !== appStore.imageModalBackgroundPath)) {
+    // Once evicted, the list cannot be reached by going back. Forward
+    // entries still count toward history.length after the user goes Back.
     searchEntry = null;
   }
 });
@@ -676,13 +680,14 @@ async function closeImageModal() {
   const targetPath = appStore.imageModalBackgroundPath ?? '/';
   const fromSearch = modalBackgroundRoute.value?.name === 'explore' && exploreStore.searchItems.length > 0;
   const { back, current, position } = router.options.history.state;
-  if ((route.query.context === 'work' || fromSearch) && back === targetPath) {
+  if (route.query.context === 'work' && back === targetPath) {
     router.back();
     return;
   }
   if (fromSearch && searchEntry?.path === targetPath && current === route.fullPath && typeof position === 'number') {
     const distance = position - searchEntry.position;
-    if (Number.isSafeInteger(distance) && distance > 1 && distance < window.history.length) {
+    if (Number.isSafeInteger(distance) && distance < window.history.length &&
+        (distance > 1 || (distance === 1 && back === targetPath))) {
       router.go(-distance);
       return;
     }

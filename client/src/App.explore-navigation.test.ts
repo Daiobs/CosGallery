@@ -189,3 +189,29 @@ it.for(cases)('resumes the latest search position on %s', async (mode, { task })
   history.back();
   await settledAt('/');
 });
+
+it.for([1, 2])('closes after history eviction with %i forward entries', async forward => {
+  const results = '/explore?q=sample';
+  const { wrapper } = await mountApp(results);
+  const first = 'a.explore-grid__item';
+  await vi.waitFor(() => expect(wrapper.findAll(first)).toHaveLength(30));
+  await wrapper.get(first).trigger('click', { button: 0 });
+  await settledAt('/post/1?q=sample');
+
+  // Model a browser retaining just three slots. After viewing post 3 the
+  // original list is gone, even when Back makes its distance look valid.
+  vi.spyOn(history, 'length', 'get').mockReturnValue(3);
+  for (const id of [2, 3]) {
+    await wrapper.get('.viewer__navigation--next').trigger('click', { button: 0 });
+    await settledAt(`/post/${id}?q=sample`);
+  }
+  history.go(-forward);
+  await settledAt(`/post/${3 - forward}?q=sample`);
+  const position = history.state.position;
+  const go = vi.spyOn(history, 'go');
+  await wrapper.get('.viewer__modal-close').trigger('click');
+  await settledAt(results);
+  expect(go).not.toHaveBeenCalled();
+  expect(history.state.position).toBe(position);
+  expect(wrapper.find('.app__image-modal-layer').exists()).toBe(false);
+});
