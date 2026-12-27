@@ -6,6 +6,7 @@ import PostView from '../views/PostView.vue';
 import ReelsView from '../views/ReelsView.vue';
 import { useAppStore } from '../stores/app';
 import { useAuthStore } from '../stores/auth';
+import { useExploreStore } from '../stores/explore';
 import { pinia } from '../stores/pinia';
 import {
   admissionDefaultDestination,
@@ -323,6 +324,14 @@ export const router = createRouter({
     }
 
     if (savedPosition) {
+      // Repeating a search can reuse a history slot with an older offset.
+      // App restores the exact position of the results behind this modal.
+      if (
+        from.name === 'image' && to.name === 'explore' &&
+        shouldPreserveModalScroll(to, from) && useExploreStore(pinia).searchItems.length > 0
+      ) {
+        return false;
+      }
       // Route meta lives for this navigation only. A reload can retain stale history.forward.
       if (to.name === 'archive-catalog' && from.name === 'local-admission') {
         to.meta.rosterReturn = { path: from.path, top: savedPosition.top };

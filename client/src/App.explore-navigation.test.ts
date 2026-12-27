@@ -1,0 +1,147 @@
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
+import { afterEach, expect, it, vi } from 'vitest';
+import { mediaItem, workDetail } from '../test/work-gallery-fixtures';
+import App from './App.vue';
+import { fetchFeedSearch, fetchImage } from './api/gallery';
+import { router } from './router';
+import { useAppStore } from './stores/app';
+import { useAuthStore } from './stores/auth';
+import { useCollectionsStore } from './stores/collections';
+import { useExploreStore } from './stores/explore';
+import { useLikesStore } from './stores/likes';
+import { pinia } from './stores/pinia';
+
+vi.mock('./views/HomeView.vue', () => ({ default: { template: '<div />' } }));
+vi.mock('./views/ReelsView.vue', () => ({ default: { template: '<div />' } }));
+vi.mock('./api/gallery', () => ({
+  fetchFeed: vi.fn().mockResolvedValue({ items: [], hasMore: false }),
+  fetchFolders: vi.fn().mockResolvedValue([]),
+  fetchFeedSearch: vi.fn(),
+  fetchImage: vi.fn()
+}));
+vi.mock('./api/work-tags', () => ({
+  fetchWorkTags: vi.fn().mockResolvedValue({ items: [], pinnedItems: [], countsByNamespace: {} })
+}));
+
+enableAutoUnmount(afterEach);
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+async function settledAt(path: string) {
+  await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe(path), { timeout: 3000, interval: 10 });
+  await flushPromises();
+  await new Promise(requestAnimationFrame);
+  await flushPromises();
+}
+
+const cases = ['first back', 'repeat back', 'repeat close', 'filter-only repeat back'];
+it.for(cases)('resumes the latest search position on %s', async (mode, { task }) => {
+  // jsdom has no layout. Model both scrollTo overloads, letting WebHistory record its own offsets.
+  vi.stubGlobal('scrollY', 0);
+  const scroll = vi.spyOn(window, 'scrollTo').mockImplementation((x?: number | ScrollToOptions, y?: number) => {
+    vi.stubGlobal('scrollY', (typeof x === 'number' ? y : x?.top) ?? window.scrollY);
+  });
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected request')));
+  const app = useAppStore(pinia);
+  const explore = useExploreStore(pinia);
+  explore.reset();
+  useAuthStore(pinia).$patch({ ready: true, statusConfirmed: true });
+  vi.spyOn(app, 'ensureStatus').mockResolvedValue();
+  vi.spyOn(app, 'startStatsPolling').mockImplementation(() => {});
+  vi.spyOn(useLikesStore(pinia), 'initialize').mockResolvedValue();
+  vi.spyOn(useCollectionsStore(pinia), 'initialize').mockResolvedValue();
+  const filtered = mode === 'filter-only repeat back';
+  const work = workDetail([mediaItem(1), mediaItem(2, 'image')]);
+  vi.mocked(fetchImage).mockResolvedValue({ ...work, id: 42 });
+  vi.mocked(fetchFeedSearch).mockImplementation(async (_, page = 1) => ({
+    page, limit: 30, total: 90, hasMore: page < 3,
+    items: Array.from({ length: 30 }, (_, index) => {
+      const id = (page - 1) * 30 + index + 1;
+      return { ...work, id, ...(id === 42 && !filtered ? { matchedMediaId: 702, matchedMediaIndex: 2 } : {}) };
+    })
+  }));
+
+  await router.replace('/');
+  const wrapper = mount(App, {
+    attachTo: document.body,
+    global: {
+      plugins: [pinia, router],
+      stubs: {
+        TopNav: true, GalleryStatistics: true, MediaLoadNotice: true, Avatar: true,
+        CollectionBookmark: true, ResilientImage: true, CarouselMediaStage: true,
+        InfiniteLoader: { template: '<button data-more @click="$emit(\'load-more\')" />' }
+      }
+    }
+  });
+  const query = filtered ? 'label=portrait' : 'q=sample';
+  const results = `/explore?${query}`;
+  const target = `/post/42?${query}${filtered ? '' : '&media=702'}`;
+  const tiles = () => wrapper.findAll('a.explore-grid__item');
+  async function search() {
+    await wrapper.get('.sidebar a[href="/explore"]').trigger('click');
+    await settledAt('/explore');
+    if (filtered) {
+      await wrapper.get('[data-test=explore-filters-toggle]').trigger('click');
+      await wrapper.get('[data-test=explore-filter-label-portrait]').trigger('click');
+    } else {
+      const input = wrapper.get('input[type=search]');
+      await input.setValue('sample');
+      await input.trigger('keydown', { key: 'Enter' });
+    }
+    await settledAt(results);
+    await vi.waitFor(() => expect(tiles()).toHaveLength(30));
+    return history.state.position;
+  }
+
+  const position = await search();
+  expect(position).toBeTypeOf('number');
+  if (mode !== 'first back') {
+    window.scrollTo(0, 480);
+    history.back();
+    await settledAt('/');
+    expect(await search()).toBe(position);
+  }
+  await wrapper.get('[data-more]').trigger('click');
+  await flushPromises();
+  const links = () => tiles().map(tile => tile.attributes('href'));
+  const before = links();
+  expect(before).toHaveLength(60);
+  expect(before.slice(40, 43)).toEqual([`/post/41?${query}`, target, `/post/43?${query}`]);
+  const requests = vi.mocked(fetchFeedSearch).mock.calls.length;
+  window.scrollTo(0, 3900);
+  await tiles()[41]!.trigger('click', { button: 0 });
+  await settledAt(target);
+  expect(app.imageModalBackgroundPath).toBe(results);
+  expect(document.body.style.top).toBe('-3900px');
+  expect(wrapper.getComponent({ name: 'CarouselMediaStage' }).props('modelValue')).toBe(filtered ? 0 : 1);
+  scroll.mockClear();
+  if (mode === 'repeat close') await wrapper.get('.viewer__modal-close').trigger('click');
+  else history.back();
+  await settledAt(results);
+  expect(wrapper.find('.app__image-modal-layer').exists()).toBe(false);
+  expect(document.body.style.position).not.toBe('fixed');
+  expect(app.imageModalBackgroundPath).toBeNull();
+  expect(wrapper.get<HTMLInputElement>('input[type=search]').element.value).toBe(filtered ? '' : 'sample');
+  if (filtered) {
+    expect(wrapper.get('[data-test=explore-filter-label-portrait]').classes()).toContain('explore-filters__pill--active');
+    expect(explore.searchFilters).toEqual({ label: ['portrait'] });
+  }
+  expect(links()).toEqual(before);
+  expect(fetchFeedSearch).toHaveBeenCalledTimes(requests);
+  expect(explore.searchPage).toBe(3);
+  expect(fetch).not.toHaveBeenCalled();
+  const trace = {
+    position, returned: history.state.position, saved: history.state.scroll,
+    calls: scroll.mock.calls.slice(), top: window.scrollY, requests, results, target
+  };
+  Object.assign(task.meta, { trace });
+  expect.soft(window.scrollY, JSON.stringify(trace)).toBe(3900);
+  await wrapper.get('[data-more]').trigger('click');
+  await flushPromises();
+  if (filtered) expect(fetchFeedSearch).toHaveBeenLastCalledWith('', 3, 30, { label: ['portrait'] });
+  else expect(fetchFeedSearch).toHaveBeenLastCalledWith('sample', 3, 30);
+  expect(tiles()).toHaveLength(90);
+});
