@@ -656,14 +656,36 @@ watch(
   }
 );
 
+// Keep each post in history for Back/Forward. Only an observed transition
+// from the mounted search results establishes a multi-entry Close target.
+let searchEntry: { path: string; position: number } | null = null;
+watch(router.currentRoute, (to, from) => {
+  const { back, current, position } = router.options.history.state;
+  if (to.name !== 'image' || current !== to.fullPath || typeof position !== 'number' ||
+      !Number.isSafeInteger(position) || position < 1) {
+    searchEntry = null;
+  } else if (from.name === 'explore' && from.fullPath === appStore.imageModalBackgroundPath &&
+      back === from.fullPath && exploreStore.searchItems.length > 0) {
+    searchEntry = { path: from.fullPath, position: position - 1 };
+  } else if (searchEntry && (position <= searchEntry.position || searchEntry.path !== appStore.imageModalBackgroundPath)) {
+    searchEntry = null;
+  }
+});
+
 async function closeImageModal() {
   const targetPath = appStore.imageModalBackgroundPath ?? '/';
   const fromSearch = modalBackgroundRoute.value?.name === 'explore' && exploreStore.searchItems.length > 0;
-  // Reuse the original grid entry only when it's directly behind the viewer.
-  // Navigating to another post can put a different entry in between.
-  if ((route.query.context === 'work' || fromSearch) && router.options.history.state.back === targetPath) {
+  const { back, current, position } = router.options.history.state;
+  if ((route.query.context === 'work' || fromSearch) && back === targetPath) {
     router.back();
     return;
+  }
+  if (fromSearch && searchEntry?.path === targetPath && current === route.fullPath && typeof position === 'number') {
+    const distance = position - searchEntry.position;
+    if (Number.isSafeInteger(distance) && distance > 1 && distance < window.history.length) {
+      router.go(-distance);
+      return;
+    }
   }
   await router.replace(targetPath);
 }

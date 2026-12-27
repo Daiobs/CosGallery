@@ -37,11 +37,7 @@ async function settledAt(path: string) {
   await flushPromises();
 }
 
-const cases = [
-  'first back', 'first close', 'repeat back', 'repeat close',
-  'filter-only repeat back', 'filter-only repeat close', 'next post then close'
-];
-it.for(cases)('resumes the latest search position on %s', async (mode, { task }) => {
+async function mountApp(path: string, filtered = false) {
   // jsdom has no layout. Model both scrollTo overloads, letting WebHistory record its own offsets.
   vi.stubGlobal('scrollY', 0);
   const scroll = vi.spyOn(window, 'scrollTo').mockImplementation((x?: number | ScrollToOptions, y?: number) => {
@@ -56,7 +52,6 @@ it.for(cases)('resumes the latest search position on %s', async (mode, { task })
   vi.spyOn(app, 'startStatsPolling').mockImplementation(() => {});
   vi.spyOn(useLikesStore(pinia), 'initialize').mockResolvedValue();
   vi.spyOn(useCollectionsStore(pinia), 'initialize').mockResolvedValue();
-  const filtered = mode.startsWith('filter-only');
   const work = workDetail([mediaItem(1), mediaItem(2, 'image')]);
   vi.mocked(fetchImage).mockImplementation(async id => ({ ...work, id, nextImageId: id + 1 }));
   vi.mocked(fetchFeedSearch).mockImplementation(async (_, page = 1) => ({
@@ -67,7 +62,7 @@ it.for(cases)('resumes the latest search position on %s', async (mode, { task })
     })
   }));
 
-  await router.replace('/');
+  await router.replace(path);
   const wrapper = mount(App, {
     attachTo: document.body,
     global: {
@@ -79,6 +74,32 @@ it.for(cases)('resumes the latest search position on %s', async (mode, { task })
       }
     }
   });
+  return { wrapper, app, explore, scroll };
+}
+
+it('keeps a direct post link with a search query and matched media standalone', async () => {
+  const target = '/post/42?q=sample&media=702';
+  const { wrapper, app } = await mountApp(target);
+  await settledAt(target);
+  expect(wrapper.find('.viewer__modal-close').exists()).toBe(false);
+  expect(wrapper.getComponent({ name: 'CarouselMediaStage' }).props('modelValue')).toBe(1);
+  await wrapper.get('.viewer__navigation--next').trigger('click', { button: 0 });
+  await settledAt('/post/43?q=sample');
+  history.back();
+  await settledAt(target);
+  expect(app.imageModalBackgroundPath).toBeNull();
+  expect(wrapper.find('.image-view--page').exists()).toBe(true);
+  expect(fetchFeedSearch).not.toHaveBeenCalled();
+});
+
+const cases = [
+  'first back', 'first close', 'repeat back', 'repeat close',
+  'filter-only repeat back', 'filter-only repeat close', 'next post then close',
+  'repeat several posts then close', 'filter-only several posts then back and close'
+];
+it.for(cases)('resumes the latest search position on %s', async (mode, { task }) => {
+  const filtered = mode.startsWith('filter-only');
+  const { wrapper, app, explore, scroll } = await mountApp('/', filtered);
   const query = filtered ? 'label=portrait' : 'q=sample';
   const results = `/explore?${query}`;
   const target = `/post/42?${query}${filtered ? '' : '&media=702'}`;
@@ -120,10 +141,21 @@ it.for(cases)('resumes the latest search position on %s', async (mode, { task })
   expect(app.imageModalBackgroundPath).toBe(results);
   expect(document.body.style.top).toBe('-3900px');
   expect(wrapper.getComponent({ name: 'CarouselMediaStage' }).props('modelValue')).toBe(filtered ? 0 : 1);
-  if (mode === 'next post then close') {
+  if (mode.includes('post')) {
     await wrapper.get('.viewer__navigation--next').trigger('click', { button: 0 });
     await settledAt(`/post/43?${query}`);
     expect(history.state.back).toBe(target);
+    if (mode.includes('several')) {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }));
+      await settledAt(`/post/44?${query}`);
+      history.back();
+      await settledAt(`/post/43?${query}`);
+      if (!mode.endsWith('back and close')) {
+        history.forward();
+        await settledAt(`/post/44?${query}`);
+      }
+      expect(document.body.style.top).toBe('-3900px');
+    }
   }
   scroll.mockClear();
   if (mode.endsWith('close')) await wrapper.get('.viewer__modal-close').trigger('click');
@@ -153,9 +185,7 @@ it.for(cases)('resumes the latest search position on %s', async (mode, { task })
   else expect(fetchFeedSearch).toHaveBeenLastCalledWith('sample', 3, 30);
   expect(tiles()).toHaveLength(90);
 
-  if (mode !== 'next post then close') {
-    expect.soft(history.state.position, JSON.stringify(trace)).toBe(position);
-    history.back();
-    await settledAt('/');
-  }
+  expect.soft(history.state.position, JSON.stringify(trace)).toBe(position);
+  history.back();
+  await settledAt('/');
 });
