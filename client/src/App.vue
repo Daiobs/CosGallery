@@ -658,9 +658,10 @@ watch(
 
 async function closeImageModal() {
   const targetPath = appStore.imageModalBackgroundPath ?? '/';
-  // The work viewer adds one history entry; its media changes only replace that entry.
-  // Pop it on close instead of leaving a duplicate gallery entry behind.
-  if (route.query.context === 'work' && router.options.history.state.back === targetPath) {
+  const fromSearch = modalBackgroundRoute.value?.name === 'explore' && exploreStore.searchItems.length > 0;
+  // Reuse the original grid entry only when it's directly behind the viewer.
+  // Navigating to another post can put a different entry in between.
+  if ((route.query.context === 'work' || fromSearch) && router.options.history.state.back === targetPath) {
     router.back();
     return;
   }

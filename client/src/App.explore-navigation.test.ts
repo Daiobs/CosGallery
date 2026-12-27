@@ -37,7 +37,10 @@ async function settledAt(path: string) {
   await flushPromises();
 }
 
-const cases = ['first back', 'repeat back', 'repeat close', 'filter-only repeat back'];
+const cases = [
+  'first back', 'first close', 'repeat back', 'repeat close',
+  'filter-only repeat back', 'filter-only repeat close', 'next post then close'
+];
 it.for(cases)('resumes the latest search position on %s', async (mode, { task }) => {
   // jsdom has no layout. Model both scrollTo overloads, letting WebHistory record its own offsets.
   vi.stubGlobal('scrollY', 0);
@@ -53,9 +56,9 @@ it.for(cases)('resumes the latest search position on %s', async (mode, { task })
   vi.spyOn(app, 'startStatsPolling').mockImplementation(() => {});
   vi.spyOn(useLikesStore(pinia), 'initialize').mockResolvedValue();
   vi.spyOn(useCollectionsStore(pinia), 'initialize').mockResolvedValue();
-  const filtered = mode === 'filter-only repeat back';
+  const filtered = mode.startsWith('filter-only');
   const work = workDetail([mediaItem(1), mediaItem(2, 'image')]);
-  vi.mocked(fetchImage).mockResolvedValue({ ...work, id: 42 });
+  vi.mocked(fetchImage).mockImplementation(async id => ({ ...work, id, nextImageId: id + 1 }));
   vi.mocked(fetchFeedSearch).mockImplementation(async (_, page = 1) => ({
     page, limit: 30, total: 90, hasMore: page < 3,
     items: Array.from({ length: 30 }, (_, index) => {
@@ -98,7 +101,7 @@ it.for(cases)('resumes the latest search position on %s', async (mode, { task })
 
   const position = await search();
   expect(position).toBeTypeOf('number');
-  if (mode !== 'first back') {
+  if (mode.includes('repeat')) {
     window.scrollTo(0, 480);
     history.back();
     await settledAt('/');
@@ -117,8 +120,13 @@ it.for(cases)('resumes the latest search position on %s', async (mode, { task })
   expect(app.imageModalBackgroundPath).toBe(results);
   expect(document.body.style.top).toBe('-3900px');
   expect(wrapper.getComponent({ name: 'CarouselMediaStage' }).props('modelValue')).toBe(filtered ? 0 : 1);
+  if (mode === 'next post then close') {
+    await wrapper.get('.viewer__navigation--next').trigger('click', { button: 0 });
+    await settledAt(`/post/43?${query}`);
+    expect(history.state.back).toBe(target);
+  }
   scroll.mockClear();
-  if (mode === 'repeat close') await wrapper.get('.viewer__modal-close').trigger('click');
+  if (mode.endsWith('close')) await wrapper.get('.viewer__modal-close').trigger('click');
   else history.back();
   await settledAt(results);
   expect(wrapper.find('.app__image-modal-layer').exists()).toBe(false);
@@ -144,4 +152,10 @@ it.for(cases)('resumes the latest search position on %s', async (mode, { task })
   if (filtered) expect(fetchFeedSearch).toHaveBeenLastCalledWith('', 3, 30, { label: ['portrait'] });
   else expect(fetchFeedSearch).toHaveBeenLastCalledWith('sample', 3, 30);
   expect(tiles()).toHaveLength(90);
+
+  if (mode !== 'next post then close') {
+    expect.soft(history.state.position, JSON.stringify(trace)).toBe(position);
+    history.back();
+    await settledAt('/');
+  }
 });
