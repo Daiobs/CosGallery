@@ -1416,6 +1416,7 @@
       "libraryUnavailableTitle": "Library storage unavailable",
       "loadErrorTitle": "Could not load collection",
       "back": "Collections",
+      "loadMoreError": "Could not load more items",
       "options": "Collection options",
       "actionsLabel": "Collection actions",
       "emptyTitle": "{name} is empty",

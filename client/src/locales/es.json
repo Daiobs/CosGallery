@@ -1416,6 +1416,7 @@
       "libraryUnavailableTitle": "Almacenamiento de la biblioteca no disponible",
       "loadErrorTitle": "No se pudo cargar la colección",
       "back": "Colecciones",
+      "loadMoreError": "No se pudieron cargar más elementos",
       "options": "Opciones de la colección",
       "actionsLabel": "Acciones de la colección",
       "emptyTitle": "{name} está vacía",
